@@ -257,6 +257,14 @@ def main(argv: list[str] | None = None) -> int:
     rp.add_argument("--related", action="store_true",
                     help="show each hit's 1-hop linked memories")
     rp.add_argument("--all", action="store_true", help="include superseded memories")
+    rp.add_argument("--topic", action="append", default=[],
+                    help="only memories carrying this topic (repeatable: any of them)")
+    rp.add_argument("--exclude-topic", action="append", default=[],
+                    help="never memories carrying this topic (repeatable)")
+    rp.add_argument("--order", choices=("relevance", "recent"), default="relevance",
+                    help="relevance (default) ranks by subject; recent returns "
+                         "keyword matches newest first — for \"have I done this "
+                         "lately?\" checks")
     rp.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS,
                     help=f"character budget for the output (recall costs the "
                          f"consuming AI context); whole hits kept best-first. "
@@ -269,6 +277,10 @@ def main(argv: list[str] | None = None) -> int:
     tp.add_argument("--kind", choices=KINDS)
     tp.add_argument("--project")
     tp.add_argument("--limit", type=int, default=50)
+    tp.add_argument("--topic", action="append", default=[],
+                    help="only memories carrying this topic (repeatable: any of them)")
+    tp.add_argument("--exclude-topic", action="append", default=[],
+                    help="never memories carrying this topic (repeatable)")
     tp.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS,
                     help=f"character budget for the output. "
                          f"Default {DEFAULT_MAX_CHARS}; 0 = unlimited")
@@ -814,6 +826,14 @@ def _dispatch(p, args, store, stores) -> int:
 
     elif args.cmd == "store":
         target = stores[-1][1] if (args.shared and len(stores) > 1) else store
+        if args.project is None and not args.shared:
+            from .context import known_project_for_cwd
+            args.project = known_project_for_cwd(target)
+            if args.project:
+                print(f"  project: {args.project} (from the working directory; "
+                      f"--project '' files it under none)", file=sys.stderr)
+        elif args.project == "":
+            args.project = None
         try:
             mem_id = target.store(
                 args.gist, args.detail, kind=args.kind, name=args.name,
@@ -830,6 +850,13 @@ def _dispatch(p, args, store, stores) -> int:
             return 1
         where = "shared:" if (args.shared and len(stores) > 1) else ""
         print(f"stored #{where}{mem_id}")
+        if args.name:
+            prev = target.conn.execute(
+                "SELECT related_id FROM memory_link WHERE memory_id = ? "
+                "AND relation = 'supersedes'", (mem_id,)).fetchone()
+            if prev:
+                print(f"  supersedes #{where}{prev['related_id']} (same name "
+                      f"'{args.name}'; `lineage {args.name}` reads the history)")
         # Say it out loud rather than splitting silently: the writer is usually
         # an agent, and the point is that the NEXT gist arrives the right size.
         if len(args.gist) > GIST_MAX_CHARS:
@@ -925,13 +952,20 @@ def _dispatch(p, args, store, stores) -> int:
             until = _time_bound(p, args.until, "until")
         rows = multi_recall(stores, args.query, limit=args.limit, kind=args.kind,
                             project=args.project, since=since, until=until,
-                            related=args.related, include_superseded=args.all)
+                            related=args.related, include_superseded=args.all,
+                            topics=args.topic, exclude_topics=args.exclude_topic,
+                            order=args.order)
         from .proactive import log_pull_decisions
         log_pull_decisions(store, args.query, rows)
         _print_rows(rows, args.json, args.max_chars)
 
     elif args.cmd == "brief":
-        b = multi_brief(stores, project=args.project, days=args.days)
+        active = None
+        if not args.project:
+            from .context import known_project_for_cwd
+            active = known_project_for_cwd(store)
+        b = multi_brief(stores, project=args.project, days=args.days,
+                        active_project=active)
         if args.json:
             b["consolidation"] = consolidate_status(store)
             print(json.dumps(b, indent=2, default=str))
@@ -1476,7 +1510,9 @@ def _dispatch(p, args, store, stores) -> int:
         if args.run:
             r = ingest(store)
             print(f"ingested from {r['dir']} — imported {r['imported']}, "
-                  f"skipped {r['skipped']}, links {r['links']}" if r.get("ok")
+                  f"skipped {r['skipped']}, links {r['links']}"
+                  + (f", filed {r['filed']} earlier row(s) under their project"
+                     if r.get("filed") else "") if r.get("ok")
                   else r["reason"])
         mode = ingest_mode(store)
         d = native_dir(store) or "(unset)"
@@ -1520,7 +1556,8 @@ def _dispatch(p, args, store, stores) -> int:
         else:
             p.error("timeline needs a phrase ('last thursday') or --since/--until")
         rows = multi_timeline(stores, start, end, kind=args.kind,
-                              project=args.project, limit=args.limit)
+                              project=args.project, limit=args.limit,
+                              topics=args.topic, exclude_topics=args.exclude_topic)
         _print_rows(rows, args.json, args.max_chars)
 
     elif args.cmd == "show":

@@ -161,6 +161,26 @@ def project_equivalents(store, label: str | None) -> list[str]:
     return out
 
 
+def known_project_for_cwd(store, cwd: str | None = None) -> str | None:
+    """The project a write from `cwd` (default: the process's) belongs to — but
+    ONLY when the directory's name is already a project this store knows (a
+    stored label or a declared alias). An agent's `store` call carries no
+    project unless it remembers to pass one, and in practice it does not
+    (2026-10-14: 32 episodic rows in two weeks, each naming its project in the
+    prose and filed under none). Unknown names stay unfiled rather than minting
+    a label from wherever the shell happens to be — that is how a store grows
+    `scratchpad` and `edit` projects."""
+    import os
+    from pathlib import Path
+    try:
+        name = Path(cwd or os.getcwd()).name.strip()
+    except OSError:
+        return None
+    if not name:
+        return None
+    return project_canon_map(store).get(_norm(name))
+
+
 def declarable_labels(store) -> set[str]:
     """Labels a prompt can name to declare a project: the store's distinct
     project values plus every alias label. Topics are deliberately excluded — too

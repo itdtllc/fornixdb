@@ -75,7 +75,10 @@ def multi_recall(stores, query: str, *, limit: int = 10, **kw) -> list[dict]:
     merged: list[dict] = []
     for alias, store in stores:
         merged += _tag(store.recall(query, limit=limit, **kw), alias)
-    merged.sort(key=lambda r: r.get("score", 0.0), reverse=True)
+    if kw.get("order") == "recent":     # newest first across stores too
+        merged.sort(key=lambda r: r.get("event_time") or "", reverse=True)
+    else:
+        merged.sort(key=lambda r: r.get("score", 0.0), reverse=True)
     return _dedupe_across_stores(merged)[:limit]
 
 
@@ -99,7 +102,9 @@ def multi_brief(stores, **kw) -> dict:
         out["salient"] += _tag(b["salient"], alias)
         out["useful"] += _tag(b.get("useful", []), alias)
         out["threads"] += _tag(b.get("threads", []), alias)
-    out["recent"].sort(key=lambda r: r["event_time"], reverse=True)
+    # the session's own project first (see MemoryStore.brief), then by time
+    out["recent"].sort(key=lambda r: (bool(r.get("in_active_project")),
+                                      r["event_time"]), reverse=True)
     out["salient"].sort(key=lambda r: r["salience"], reverse=True)
     out["threads"].sort(key=lambda r: r["event_time"], reverse=True)
     out["useful"].sort(key=lambda r: (r["helpful_count"],

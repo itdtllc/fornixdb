@@ -9,6 +9,51 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-10-14
+
+*Have I done this lately?* Programs that use the store as a running record of
+what they have already done get what that job needs. A name is now a handle
+that keeps its history instead of failing on the second write. Recall can
+filter by topic and return the newest matches first. Writes and the session
+brief pick up the project of the directory they run in. The usefulness report
+also measures the pull channel properly now that pull-only is the default.
+
+### Changed
+- **Storing under a name that is already taken supersedes the older memory.**
+  A name works as a stable handle: the new memory takes the name, the old one
+  is tombstoned and stays recoverable, and `lineage <name>` shows both. This
+  used to fail with a database error, which a program writing in the
+  background could swallow without noticing, so every later version under the
+  name was lost.
+- **`store` without `--project` files the memory under the working
+  directory's project** when that directory's name is already a project in the
+  store. Unknown directories stay unfiled. `--project ''` opts out.
+- **Native ingest follows every memory home.** `native_dir` may name one
+  memory directory or the host's whole projects root (every
+  `<project>/memory` beneath it). Each home's memories are filed under its
+  own project, read from the working directory its sessions recorded.
+  Memories an earlier ingest left unfiled get their project filled in;
+  memories that already have a project are never relabelled.
+- **`brief` leads with the current project.** Run from a project's
+  directory, its recent sessions come first and get half the list. Other
+  projects keep their per-project cap.
+
+### Added
+- **`recall --topic` / `--exclude-topic`** and the same filters on
+  `timeline`. These let one project hold two kinds of row, for example an
+  activity log beside its decisions, without one crowding the other out of a
+  fixed-size recall.
+- **`recall --order recent`** returns keyword matches newest first, without
+  the vector blend. Use it for "have I done this lately?" checks, where
+  relevance ranking returns old strong matches ahead of a minutes-old one.
+
+### Fixed
+- **`usefulness-scan` reports the pull channel when nothing was pushed.**
+  Pull-only is the default, and the report used to stop at "no injected
+  blocks found". It now also splits pulls into `brief` listings and the
+  agent's own searches, because the brief made up most pull tokens. The
+  "memories pushed" count no longer includes memories that were only pulled.
+
 ## [1.9.0] - 2026-10-01
 
 *Remember by default.* A fresh store now starts in `auto` capture mode: the AI

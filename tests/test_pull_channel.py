@@ -44,11 +44,12 @@ class TestPullDetection(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             evs = list(iter_events(_write(tmp, [_pull([12, 34])])))
             self.assertEqual(len(evs), 1)
-            kind, ids, chan, chars = evs[0]
+            kind, ids, chan, chars, how = evs[0]
             self.assertEqual(kind, "pull")
             self.assertEqual(ids, {12, 34})
             self.assertEqual(chan, PULL_CHANNEL)
             self.assertGreater(chars, 0)
+            self.assertEqual(how, "search")     # not a brief listing
 
     def test_a_write_result_is_not_a_pull(self):
         # "stored #123" and a supersede line must never count as a read

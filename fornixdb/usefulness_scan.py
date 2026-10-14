@@ -45,6 +45,11 @@ _ID = re.compile(r"#(\d{1,6})")
 # at line start with an id then an ISO date, which "stored #123" and
 # "#12 superseded by #13" cannot match, so writes are never counted as reads.
 _PULL_ROW = re.compile(r"^#(\d{1,6})\s+\d{4}-\d{2}-\d{2}\s", re.M)
+# A `brief` result is a pull too, but a different act: the session-start
+# listing every pickup runs, not a search the agent chose to make. Measured
+# 2026-10-14 it was 72% of all pull tokens, so a pull rate that mixes the two
+# mostly measures the brief. Recognized by its section header.
+BRIEF_MARKER = "--- recent sessions (since "
 
 
 def _tool_result_text(block) -> str:
@@ -162,8 +167,10 @@ def iter_events(path: str | Path):
                     continue
                 ids = {int(m) for m in _PULL_ROW.findall(text)}
                 if ids:
-                    # 4th field = measured context cost, same contract as a push
-                    yield ("pull", ids, "L1", len(text))
+                    # 4th field = measured context cost, same contract as a push;
+                    # 5th = which kind of pull (brief vs an agent's own search)
+                    yield ("pull", ids, "L1", len(text),
+                           "brief" if BRIEF_MARKER in text else "search")
         elif t == "assistant" and not d.get("isSidechain"):
             txt = _text_of((d.get("message") or {}).get("content"))
             # An assistant message that REPRODUCES the block (quoting/summarizing
@@ -206,8 +213,8 @@ def attribute(events) -> tuple[dict, dict]:
     suppression and floor joins depend on are unchanged by this."""
     per_memory: dict[int, dict[str, int]] = {}
     per_channel: dict[str, dict[str, int]] = {}
-    # id -> ("push"|"pull", channel) of a delivery awaiting a citation
-    pending: dict[int, tuple[str, str] | None] = {}
+    # id -> ("push"|"pull", channel, pull kind) of a delivery awaiting a citation
+    pending: dict[int, tuple[str, str, str | None] | None] = {}
 
     def slot(d, k):        # per-memory: push and pull tallied separately
         return d.setdefault(k, {"impressions": 0, "referenced": 0,
@@ -223,22 +230,29 @@ def attribute(events) -> tuple[dict, dict]:
             for i in ids:
                 slot(per_memory, i)["impressions"] += 1
                 cslot(ch)["impressions"] += 1
-                pending[i] = ("push", ch)   # a prior un-cited delivery stays ignored
+                pending[i] = ("push", ch, None)  # a prior un-cited delivery stays ignored
         elif kind == "pull":
+            brief = len(ev) > 4 and ev[4] == "brief"
             for i in ids:
                 slot(per_memory, i)["pull_impressions"] += 1
+                if brief:
+                    m = slot(per_memory, i)
+                    m["brief_impressions"] = m.get("brief_impressions", 0) + 1
                 cslot(PULL_CHANNEL)["impressions"] += 1
-                pending[i] = ("pull", PULL_CHANNEL)
+                pending[i] = ("pull", PULL_CHANNEL, "brief" if brief else None)
         elif kind == "cite":
             for i in ids:
                 got = pending.get(i)
                 if got is None:
                     continue
-                how, ch = got
+                how, ch, sub = got
                 if how == "push":
                     slot(per_memory, i)["referenced"] += 1
                 else:
                     slot(per_memory, i)["pull_referenced"] += 1
+                    if sub == "brief":
+                        m = slot(per_memory, i)
+                        m["brief_referenced"] = m.get("brief_referenced", 0) + 1
                 cslot(ch)["referenced"] += 1
                 pending[i] = None
     return per_memory, per_channel
@@ -296,6 +310,7 @@ def scan(source: str | Path, since_days: int | None = None) -> dict:
     per_memory: dict[int, dict[str, int]] = {}
     per_channel: dict[str, dict[str, int]] = {}
     chars_by_channel: dict[str, int] = {}
+    brief_chars = 0
     sessions = 0
     cutoff = None
     if since_days is not None:
@@ -317,6 +332,8 @@ def scan(source: str | Path, since_days: int | None = None) -> dict:
             if len(ev) > 3 and ev[0] in ("push", "pull"):
                 ch = PULL_CHANNEL if ev[0] == "pull" else _channel(ev[2])
                 chars_by_channel[ch] = chars_by_channel.get(ch, 0) + ev[3]
+                if ev[0] == "pull" and len(ev) > 4 and ev[4] == "brief":
+                    brief_chars += ev[3]
     impressions = sum(c["impressions"] for c in per_memory.values())
     referenced = sum(c["referenced"] for c in per_memory.values())
     # Kept SEPARATE from the push totals on purpose. The referenced-PUSH rate is
@@ -343,7 +360,11 @@ def scan(source: str | Path, since_days: int | None = None) -> dict:
         "source": str(source),
         "since_days": since_days,
         "sessions": sessions,
-        "memories_pushed": len(per_memory),
+        # pushed, not merely pulled: per_memory carries both, and counting
+        # every key reported pulled-only ids as "pushed" (121 of them on
+        # 2026-10-14, with zero push impressions)
+        "memories_pushed": sum(1 for c in per_memory.values()
+                               if c.get("impressions")),
         "impressions": impressions,
         "referenced": referenced,
         "reference_rate": round(referenced / impressions, 4) if impressions else 0.0,
@@ -361,6 +382,13 @@ def scan(source: str | Path, since_days: int | None = None) -> dict:
                       if pull_impressions else 0.0),
         "pulled_chars": pulled_chars,
         "pulled_tokens": round(pulled_chars / EST_CHARS_PER_TOKEN),
+        # the brief's share of the pull figures above (included in them, so
+        # the pull totals stay comparable with earlier scans)
+        "brief_impressions": sum(c.get("brief_impressions", 0)
+                                 for c in per_memory.values()),
+        "brief_referenced": sum(c.get("brief_referenced", 0)
+                                for c in per_memory.values()),
+        "brief_tokens": round(brief_chars / EST_CHARS_PER_TOKEN),
         "by_channel": per_channel,
         "per_memory": per_memory,
     }
@@ -401,16 +429,33 @@ def format_report(s: dict) -> str:
               if s.get("since_days") is not None else "")
     out = [f"usefulness scan: {s['source']}{window}",
            f"sessions: {s['sessions']}  memories pushed: {s['memories_pushed']}"]
-    if not s["impressions"]:
-        out.append("  (no injected blocks found — point --transcripts at the host's "
-                   "session JSONL dir, e.g. ~/.claude/projects/<project>)")
+    # Pull-only is the default rung, so "no pushes" is the normal case, not
+    # an empty scan: returning here hid the pull channel exactly when it was
+    # the only one running (2026-10-14: 218 pulls reported as nothing).
+    if not s["impressions"] and not s.get("pull_impressions"):
+        out.append("  (no injected blocks or pulls found — point --transcripts at "
+                   "the host's session JSONL dir, e.g. ~/.claude/projects/<project>)")
         return "\n".join(out)
-    out.append(f"push impressions: {s['impressions']}  referenced downstream: "
-               f"{s['referenced']}  ({s['reference_rate']:.0%})")
+    if s["impressions"]:
+        out.append(f"push impressions: {s['impressions']}  referenced downstream: "
+                   f"{s['referenced']}  ({s['reference_rate']:.0%})")
+    else:
+        out.append("push impressions: 0  (pull-only: no push channel ran)")
     if s.get("pull_impressions"):
         out.append(f"pull  deliveries: {s['pull_impressions']}  referenced "
                    f"downstream: {s['pull_referenced']}  ({s['pull_rate']:.0%})"
                    f"   [{s['memories_pulled']} memories]")
+        bi = s.get("brief_impressions", 0)
+        if bi:
+            si = s["pull_impressions"] - bi
+            sr = s["pull_referenced"] - s.get("brief_referenced", 0)
+            st = s.get("pulled_tokens", 0) - s.get("brief_tokens", 0)
+            out.append(f"  of which brief:  {bi} delivered, "
+                       f"{s.get('brief_referenced', 0)} referenced, "
+                       f"{s.get('brief_tokens', 0):,} tok")
+            out.append(f"  of which search: {si} delivered, {sr} referenced, "
+                       f"{st:,} tok"
+                       + (f"  ({st // sr:,} tok per reference)" if sr else ""))
     out.append(f"context cost: pushes {s['injected_tokens']:,} tok "
                f"(paid every session, used or not), pulls "
                f"{s.get('pulled_tokens', 0):,} tok (paid only when asked for)")

@@ -604,7 +604,23 @@ class MemoryStore:
         # a reminder used to be able to lose its prospective row to a crash
         # between two commits (a dud that reads as a memory but never fires),
         # and a row could land with only some of its topics.
+        prior = None
         with self.write_txn() as conn:
+            # A name is a stable handle for ONE thing, so storing under a name
+            # that is already held is a newer version of that thing: supersede,
+            # never overwrite. This used to raise IntegrityError on the UNIQUE
+            # column, and a write-behind consumer that swallows errors lost
+            # every later verdict on a handle without a trace (measured
+            # 2026-10-14: 146 handles, 0 supersessions — an item accepted and
+            # then rejected stayed "accepted"). Done inside this transaction
+            # so the name can never be held by two rows or by none.
+            if name:
+                prior = conn.execute(
+                    "SELECT id, superseded_time FROM memory WHERE name = ?",
+                    (name,)).fetchone()
+                if prior is not None:
+                    conn.execute("UPDATE memory SET name = NULL WHERE id = ?",
+                                 (prior["id"],))
             cur = conn.execute(
                 """INSERT INTO memory (name, kind, event_time, event_time_end,
                                        recorded_time, session_id, project, gist, detail,
@@ -620,10 +636,21 @@ class MemoryStore:
                 ),
             )
             mem_id = cur.lastrowid
+            if prior is not None and prior["superseded_time"] is None:
+                # a live holder is tombstoned by its successor; a holder that
+                # was already retired just hands the handle on
+                conn.execute(
+                    "UPDATE memory SET superseded_by = ?, superseded_time = ? "
+                    "WHERE id = ?", (mem_id, now_iso(), prior["id"]))
+                conn.execute(
+                    "INSERT OR IGNORE INTO memory_link(memory_id, related_id, "
+                    "relation) VALUES (?,?, 'supersedes')", (mem_id, prior["id"]))
             for topic in topics or []:
                 self._apply_topic(conn, mem_id, topic)
             if _in_txn is not None:
                 _in_txn(conn, mem_id)
+        if prior is not None and prior["superseded_time"] is None:
+            self.clear_proactive_suppression([prior["id"]], "superseded")
         # Embed on write so a vector-using store can recall this memory by
         # meaning immediately. Auto-resolution only loads a model when the
         # store already uses vectors (see _resolve_embedder), so keyword-only
@@ -1054,6 +1081,9 @@ class MemoryStore:
                                     # PUSH gathering), which must NOT inflate
                                     # recall_count — that count is reserved for an
                                     # explicit PULL so it stays a real "use" signal
+        topics: list[str] | None = None,          # only rows carrying ANY of these
+        exclude_topics: list[str] | None = None,  # never rows carrying any of these
+        order: str = "relevance",   # "recent" = keyword matches, newest first
     ) -> list[dict]:
         """Subject-axis recall: ranked gists. Keyword matching (strict AND,
         falling back to OR — people loosen, not give up), blended with vector
@@ -1062,7 +1092,17 @@ class MemoryStore:
         when an un-reinforced fact has outlived its decay half-life (verify
         before trusting), and `related` link neighbors when requested.
         Memories marked irrelevant for a similar query (mark_irrelevant) are
-        downweighted — flagged `neg_feedback`, still present, never hidden."""
+        downweighted — flagged `neg_feedback`, still present, never hidden.
+
+        `order="recent"` answers "have I done this LATELY?" rather than "what is
+        most about this?": every keyword match, newest first, no vector blend.
+        A repeat fence needs that — ranked by relevance, a search for "refused"
+        returned twelve week-old refusals and missed one from nine minutes
+        earlier (2026-10-14). Vectors are left out because a weak semantic
+        neighbor sorted by date would outrank a real match just for being new."""
+        if order not in ("relevance", "recent"):
+            raise ValueError(f"order must be 'relevance' or 'recent' (got {order!r})")
+        extra = self._topic_clause(topics, exclude_topics)
         # When vectors will blend, keep the OVERFETCHED keyword rows (not just
         # the top `limit`) so a row with weak keyword + strong semantic match
         # carries its bm25 relevance into the blend instead of being re-added
@@ -1079,19 +1119,31 @@ class MemoryStore:
             # get/put: exact name lookup only, no FTS/vector ranking. (Keyed
             # access via show_memory by id/name still works regardless.)
             rows = self._recall_exact_name(query, limit, kind, project,
-                                           include_superseded, since, until)
+                                           include_superseded, since, until,
+                                           extra=extra)
+        elif order == "recent":
+            rows = self._recall_fts(query, "AND", limit, kind, project,
+                                    include_superseded, since, until,
+                                    extra=extra, newest=True)
+            if not rows:
+                rows = self._recall_fts(query, "OR", limit, kind, project,
+                                        include_superseded, since, until,
+                                        extra=extra, newest=True)
         else:
             emb = self._resolve_embedder(embedder)
             keep = FTS_BLEND_KEEP if emb is not None else limit
             rows = self._recall_fts(query, "AND", limit, kind, project,
-                                    include_superseded, since, until, keep=keep)
+                                    include_superseded, since, until, keep=keep,
+                                    extra=extra)
             if not rows:
                 rows = self._recall_fts(query, "OR", limit, kind, project,
-                                        include_superseded, since, until, keep=keep)
+                                        include_superseded, since, until, keep=keep,
+                                        extra=extra)
 
             if emb is not None:
                 rows = self._blend_vectors(rows, query, emb, limit, kind, project,
-                                           include_superseded, since, until)
+                                           include_superseded, since, until,
+                                           extra=extra)
             penalties = self._negative_penalties(query, emb)
             if penalties:
                 for r in rows:
@@ -1139,8 +1191,28 @@ class MemoryStore:
             return f"{col} = ?", list(labels) or [project]
         return f"{col} IN ({','.join('?' * len(labels))})", labels
 
+    @staticmethod
+    def _topic_clause(topics, exclude_topics, col="m.id"):
+        """(sql fragments, params) for topic filters: `topics` keeps rows that
+        carry ANY of them, `exclude_topics` drops rows that carry any of them.
+        Lets one consumer keep two kinds of row in one project — a running
+        activity log beside its decisions — without the log crowding the
+        decisions out of a fixed-size recall (it did, and the consumer
+        re-proposed an item it had already rejected four times)."""
+        out: list[str] = []
+        params: list = []
+        sub = ("SELECT mt.memory_id FROM memory_topic mt JOIN topic t "
+               "ON t.id = mt.topic_id WHERE t.name IN ({})")
+        for names, op in ((topics, "IN"), (exclude_topics, "NOT IN")):
+            names = [n.strip().lower() for n in (names or []) if n and n.strip()]
+            if names:
+                out.append(f"{col} {op} ({sub.format(','.join('?' * len(names)))})")
+                params += names
+        return out, params
+
     def _recall_exact_name(self, query, limit, kind, project,
-                           include_superseded, since, until) -> list[dict]:
+                           include_superseded, since, until,
+                           extra=None) -> list[dict]:
         """Keyed get: rows whose name matches `query` exactly (case-folded).
         The L0 retrieval mode — no ranking, no fuzzy match."""
         where = ["lower(m.name) = lower(?)"]
@@ -1160,6 +1232,9 @@ class MemoryStore:
         if until:
             where.append("m.event_time < ?")
             params.append(until)
+        if extra:
+            where += extra[0]
+            params += extra[1]
         sql = (f"SELECT m.* FROM memory m WHERE {' AND '.join(where)} "
                "ORDER BY m.event_time DESC LIMIT ?")
         params.append(limit)
@@ -1237,7 +1312,7 @@ class MemoryStore:
         return get_default_embedder()
 
     def _blend_vectors(self, fts_rows, query, emb, limit, kind, project,
-                       include_superseded, since=None, until=None):
+                       include_superseded, since=None, until=None, extra=None):
         """Merge keyword hits with vector neighbors into one ranked list.
         relevance := -bm25 + VECTOR_WEIGHT * cosine, then the usual
         salience/recency blend in _score."""
@@ -1272,6 +1347,9 @@ class MemoryStore:
             if until:
                 where.append("m.event_time < ?")
                 params.append(until)
+            if extra:
+                where += extra[0]
+                params += extra[1]
             for r in self.conn.execute(
                     f"SELECT m.*, 0.0 AS relevance FROM memory m WHERE {' AND '.join(where)}",
                     params):
@@ -1309,7 +1387,7 @@ class MemoryStore:
         return out[:limit]
 
     def _recall_fts(self, query, mode, limit, kind, project, include_superseded,
-                    since=None, until=None, keep=None):
+                    since=None, until=None, keep=None, extra=None, newest=False):
         where = ["memory_fts MATCH ?"]
         params: list = [_fts_query(query, mode)]
         if kind:
@@ -1327,6 +1405,26 @@ class MemoryStore:
         if until:
             where.append("m.event_time < ?")
             params.append(until)
+        if extra:
+            where += extra[0]
+            params += extra[1]
+        if newest:
+            # every match, newest first: the time axis decides, relevance only
+            # admits (see recall's order="recent")
+            sql = f"""
+                SELECT m.*, -bm25(memory_fts, 3.0, 2.0, 1.0) AS relevance
+                FROM memory_fts JOIN memory m ON m.id = memory_fts.rowid
+                WHERE {' AND '.join(where)}
+                ORDER BY m.event_time DESC, m.id DESC LIMIT ?
+            """
+            try:
+                rows = [dict(r) for r in self.conn.execute(sql, params + [limit])]
+            except sqlite3.OperationalError:
+                return []
+            now = datetime.now()
+            for r in rows:
+                r["score"] = self._score(r, now)
+            return rows
         # column weights (name, gist, detail): a hit in the title outranks the
         # same hit buried in detail — names are searchable as of schema v2
         sql = f"""
@@ -1510,9 +1608,12 @@ class MemoryStore:
         kind: str | None = None,
         project: str | None = None,
         limit: int = 50,
+        topics: list[str] | None = None,
+        exclude_topics: list[str] | None = None,
     ) -> list[dict]:
         """Time-axis recall: what happened in [start, end), oldest first.
-        Includes superseded rows (they happened) — flagged by the caller."""
+        Includes superseded rows (they happened) — flagged by the caller.
+        `topics` / `exclude_topics` filter as in recall."""
         where = ["((m.event_time >= ? AND m.event_time < ?) "
                  "OR (m.event_time_end IS NOT NULL AND m.event_time < ? AND m.event_time_end >= ?))"]
         params: list = [start, end, end, start]
@@ -1523,6 +1624,9 @@ class MemoryStore:
             pc, pcp = self._project_clause(project)
             where.append(pc)
             params += pcp
+        tw, tp = self._topic_clause(topics, exclude_topics)
+        where += tw
+        params += tp
         # When a window holds more than `limit` rows, keep the MOST RECENT ones
         # (a busy day must never drop what just happened — the freshly-recorded
         # diary entry is exactly what "what happened today" wants), but present
@@ -1945,7 +2049,8 @@ class MemoryStore:
 
     def brief(self, *, project: str | None = None, days: int = 7,
               recent_limit: int = 8, salient_limit: int = 10,
-              useful_limit: int = 5, recent_per_project: int = 2) -> dict:
+              useful_limit: int = 5, recent_per_project: int = 2,
+              active_project: str | None = None) -> dict:
         """Session-start context brief: recent activity + most salient
         standing knowledge. Gist-only and capped — this is the cheap recall
         that opens every session; detail is always a `show` away."""
@@ -1962,15 +2067,26 @@ class MemoryStore:
         cap = recent_per_project if (not project and recent_per_project) else 0
         rank = ("ROW_NUMBER() OVER (PARTITION BY LOWER(COALESCE(m.project, '')) "
                 "ORDER BY m.event_time DESC)") if cap else "0"
+        # The project this session is IN leads the list and gets half of it:
+        # by newest-first alone, a busy automated consumer's latest rows headed
+        # every other project's pickup (2026-10-14: a session's brief opened
+        # on another project's automated rows). Other projects keep their cap.
+        if cap and active_project:
+            ac, ap = self._project_clause(active_project, col="m.project")
+            active = f"(CASE WHEN {ac} THEN 1 ELSE 0 END)"
+            acap = max(cap, recent_limit // 2)
+        else:
+            active, ap, acap = "0", [], cap
         rows = self.conn.execute(
             f"""SELECT * FROM (
-                    SELECT m.*, {rank} AS _rn FROM memory m
+                    SELECT m.*, {rank} AS _rn, {active} AS _act FROM memory m
                     WHERE m.kind = 'episodic' AND m.event_time >= ?
                       AND m.event_time <= ? {pw})
-                WHERE ? = 0 OR _rn <= ?
-                ORDER BY event_time DESC LIMIT ?""",
-            [since, now_iso, *pp, cap, cap, recent_limit]).fetchall()
-        recent = [{k: r[k] for k in r.keys() if k != "_rn"} for r in rows]
+                WHERE ? = 0 OR _rn <= (CASE WHEN _act = 1 THEN ? ELSE ? END)
+                ORDER BY _act DESC, event_time DESC LIMIT ?""",
+            [*ap, since, now_iso, *pp, cap, acap, cap, recent_limit]).fetchall()
+        recent = [{**{k: r[k] for k in r.keys() if k not in ("_rn", "_act")},
+                   "in_active_project": bool(r["_act"])} for r in rows]
         recent_folded: dict[str, int] = {}
         if cap:
             shown: dict[str, int] = {}

@@ -64,7 +64,7 @@ active development branch and can change through the day; for a stable checkout,
 install a tagged release instead:
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.9.0"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.10.0"
 ```
 
 Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
@@ -103,6 +103,11 @@ python3 -m fornixdb recall "subject recall ranking"
 # recall by time (natural phrases go in the positional argument;
 # --since/--until take explicit dates)
 python3 -m fornixdb timeline "last thursday"
+
+# a program checking "have I already done this lately?" — a name is a handle:
+# storing under it again supersedes the old version (history kept, `lineage`)
+python3 -m fornixdb store --name job-4711 --topic decision --gist "rejected: job 4711"
+python3 -m fornixdb recall "rejected" --order recent --exclude-topic chatter
 
 # drill into detail
 python3 -m fornixdb show <id>
