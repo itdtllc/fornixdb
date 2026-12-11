@@ -29,28 +29,14 @@ from pathlib import Path
 from ..core import MemoryStore, now_iso
 from ..multistore import get_config
 from ..proactive import active_project_from_cwd
-from .claude_code_transcripts import (MAX_DETAIL_PROMPT, MAX_GIST_PROMPT,
-                                      summarize_session)
+from .claude_code_transcripts import compose_session, summarize_session
 
 SOURCE = "claude-code-transcript"  # same tag as the back-fill, so each skips
                                    # sessions the other has already captured
 
 
 def _compose(s: dict, path: Path, project: str) -> tuple[str, str]:
-    date = s["started"][:10]
-    gist = (f"Session {date} ({s['user_turns']} user turns"
-            + (f", branch {s['branch']}" if s["branch"] else "")
-            + f"): {s['first_prompt'][:MAX_GIST_PROMPT]}")
-    detail = (
-        f"Claude Code session {s['session_id']}\n"
-        f"Project dir: {s['cwd'] or path.parent}\n"
-        f"Span: {s['started']} → {s['ended']}\n"
-        f"Turns: {s['user_turns']} user / {s['assistant_turns']} assistant\n\n"
-        f"Opening request:\n{s['first_prompt'][:MAX_DETAIL_PROMPT]}\n\n"
-        f"Closing request:\n{s['last_prompt'][:MAX_DETAIL_PROMPT]}\n\n"
-        f"Full transcript: {path}"
-    )
-    return gist, detail
+    return compose_session(s, path)
 
 
 def capture_session(store: MemoryStore, transcript_path: str | Path,
@@ -155,6 +141,8 @@ def main(argv=None) -> int:
                           f"{r['imported']}, skipped {r['skipped']}", file=sys.stderr)
     except Exception as e:  # never make ending a session look like an error
         print(f"fornixdb session-end: error: {e}", file=sys.stderr)
+        from .. import errlog   # ...but never let it vanish either
+        errlog.record(args.db, "hook session-end", e)
     return 0
 
 

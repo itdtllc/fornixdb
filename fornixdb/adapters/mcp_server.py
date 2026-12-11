@@ -386,6 +386,7 @@ def _line(m: dict) -> str:
 class FornixMCP:
     def __init__(self, db_path=None, shared=True):
         self.store = MemoryStore(db_path=db_path)
+        self._db_path = db_path      # where the failure journal goes (errlog)
         self.stores = open_stores(self.store, shared=shared)
         # Ids written during this connection — the natural "this session"
         # boundary for an end-of-session dedup/supersede review (recent_writes).
@@ -945,6 +946,8 @@ class FornixMCP:
                 return reply({"content": [{"type": "text", "text": f"refused: {e}"}],
                               "isError": True})
             except Exception as e:          # never crash the session over one call
+                from .. import errlog       # ...and never lose the failure either
+                errlog.record(self._db_path, f"mcp {name}", e)
                 return reply({"content": [{"type": "text", "text": f"error: {e}"}],
                               "isError": True})
         if mid is None:

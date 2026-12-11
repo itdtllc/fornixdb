@@ -218,6 +218,8 @@ def main(argv=None) -> int:
                 }}))
     except Exception as e:  # never make a tool call look like it failed
         print(f"fornixdb rhythmic-recall: error: {e}", file=sys.stderr)
+        from .. import errlog   # ...but never let it vanish either
+        errlog.record(args.db, "hook rhythmic-recall", e)
     return 0
 
 

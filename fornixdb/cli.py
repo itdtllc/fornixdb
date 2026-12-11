@@ -285,6 +285,11 @@ def main(argv: list[str] | None = None) -> int:
                     help=f"character budget for the output. "
                          f"Default {DEFAULT_MAX_CHARS}; 0 = unlimited")
 
+    erp = sub.add_parser("errors", help="FornixDB failures that callers swallowed "
+                                        "(the error_log.jsonl beside the store)")
+    erp.add_argument("--hours", type=float, default=24 * 7,
+                     help="how far back to list (default: 168 = one week)")
+
     rm = sub.add_parser("remind", help='prospective memory: fornixdb remind '
                                        '"talk to Joe about his vacation plans" --when "tomorrow 9am"')
     rm.add_argument("what", help="the intention to surface when it's time")
@@ -807,10 +812,18 @@ def main(argv: list[str] | None = None) -> int:
                   file=sys.stderr)
             return 0
 
-    store = MemoryStore(db_path=args.db)
-    stores = open_stores(store, shared=not args.no_shared)
+    stores: list = []
     try:
+        store = MemoryStore(db_path=args.db)
+        stores = open_stores(store, shared=not args.no_shared)
         return _dispatch(p, args, store, stores)
+    except Exception as e:
+        # Still raised — the caller sees exactly what it saw before — but also
+        # journaled, because the callers that matter most (background
+        # programs, hooks) discard stderr and the exit status (see errlog).
+        from . import errlog
+        errlog.record(args.db, f"cli {args.cmd}", e)
+        raise
     finally:
         # Windows can't unlink an open file (W1, PC install 2026-06-12), so an
         # in-process caller's TemporaryDirectory teardown needs these closed.
@@ -827,11 +840,14 @@ def _dispatch(p, args, store, stores) -> int:
     elif args.cmd == "store":
         target = stores[-1][1] if (args.shared and len(stores) > 1) else store
         if args.project is None and not args.shared:
-            from .context import known_project_for_cwd
-            args.project = known_project_for_cwd(target)
+            from .context import project_for_write
+            args.project, why = project_for_write(target, args.gist)
             if args.project:
-                print(f"  project: {args.project} (from the working directory; "
-                      f"--project '' files it under none)", file=sys.stderr)
+                src = ("named at the start of the gist" if why == "gist"
+                       else "from the working directory")
+                print(f"  project: {args.project} ({src}; --project <name> "
+                      f"overrides, --project '' files it under none)",
+                      file=sys.stderr)
         elif args.project == "":
             args.project = None
         try:
@@ -894,6 +910,21 @@ def _dispatch(p, args, store, stores) -> int:
                   f"(cos {sug['cosine']}) — if this updates it, "
                   f"`supersede {sug['id']} {mem_id}`; if related, "
                   f"`link {mem_id} {sug['id']}`", file=sys.stderr)
+
+    elif args.cmd == "errors":
+        from . import errlog
+        log = errlog.path_for_store(store)
+        errs = errlog.recent(log, args.hours)
+        if args.json:
+            print(json.dumps(errs, indent=2))
+        elif not errs:
+            print(f"no FornixDB failures in the last {args.hours:g}h"
+                  + (f" ({log})" if log else " (in-memory store: no journal)"))
+        else:
+            for e in errs:
+                print(f"{e.get('ts')}  {e.get('where')}  {e.get('error')}: "
+                      f"{e.get('message')}")
+            print(f"({len(errs)} in the last {args.hours:g}h — {log})")
 
     elif args.cmd == "remind":
         from .prospective import remind
@@ -968,6 +999,8 @@ def _dispatch(p, args, store, stores) -> int:
                         active_project=active)
         if args.json:
             b["consolidation"] = consolidate_status(store)
+            from . import errlog
+            b["failures"] = errlog.recent(errlog.path_for_store(store), 24)
             print(json.dumps(b, indent=2, default=str))
         else:
             if b.get("threads"):
@@ -1003,6 +1036,12 @@ def _dispatch(p, args, store, stores) -> int:
             # markdown staleness: the dream's standing flags, revalidated
             # cheaply (mtime + distinct-pair) — one line, only when something
             # is actually still stale
+            # failures a caller swallowed (a hook, a background program) —
+            # one line, only when something actually failed
+            from . import errlog
+            err_line = errlog.summary_line(errlog.path_for_store(store))
+            if err_line:
+                print(err_line)
             from .markdown_stale import brief_line
             stale_line = brief_line(store)
             if stale_line:

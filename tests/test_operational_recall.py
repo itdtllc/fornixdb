@@ -14,7 +14,8 @@ os.environ["FORNIXDB_VECTORS"] = "off"
 
 from fornixdb import usefulness_scan as us
 from fornixdb.adapters.native_memory import ingest
-from fornixdb.context import known_project_for_cwd
+from fornixdb.context import (known_project_for_cwd, project_for_write,
+                              project_named_in_gist)
 from fornixdb.core import MemoryStore
 from fornixdb.db import connect
 from fornixdb.multistore import multi_brief, multi_recall
@@ -145,6 +146,51 @@ class TestProjectFromCwd(unittest.TestCase):
 
     def test_unknown_directory_name_stays_unfiled(self):
         self.assertIsNone(known_project_for_cwd(self.s, "/x/scratchpad"))
+
+
+class TestProjectForWrite(unittest.TestCase):
+    """An agent working on one project often runs the CLI from another directory
+    (the memory tool's own install, a host memory folder). The gist names what
+    the work was; the directory only says where the shell was."""
+
+    def setUp(self):
+        self.s = mem_store()
+        for label in ("Widgets", "GardenPlanner", "toolhome"):
+            for i in range(5):
+                self.s.store(f"{label} fact {i}", project=label)
+        self.s.store("one stray row", project="Lens")   # tiny, accidental label
+
+    def tearDown(self):
+        self.s.close()
+
+    def test_project_named_at_gist_head_beats_the_directory(self):
+        self.assertEqual(
+            project_for_write(self.s, "Widgets 2026-01-05: gears fixed", "/x/toolhome"),
+            ("Widgets", "gist"))
+
+    def test_leading_date_then_spaced_name(self):
+        self.assertEqual(
+            project_named_in_gist(self.s, "2026-01-05: Garden Planner 1.2 shipped"),
+            "GardenPlanner")
+
+    def test_mid_sentence_mention_does_not_refile(self):
+        self.assertEqual(
+            project_for_write(self.s, "fixed the cache that Widgets also uses",
+                              "/x/toolhome"),
+            ("toolhome", "cwd"))
+
+    def test_tiny_accidental_label_never_captures_a_gist(self):
+        self.assertIsNone(project_named_in_gist(self.s, "Lens flare tuning notes"))
+
+    def test_host_memory_directory_is_not_a_project(self):
+        self.s.store("x", project="memory")
+        home_mem = str(Path.home() / ".claude" / "projects" / "k" / "memory")
+        self.assertEqual(project_for_write(self.s, "note with no name", home_mem),
+                         (None, ""))
+
+    def test_nothing_named_and_unknown_directory_is_unfiled(self):
+        self.assertEqual(project_for_write(self.s, "plain note", "/x/elsewhere"),
+                         (None, ""))
 
 
 class TestBriefActiveProject(unittest.TestCase):

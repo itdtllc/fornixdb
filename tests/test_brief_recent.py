@@ -45,6 +45,25 @@ class TestBriefRecent(unittest.TestCase):
         self.assertEqual(b["recent_folded"], {"busyfeed": 18})
         self.assertNotIn("_rn", b["recent"][0])
 
+    def test_automated_volume_listed_as_count_only(self):
+        # A project at machine rate gets its count, not two slots of log lines.
+        from fornixdb.core import BRIEF_BULK_PER_WEEK
+        for i in range(BRIEF_BULK_PER_WEEK):
+            self._epi(f"scan chatter {i}", "busyfeed", i * 0.1)
+        quiet = self._epi("real work session", "quietproj", 30)
+        b = self.s.brief()
+        self.assertEqual([r["id"] for r in b["recent"]], [quiet])
+        self.assertEqual(b["recent_folded"], {"busyfeed": BRIEF_BULK_PER_WEEK})
+
+    def test_automated_volume_shown_when_working_in_it(self):
+        from fornixdb.core import BRIEF_BULK_PER_WEEK
+        for i in range(BRIEF_BULK_PER_WEEK):
+            self._epi(f"scan chatter {i}", "BusyFeed", i * 0.1)
+        b = self.s.brief(active_project="busyfeed")
+        self.assertTrue(any(r["project"] == "BusyFeed" for r in b["recent"]))
+        b = self.s.brief(project="busyfeed")
+        self.assertEqual(len(b["recent"]), 8)
+
     def test_newest_first_after_cap(self):
         older = self._epi("older work", "quietproj", 10)
         newer = self._epi("newer chatter", "busyfeed", 1)

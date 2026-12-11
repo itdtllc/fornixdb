@@ -307,6 +307,17 @@ def diagnose(store, *, host_paths=DEFAULT_HOST_SETTINGS) -> list[dict]:
                     "msg": f"operating-levels ladder is incoherent — a level above "
                            f"an off level is on (set directly via `config`). "
                            f"`level {rung}` re-normalizes to a clean rung"})
+    # failures a caller swallowed (hooks, background programs, MCP calls):
+    # the one health problem no other check can see, because the callers that
+    # hit it were built not to report it
+    from . import errlog
+    errs = errlog.recent(errlog.path_for_store(store), 24 * 7)
+    if errs:
+        last = errs[-1]
+        out.append({"level": "warn",
+                    "msg": f"{len(errs)} FornixDB failure(s) in the last 7 days, "
+                           f"last {last.get('ts')} in {last.get('where')}: "
+                           f"{last.get('error')} — `fornixdb errors` lists them"})
     out.extend(config_integrity(store))
     return out
 

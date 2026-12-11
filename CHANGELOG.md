@@ -9,6 +9,65 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.11.0] - 2026-12-10
+
+*Nothing lost, nothing misfiled.* A memory is only as good as what lands in
+it and where. Failures that hooks and background callers used to swallow now
+leave a record you can read back. Session rows hold only the owner's words
+and say how a session ended as well as how it began. A memory written without
+a project is filed under the project its gist names instead of wherever the
+shell happened to be. Reminders understand dates the way people write them,
+and a project writing at machine rate no longer crowds the brief.
+
+### Added
+- **A failure journal.** Failures that a caller deliberately swallows, from
+  a host hook, an MCP call, or a background program using the CLI, are now
+  appended to `error_log.jsonl` beside the store: time, command and
+  exception, never the memory content. `brief` shows a one-line count when
+  anything failed in the last 24 hours, `doctor` warns about failures in the
+  last week, and the new `fornixdb errors [--hours N]` lists them. The CLI
+  still raises exactly as before, and hooks still never make a prompt or a
+  tool call look like it failed. The failure is just no longer lost.
+
+### Changed
+- **Session rows say how a session ended, not only how it began.** The row
+  written for each Claude Code session now carries the last substantive
+  request beside the opening one, skipping a closing "save what's necessary
+  so I can exit", and its detail lists the owner's requests in order (long
+  sessions keep the first and last fifteen). The back-fill and the
+  SessionEnd hook share one composer, so the two can no longer drift.
+- **`brief` lists a project writing at machine rate as a count only.** A
+  project with 50 or more episodic rows a week (scaled to `--days`) no
+  longer takes slots in "recent sessions" at all. It appears in the
+  "also:" line with its full count. Working in that project, or passing
+  `--project`, shows its rows as before.
+
+### Fixed
+- **Session rows hold only the owner's words.** Claude Code also puts text
+  the owner never typed into the user channel: messages from other sessions
+  and subagents, compaction summaries, image-size notes, skill bodies and
+  usage-limit notices. All of it was reaching session gists, some as raw
+  `<cross-session-message …>` markup. Every such entry is flagged in the
+  transcript and is now dropped like a tool result, and no longer counts as
+  a turn. A session another session opened is labeled with the sender's
+  name, never its text.
+- **`remind --when` understands dates the way people write them.** An ISO
+  date with a time (`2026-10-28 9am`, `2026-10-28 at 15:30`), abbreviated
+  months (`oct 28 at 9am`, `sept 3`, `aug. 3`), ordinals (`july 20th`) and an
+  explicit year (`oct 1, 2026 at 2pm`) now all parse. A dated phrase that is
+  already past is refused, not moved to next year.
+- **`store` files a memory under the project its gist names.** Since 1.10.0
+  an unlabeled `store` took its project from the working directory. Agents
+  often run the CLI from somewhere other than their project, such as the
+  memory tool's own install or a host AI's memory folder, so their notes
+  were filed under the wrong project. Now a known project named at the start
+  of the gist ("Garden 2026-05-01: …", or after a leading date) wins. The
+  working directory is the fallback, and a host AI's memory folder
+  (`~/.claude/…` and the like) is never read as a project. Only labels with
+  five or more rows, or owner-declared aliases, can match, so a stray
+  one-row label that is also an ordinary word can't capture gists. `store`
+  prints which rule filed the row. `--project` still overrides.
+
 ## [1.10.0] - 2026-10-14
 
 *Have I done this lately?* Programs that use the store as a running record of

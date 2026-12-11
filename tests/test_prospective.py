@@ -83,6 +83,27 @@ class TestParseDue(unittest.TestCase):
         self.assertEqual(self.d("2026-08-01"), datetime(2026, 8, 1, 9))
         self.assertEqual(self.d("2026-08-01T14:30"), datetime(2026, 8, 1, 14, 30))
 
+    def test_dates_as_people_write_them(self):
+        # an ISO date with a spoken clock, and abbreviated months — all
+        # rejected until 2026-10-14, when a reminder for "2026-10-28 9am"
+        # was refused at the moment it was set
+        self.assertEqual(self.d("2026-07-28 9am"), datetime(2026, 7, 28, 9))
+        self.assertEqual(self.d("2026-07-28 at 3:30pm"), datetime(2026, 7, 28, 15, 30))
+        self.assertEqual(self.d("2026-07-28 at 15:30"), datetime(2026, 7, 28, 15, 30))
+        self.assertEqual(self.d("jul 20 at 6pm"), datetime(2026, 7, 20, 18))
+        self.assertEqual(self.d("aug. 3"), datetime(2026, 8, 3, 9))
+        self.assertEqual(self.d("sept 3 9am"), datetime(2026, 9, 3, 9))
+        self.assertEqual(self.d("july 20th"), datetime(2026, 7, 20, 9))
+        self.assertEqual(self.d("oct 1, 2026 at 2pm"), datetime(2026, 10, 1, 14))
+        self.assertEqual(self.d("jan 5"), datetime(2027, 1, 5, 9))   # rolls
+
+    def test_dated_phrases_in_the_past_are_refused_not_rolled(self):
+        # with an explicit year (or an ISO date) the owner named a moment;
+        # rolling it a year forward would schedule something nobody asked for
+        for text in ("2026-07-01 9am", "july 1, 2026", "jan 5 2026 at 9am"):
+            with self.assertRaisesRegex(ValueError, "in the past"):
+                self.d(text)
+
     def test_rejections(self):
         with self.assertRaises(ValueError):
             self.d("whenever")

@@ -16,6 +16,10 @@ MONTHS = (
     "january", "february", "march", "april", "may", "june",
     "july", "august", "september", "october", "november", "december",
 )
+_MONTH_ABBR = tuple(m[:3] for m in MONTHS)
+# a month as written: full or abbreviated ("oct", "sept", "october")
+_MONTH_RE = r"(" + "|".join(
+    sorted(set(MONTHS) | set(_MONTH_ABBR) | {"sept"}, key=len, reverse=True)) + r")"
 
 
 # Spoken-word numerals → digits, applied before any pattern matching in BOTH
@@ -315,12 +319,29 @@ def parse_due(text: str, now: datetime | None = None) -> datetime:
         this_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         return at((this_start + timedelta(days=32)).replace(day=1), MORNING_H)
 
-    # "june 5" [at 3pm] — the next such date
-    m = re.fullmatch(r"(" + "|".join(MONTHS) + r")\s+(\d{1,2})", when_part)
+    # "june 5" / "oct 28th" / "october 28, 2026" [at 3pm]. Without a year it
+    # is the next such date; with one it must be in the future. Abbreviated
+    # months are how people (and AIs) write dates, and a reminder rejected for
+    # its spelling is a reminder lost.
+    m = re.fullmatch(_MONTH_RE + r"\.?\s+(\d{1,2})(?:st|nd|rd|th)?"
+                     r"(?:,?\s+(\d{4}))?", when_part)
     if m:
-        d = datetime(now.year, MONTHS.index(m.group(1)) + 1, int(m.group(2)))
+        d = datetime(int(m.group(3) or now.year),
+                     _MONTH_ABBR.index(m.group(1)[:3]) + 1, int(m.group(2)))
         due = at(d, MORNING_H)
-        return due if due > now else due.replace(year=due.year + 1)
+        if due > now:
+            return due
+        if m.group(3):
+            raise ValueError(f"That time is in the past: {text!r}")
+        return due.replace(year=due.year + 1)
+
+    # "2026-10-28 9am" / "2026-10-28 at 15:30": an ISO date with a spoken
+    # clock. fromisoformat below takes only a pure ISO stamp.
+    if clock and re.fullmatch(r"\d{4}-\d{2}-\d{2}", when_part):
+        due = at(datetime.fromisoformat(when_part), MORNING_H)
+        if due <= now:
+            raise ValueError(f"That time is in the past: {text!r}")
+        return due
 
     # bare clock time: "at 9am" / "9am" / "15:30" — today, rolled if past
     if clock and when_part in ("", "at"):

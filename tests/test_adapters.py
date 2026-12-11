@@ -4,7 +4,8 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 
-from fornixdb.adapters.claude_code_transcripts import import_project_dir, summarize_session
+from fornixdb.adapters.claude_code_transcripts import (compose_session, import_project_dir,
+                                                 summarize_session)
 from fornixdb.adapters.markdown_import import import_directory, parse_frontmatter
 from fornixdb.adapters.markdown_doc import import_document, slugify
 from fornixdb.adapters.markdown_export import export_directory
@@ -265,6 +266,83 @@ class TestTranscriptImport(unittest.TestCase):
             blob = row["gist"] + detail
             self.assertNotIn(sentinel, blob)
             self.assertNotIn("evil.example", blob)
+
+    def test_harness_entries_never_ingested(self):
+        # B2: Claude Code also puts text the owner never typed in the user
+        # channel — image notes, compaction summaries, other sessions' messages
+        # — and flags each one. None may reach a gist or detail, and none
+        # counts as a turn; a peer opener is named, never quoted.
+        sentinel = "PEER_SENTINEL_XYZ"
+        with tempfile.TemporaryDirectory() as d:
+            lines = [
+                _transcript_line(
+                    "user", "2026-06-03T12:00:00.000Z",
+                    "Another Claude session sent a message:\n<cross-session-"
+                    f'message from="uds:/tmp/x.sock" from-name="desk-7">{sentinel}'
+                    "</cross-session-message>", isMeta=True, cwd="/tmp/p",
+                    origin={"kind": "peer", "name": "desk-7", "body": sentinel}),
+                _transcript_line("user", "2026-06-03T12:00:05.000Z",
+                                 "[Image: original 2752x918, displayed at "
+                                 "2000x667.]", isMeta=True),
+                _transcript_line("user", "2026-06-03T12:00:10.000Z",
+                                 "Ship the freeze fix to the server",
+                                 origin={"kind": "human"}),
+                _transcript_line("user", "2026-06-03T12:30:00.000Z",
+                                 f"This session is being continued… {sentinel}",
+                                 isCompactSummary=True),
+                _transcript_line("user", "2026-06-03T12:40:00.000Z",
+                                 "Now verify the deploy log is clean"),
+                _transcript_line("user", "2026-06-03T12:50:00.000Z",
+                                 "save what is necessary so I can exit"),
+            ]
+            Path(d, "h.jsonl").write_text("\n".join(lines))
+            s = summarize_session(Path(d, "h.jsonl"))
+            self.assertEqual(s["user_turns"], 3)
+            self.assertEqual(s["opened_by"], "desk-7")
+            self.assertEqual(s["first_prompt"], "Ship the freeze fix to the server")
+            # the sign-off is not what the session ended on
+            self.assertEqual(s["closing_prompt"],
+                             "Now verify the deploy log is clean")
+            store = mem_store()
+            import_project_dir(store, d)
+            row = store.timeline("2026-06-03T00:00:00", "2026-06-04T00:00:00")[0]
+            detail = store.show(row["id"], reinforce=False)["detail"] or ""
+        self.assertNotIn(sentinel, row["gist"] + detail)
+        self.assertNotIn("cross-session", row["gist"] + detail)
+        self.assertIn("opened by a message from desk-7", row["gist"])
+        self.assertIn("last ask: Now verify the deploy log", row["gist"])
+        self.assertIn("Closing request:\nsave what is necessary", detail)
+
+    def test_peer_only_session_still_recorded_without_peer_text(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "p.jsonl").write_text("\n".join([
+                _transcript_line("user", "2026-06-03T12:00:00.000Z",
+                                 "Another Claude session sent a message: SECRET",
+                                 isMeta=True, origin={"kind": "peer",
+                                                      "name": "pc-<b>"}),
+                _transcript_line("assistant", "2026-06-03T12:01:00.000Z", "ok"),
+            ]))
+            s = summarize_session(Path(d, "p.jsonl"))
+        gist, detail = compose_session(s, Path(d, "p.jsonl"))
+        self.assertEqual(s["user_turns"], 0)
+        self.assertIn("opened by a message from pc-b", gist)  # name sanitized
+        self.assertNotIn("SECRET", gist + detail)
+
+    def test_gist_stays_in_the_measured_band(self):
+        long = "word " * 200
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "l.jsonl").write_text("\n".join([
+                _transcript_line("user", "2026-06-03T12:00:00.000Z", long,
+                                 gitBranch="main"),
+                _transcript_line("user", "2026-06-03T13:00:00.000Z", long),
+            ] + [_transcript_line("user", f"2026-06-03T13:{i:02d}:00.000Z",
+                                  f"request number {i}") for i in range(40)]))
+            s = summarize_session(Path(d, "l.jsonl"))
+        gist, detail = compose_session(s, Path(d, "l.jsonl"))
+        from fornixdb.core import GIST_MAX_CHARS
+        self.assertLessEqual(len(gist), GIST_MAX_CHARS)
+        self.assertIn("Owner requests in order (42)", detail)
+        self.assertIn("… 12 more …", detail)
 
     def test_import_idempotent_and_episodic(self):
         s = mem_store()

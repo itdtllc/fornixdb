@@ -181,6 +181,87 @@ def known_project_for_cwd(store, cwd: str | None = None) -> str | None:
     return project_canon_map(store).get(_norm(name))
 
 
+# A gist that names its project usually OPENS with it ("Garden 2026-05-01: …",
+# "2026-05-01: Garden …"). Skip one leading date (with an optional time/range
+# tail and a colon), then look at the first few words.
+_LEADING_DATE = re.compile(r"^\s*\d{4}-\d{2}-\d{2}\S*:?\s*")
+_HEAD_WORD = re.compile(r"[A-Za-z0-9][A-Za-z0-9.&'_-]*")
+_HEAD_WORDS = 4
+MIN_ROWS_FOR_GIST_MATCH = 5
+
+
+def _compact(s: str) -> str:
+    """Fold a label or phrase for head matching: case, spaces, '-', '_' and a
+    trailing '.' dropped, so 'Garden Planner' and 'GardenPlanner' meet."""
+    return re.sub(r"[\s_\-]+", "", s or "").lower().rstrip(".")
+
+
+def project_named_in_gist(store, gist: str | None) -> str | None:
+    """The known project a gist names in its opening words, canonicalized — else
+    None. Only labels the store already knows (stored or aliased) match, and only
+    as whole words at the head of the gist (after one optional leading date), so
+    a project mentioned mid-sentence never re-files a row. Longest match wins
+    ('Garden Planner' beats 'Garden')."""
+    if not gist:
+        return None
+    head = _LEADING_DATE.sub("", gist, count=1)
+    words = _HEAD_WORD.findall(head[:200])[:_HEAD_WORDS]
+    if not words:
+        return None
+    canon = project_canon_map(store)
+    # Only ESTABLISHED labels: a label minted once or twice by accident (an
+    # ordinary word like a language or vendor name) must not capture every gist
+    # that happens to open with that word. Owner-declared aliases always count.
+    established = {_norm(p) for p, n in _stored_label_counts(store)
+                   if n >= MIN_ROWS_FOR_GIST_MATCH}
+    for group in alias_groups(store):
+        established |= group
+    compact = {_compact(k): v for k, v in canon.items()
+               if _compact(k) and (k in established or _norm(v) in established)}
+    for n in range(len(words), 0, -1):
+        hit = compact.get(_compact("".join(words[:n])))
+        if hit:
+            return hit
+    return None
+
+
+def _is_host_memory_dir(path) -> bool:
+    """A host AI's own memory/config directory (e.g. ~/.claude/…/memory) — where
+    an agent edits its notes, not a project. Its basename says nothing about
+    what the work was."""
+    from pathlib import Path
+    try:
+        p = Path(path).resolve()
+        home = Path.home().resolve()
+    except (OSError, RuntimeError):
+        return False
+    try:
+        rel = p.relative_to(home)
+    except ValueError:
+        return False
+    return bool(rel.parts) and rel.parts[0] in {".claude", ".codex", ".gemini"}
+
+
+def project_for_write(store, gist: str | None, cwd: str | None = None) -> tuple[str | None, str]:
+    """The project an unlabeled `store` call should be filed under, and why.
+
+    Precedence: a known project named at the head of the gist ('gist') > the
+    working directory, when its name is a known project and it is not a host
+    AI's memory directory ('cwd') > none. The gist wins because agents in one
+    project routinely run the CLI from another directory (the memory tool's
+    own install, a host memory folder); the gist is what the agent actually
+    wrote about."""
+    named = project_named_in_gist(store, gist)
+    if named:
+        return named, "gist"
+    import os
+    where = cwd or os.getcwd()
+    if _is_host_memory_dir(where):
+        return None, ""
+    from_cwd = known_project_for_cwd(store, where)
+    return (from_cwd, "cwd") if from_cwd else (None, "")
+
+
 def declarable_labels(store) -> set[str]:
     """Labels a prompt can name to declare a project: the store's distinct
     project values plus every alias label. Topics are deliberately excluded — too

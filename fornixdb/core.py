@@ -119,6 +119,9 @@ def _canonical_project(store, project):
 # Kept as a separate constant rather than shared because core cannot import
 # consolidate (cycle) and the two answer different questions.
 GIST_MAX_CHARS = 400
+# A project writing this many episodic rows a week is an automated consumer, not
+# sessions: the brief lists it as a count only (see MemoryStore.brief).
+BRIEF_BULK_PER_WEEK = 50
 GIST_MIN_HEAD = 120       # never leave a stub gist: a split this early is worse
                           # than a slightly long one, so fall back instead
 _GIST_BOUNDARIES = ("\n\n", ". ", "! ", "? ", ".\n", "!\n", "?\n")
@@ -2077,14 +2080,38 @@ class MemoryStore:
             acap = max(cap, recent_limit // 2)
         else:
             active, ap, acap = "0", [], cap
+        # Per-project episodic volume in the window. A project writing at
+        # machine rate gets no rows here at all, only its count: even capped at
+        # two, its slots were log lines (2026-10-19: one consumer wrote 1017 of
+        # ~1080 rows in a week; the busiest human-driven project wrote 17).
+        # Working IN that project, or filtering to it, shows its rows as usual.
+        volume = {} if not cap else {
+            r["key"]: (r["label"], r["n"]) for r in self.conn.execute(
+                """SELECT MIN(project) AS label,
+                          LOWER(COALESCE(project, '')) AS key, count(*) AS n
+                   FROM memory WHERE kind = 'episodic'
+                     AND event_time >= ? AND event_time <= ?
+                   GROUP BY key""", [since, now_iso])}
+        bulk_min = max(1, round(BRIEF_BULK_PER_WEEK * days / 7))
+        active_keys = set()
+        if active_project:
+            from .context import project_equivalents  # lazy: import cycle
+            active_keys = {str(lb).lower() for lb in
+                           project_equivalents(self, active_project)}
+            active_keys.add(active_project.strip().lower())
+        bulk = [k for k, (_l, n) in volume.items()
+                if n >= bulk_min and k not in active_keys]
+        bw = (f"AND LOWER(COALESCE(m.project, '')) NOT IN "
+              f"({', '.join('?' * len(bulk))})") if bulk else ""
         rows = self.conn.execute(
             f"""SELECT * FROM (
                     SELECT m.*, {rank} AS _rn, {active} AS _act FROM memory m
                     WHERE m.kind = 'episodic' AND m.event_time >= ?
-                      AND m.event_time <= ? {pw})
+                      AND m.event_time <= ? {pw} {bw})
                 WHERE ? = 0 OR _rn <= (CASE WHEN _act = 1 THEN ? ELSE ? END)
                 ORDER BY _act DESC, event_time DESC LIMIT ?""",
-            [*ap, since, now_iso, *pp, cap, acap, cap, recent_limit]).fetchall()
+            [*ap, since, now_iso, *pp, *bulk, cap, acap, cap,
+             recent_limit]).fetchall()
         recent = [{**{k: r[k] for k in r.keys() if k not in ("_rn", "_act")},
                    "in_active_project": bool(r["_act"])} for r in rows]
         recent_folded: dict[str, int] = {}
@@ -2093,15 +2120,10 @@ class MemoryStore:
             for r in recent:
                 key = (r["project"] or "").lower()
                 shown[key] = shown.get(key, 0) + 1
-            for r in self.conn.execute(
-                    """SELECT MIN(project) AS label,
-                              LOWER(COALESCE(project, '')) AS key, count(*) AS n
-                       FROM memory WHERE kind = 'episodic'
-                         AND event_time >= ? AND event_time <= ?
-                       GROUP BY key""", [since, now_iso]):
-                hidden = r["n"] - shown.get(r["key"], 0)
-                if hidden > 0 and r["key"] in shown:
-                    recent_folded[r["label"] or "-"] = hidden
+            for key, (label, n) in volume.items():
+                hidden = n - shown.get(key, 0)
+                if hidden > 0 and (key in shown or key in bulk):
+                    recent_folded[label or "-"] = hidden
         # overfetch, then rank by EFFECTIVE salience so stale high-salience
         # rows sink and reinforced ones surface (P3a decay)
         cand = [dict(r) for r in self.conn.execute(

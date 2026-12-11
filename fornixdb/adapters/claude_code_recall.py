@@ -107,6 +107,8 @@ def main(argv=None) -> int:
                 print(block)
     except Exception as e:  # never make submitting a prompt look like an error
         print(f"fornixdb proactive-recall: error: {e}", file=sys.stderr)
+        from .. import errlog   # ...but never let it vanish either
+        errlog.record(args.db, "hook proactive-recall", e)
     return 0
 
 

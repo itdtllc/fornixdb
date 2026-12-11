@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -29,7 +30,11 @@ from ..core import MemoryStore
 from ..proactive import active_project_from_cwd
 
 MAX_GIST_PROMPT = 140
+MAX_GIST_CLOSING = 110    # opening + closing keeps the gist in the 301-400
+                          # band core.GIST_MAX_CHARS measured as most-used
 MAX_DETAIL_PROMPT = 600
+MAX_LISTED_PROMPT = 180   # each entry of the detail's request list
+MAX_LISTED = 30           # list at most this many; the middle is elided
 
 
 def _to_local(ts: str) -> str:
@@ -70,12 +75,62 @@ def _is_real_prompt(text: str) -> bool:
     return bool(t) and not t.startswith("<") and not t.startswith("Caveat:")
 
 
+def _is_harness_entry(d: dict) -> bool:
+    """True for `user`-typed entries Claude Code injects itself: image-size
+    notes, skill bodies, usage-limit notices, compaction summaries (model
+    text), and messages from OTHER sessions or subagents (another model's
+    words). Claude Code flags every one of them; none is the owner speaking,
+    so like tool results they never reach a row (B2). Measured 2026-10-19 over
+    every local transcript: the flags caught all 476 such entries and no
+    prompt the owner typed."""
+    if d.get("isMeta") or d.get("isCompactSummary"):
+        return True
+    origin = d.get("origin")
+    return isinstance(origin, dict) and origin.get("kind") not in (None, "human")
+
+
+def _peer_name(d: dict) -> str | None:
+    """The sender's session name for a peer message — a label, never its text."""
+    origin = d.get("origin")
+    if not isinstance(origin, dict) or origin.get("kind") != "peer":
+        return None
+    name = re.sub(r"[^\w.-]", "", str(origin.get("name") or ""))[:40]
+    return name or "another session"
+
+
+# "save what is necessary so I can exit" closes most sessions. It says nothing
+# about the session, so the closing line shown is the last request before it.
+_SIGN_OFF = re.compile(r"\b(exit|quit|log ?off|sign ?off|go to (sleep|bed)|"
+                       r"wrap (it )?up|call it a (day|night))\b", re.I)
+_SAVE = re.compile(r"\b(save|store|record|remember)", re.I)
+
+
+def _is_sign_off(text: str) -> bool:
+    return (len(text) <= 240 and bool(_SIGN_OFF.search(text))
+            and bool(_SAVE.search(text)))
+
+
+def _is_substantive(text: str) -> bool:
+    return len(text.split()) >= 3 and not _is_sign_off(text)
+
+
+def _clip(text: str, n: int) -> str:
+    """Cut at a word boundary, marked, so a line never ends mid-word."""
+    if len(text) <= n:
+        return text
+    cut = text.rfind(" ", 0, n)
+    return text[:cut if cut > n // 2 else n].rstrip(" ,;:") + "…"
+
+
 def summarize_session(path: Path) -> dict | None:
-    """One pass over a transcript: time span, branch, counts, first/last prompts."""
+    """One pass over a transcript: time span, branch, counts, the owner's
+    prompts (first, last, last substantive, all), and who opened it if another
+    session did."""
     session_id = path.stem
     first_ts = last_ts = None
     branch = cwd = None
     user_prompts: list[str] = []
+    opened_by = None
     assistant_turns = 0
 
     with path.open(encoding="utf-8") as fh:
@@ -94,14 +149,20 @@ def summarize_session(path: Path) -> dict | None:
                     continue  # tool payload, not a prompt — never ingested (B2)
                 branch = d.get("gitBranch") or branch
                 cwd = d.get("cwd") or cwd
+                if _is_harness_entry(d):
+                    if not user_prompts and opened_by is None:
+                        opened_by = _peer_name(d)
+                    continue  # not the owner's words — never ingested (B2)
                 text = _text_of(content)
                 if _is_real_prompt(text):
                     user_prompts.append(" ".join(text.split()))
             elif d.get("type") == "assistant" and not d.get("isSidechain"):
                 assistant_turns += 1
 
-    if not first_ts or not user_prompts:
+    if not first_ts or not (user_prompts or opened_by):
         return None  # empty / non-conversation file
+    closing = next((p for p in reversed(user_prompts[1:]) if _is_substantive(p)),
+                   None)
     return {
         "session_id": session_id,
         "started": _to_local(first_ts),
@@ -110,9 +171,55 @@ def summarize_session(path: Path) -> dict | None:
         "cwd": cwd,
         "user_turns": len(user_prompts),
         "assistant_turns": assistant_turns,
-        "first_prompt": user_prompts[0],
-        "last_prompt": user_prompts[-1],
+        "first_prompt": user_prompts[0] if user_prompts else "",
+        "last_prompt": user_prompts[-1] if user_prompts else "",
+        "closing_prompt": closing,
+        "prompts": user_prompts,
+        "opened_by": opened_by,
     }
+
+
+def compose_session(s: dict, path: Path, fallback_dir=None) -> tuple[str, str]:
+    """The gist and detail for one summarized session. Shared by the back-fill
+    and the SessionEnd hook so the two can never drift apart."""
+    head = (f"Session {s['started'][:10]} ({s['user_turns']} user turns"
+            + (f", branch {s['branch']}" if s["branch"] else "")
+            + (f", opened by a message from {s['opened_by']}"
+               if s["opened_by"] else "") + ")")
+    if s["first_prompt"]:
+        gist = f"{head}: {_clip(s['first_prompt'], MAX_GIST_PROMPT)}"
+    else:
+        gist = f"{head}: no request from the owner"
+    if s["closing_prompt"]:
+        gist += f" — last ask: {_clip(s['closing_prompt'], MAX_GIST_CLOSING)}"
+
+    parts = [
+        f"Claude Code session {s['session_id']}\n"
+        f"Project dir: {s['cwd'] or fallback_dir or path.parent}\n"
+        f"Span: {s['started']} → {s['ended']}\n"
+        f"Turns: {s['user_turns']} user / {s['assistant_turns']} assistant"]
+    if s["opened_by"]:
+        parts.append(f"Opened by a message from {s['opened_by']} "
+                     "(another session's words; not stored).")
+    if s["first_prompt"]:
+        parts.append(f"Opening request:\n{s['first_prompt'][:MAX_DETAIL_PROMPT]}")
+    if s["closing_prompt"]:
+        parts.append(f"Last substantive request:\n"
+                     f"{s['closing_prompt'][:MAX_DETAIL_PROMPT]}")
+    if s["last_prompt"] and s["last_prompt"] not in (s["first_prompt"],
+                                                     s["closing_prompt"]):
+        parts.append(f"Closing request:\n{s['last_prompt'][:MAX_DETAIL_PROMPT]}")
+    prompts = s["prompts"]
+    if len(prompts) > 2:
+        shown = [_clip(p, MAX_LISTED_PROMPT) for p in prompts]
+        if len(shown) > MAX_LISTED:
+            half = MAX_LISTED // 2
+            shown = (shown[:half] + [f"… {len(shown) - 2 * half} more …"]
+                     + shown[-half:])
+        parts.append(f"Owner requests in order ({len(prompts)}):\n"
+                     + "\n".join(f"- {p}" for p in shown))
+    parts.append(f"Full transcript: {path}")
+    return gist, "\n\n".join(parts)
 
 
 def import_project_dir(store: MemoryStore, project_dir: str | Path) -> dict:
@@ -139,19 +246,7 @@ def import_project_dir(store: MemoryStore, project_dir: str | Path) -> dict:
         # Derive project from the session's actual working dir, not the launch
         # dir baked into project_dir's name.
         project = active_project_from_cwd(s["cwd"]) or dir_project
-        date = s["started"][:10]
-        gist = (f"Session {date} ({s['user_turns']} user turns"
-                + (f", branch {s['branch']}" if s["branch"] else "")
-                + f"): {s['first_prompt'][:MAX_GIST_PROMPT]}")
-        detail = (
-            f"Claude Code session {session_id}\n"
-            f"Project dir: {s['cwd'] or project_dir}\n"
-            f"Span: {s['started']} → {s['ended']}\n"
-            f"Turns: {s['user_turns']} user / {s['assistant_turns']} assistant\n\n"
-            f"Opening request:\n{s['first_prompt'][:MAX_DETAIL_PROMPT]}\n\n"
-            f"Closing request:\n{s['last_prompt'][:MAX_DETAIL_PROMPT]}\n\n"
-            f"Full transcript: {path}"
-        )
+        gist, detail = compose_session(s, path, project_dir)
         store.store(
             gist, detail,
             kind="episodic",
