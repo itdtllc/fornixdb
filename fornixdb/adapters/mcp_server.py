@@ -384,6 +384,7 @@ def _line(m: dict, reader: str | None = None) -> str:
 
 
 class FornixMCP:
+    inboxes = None                # a server sets this: () -> AuthStore.inboxes()
     writer: str | None = None     # class defaults: some callers build the
     source: str = "mcp"           # object without __init__ (token accounting)
 
@@ -489,8 +490,9 @@ class FornixMCP:
         self._session_writes.append(new_id)
         if old:
             self.store.supersede(old["id"], new_id)
-            return [f"stored #{new_id} (supersedes #{old['id']}, history kept)"]
-        out = [f"stored #{new_id}"]
+            return [f"stored #{new_id} (supersedes #{old['id']}, history kept)",
+                    *self._delivery_notes(topics)]
+        out = [f"stored #{new_id}", *self._delivery_notes(topics)]
         linked = self.store.conn.execute(
             "SELECT related_id FROM memory_link WHERE memory_id = ? "
             "AND relation = 'relates'", (new_id,)).fetchall()
@@ -512,6 +514,41 @@ class FornixMCP:
                 f"(cos {sug['cosine']}) — if it UPDATES that memory, re-remember "
                 f"under its title to supersede; if RELATED, link {new_id} {sug['id']}.")
         return out
+
+    def _delivery_notes(self, topics) -> list[str]:
+        """On a server: which computers' inboxes a new memory's topics reach.
+        A mistyped topic or an unaccepted writer would otherwise fail silently."""
+        boxes = self.inboxes() if self.inboxes else []
+        out = []
+        for t in dict.fromkeys(str(t).strip().lower() for t in (topics or [])):
+            mine = [b for b in boxes if t in b["topics"]]
+            for b in mine:
+                if self._accepted(b):
+                    out.append(f"'{t}' delivers this to {b['name']} at its next sync")
+                else:
+                    out.append(f"NOT delivered to {b['name']}: its inbox takes '{t}' only "
+                               f"from {', '.join(b['from'])}, and you are '{self.writer}'")
+            if boxes and not mine and t.startswith("for-"):
+                out.append(f"no computer has an inbox for '{t}' (startup_context lists "
+                           "the inboxes)")
+        return out
+
+    def _accepted(self, box: dict) -> bool:
+        return not box["from"] or (self.writer or "").strip().lower() in box["from"]
+
+    def _inbox_list(self) -> str:
+        boxes = self.inboxes() if self.inboxes else []
+        if not boxes:
+            return ""
+        import time
+        return ("\ninboxes (give a memory the topic to deliver it to that computer at "
+                "its next sync):\n" + "\n".join(
+                    f"- {' or '.join(b['topics'])} -> {b['name']}, last synced "
+                    + time.strftime("%Y-%m-%d %H:%M", time.localtime(b["seen"]))
+                    + ("" if self._accepted(b) else
+                       f" (takes notes only from {', '.join(b['from'])}; you are "
+                       f"'{self.writer}')")
+                    for b in boxes))
 
     def remember(self, title: str, content: str, kind: str = "semantic",
                  project: str | None = None, topics: list | None = None) -> str:
@@ -764,6 +801,7 @@ class FornixMCP:
         hint = hosted_hint(self.store.conn)
         if hint:
             out += "\n" + hint
+        out += self._inbox_list()
         return out
 
     def dream(self, weave: bool = False, done: bool = False) -> str:

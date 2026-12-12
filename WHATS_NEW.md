@@ -1,0 +1,47 @@
+# What's new in FornixDB
+
+The short version, newest first. The latest is on the [main page](README.md#whats-new),
+and [CHANGELOG.md](CHANGELOG.md) has every change in detail.
+
+## 1.13.0: each computer remembers its own work (December 2026)
+
+When several computers share a FornixDB server, each one now sends its memories up without
+receiving everyone else's, so recall stays about the work done there. When the answer is
+somewhere else, the AI can ask the server directly. If a memory is corrected elsewhere, the
+correction still comes back.
+
+*For example:* a laptop's Claude Code session isn't crowded by notes from a desktop's
+project, but `fornixdb recall --hosted "how did we fix the build"` still finds the
+desktop's answer.
+
+## 1.12.0: one memory, several computers (December 2026)
+
+You can run your own FornixDB server and connect all your computers to it. Each keeps its
+own copy, so it works offline. AIs with no storage of their own, such as a web chat, can
+connect to the server too. It's optional: FornixDB on one computer works as before.
+
+*For example:* a decision made in a web chat is there to look up from Claude Code the next
+day.
+
+## 1.11.0: nothing lost, nothing misfiled (December 2026)
+
+Background failures now leave a record you can read. Memories are filed under the project
+they're about, and reminders understand dates the way people write them.
+
+## 1.10.0: "have I done this lately?" (October 2026)
+
+A program can use FornixDB to keep track of what it has already done. Saving under the same
+name updates a memory and keeps its history, and recall can filter by topic and show the
+newest first.
+
+*For example:* an AI that posts alerts can check whether it already sent this one.
+
+## 1.9.0: remember by default (October 2026)
+
+The AI now saves what it judges worth keeping without asking each time. You can review and
+retire memories later, or switch back to being asked.
+
+## 1.7.0: the AI decides what to recall (September 2026)
+
+FornixDB no longer puts memories into a conversation unasked. The AI looks up what it needs,
+which uses fewer tokens. Measurements showed the unasked ones were rarely used.

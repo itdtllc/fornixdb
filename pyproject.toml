@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fornixdb"
-version = "1.13.0"
+version = "1.14.0"
 description = "A persistent, human-like memory for any AI - local, private, model-agnostic"
 readme = "README.md"
 license = { text = "MIT" }
@@ -31,3 +31,7 @@ fornixdb-mcp = "fornixdb.adapters.mcp_server:main"
 
 [tool.setuptools.packages.find]
 include = ["fornixdb*"]
+
+[tool.setuptools.package-data]
+# vendored code ships with its own license text, as that license requires
+"fornixdb.adapters._vendor" = ["*/LICENSE"]

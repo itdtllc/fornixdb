@@ -90,6 +90,13 @@ CREATE TABLE IF NOT EXISTS client (
     last_ip       TEXT,
     calls         INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS inbox (       -- what each push-only store asks for
+    client_id TEXT NOT NULL,
+    store     TEXT NOT NULL,            -- the store's identity: one token may serve several
+    box       TEXT NOT NULL,            -- {"topics": [...], "from": [...]}
+    seen      REAL NOT NULL,
+    PRIMARY KEY (client_id, store)
+);
 CREATE TABLE IF NOT EXISTS code (
     code_hash      TEXT PRIMARY KEY,
     client_id      TEXT NOT NULL,
@@ -608,6 +615,28 @@ class AuthStore:
     def clients(self) -> list[dict]:
         return [dict(r) for r in self.conn.execute(
             "SELECT * FROM client ORDER BY created")]
+
+    def note_inbox(self, client_id: str, store: str, box: dict | None) -> None:
+        """Remember the inbox a store just synced with, or that it has none."""
+        with self.conn as c:
+            if box:
+                c.execute("INSERT INTO inbox(client_id, store, box, seen) "
+                          "VALUES (?, ?, ?, ?) ON CONFLICT(client_id, store) DO UPDATE "
+                          "SET box = excluded.box, seen = excluded.seen",
+                          (client_id, store, json.dumps(box), _now()))
+            else:
+                c.execute("DELETE FROM inbox WHERE client_id = ? AND store = ?",
+                          (client_id, store))
+
+    def inboxes(self) -> list[dict]:
+        """[{name, topics, from, seen}] of every client that still has access."""
+        return [{"name": r["display_name"] or r["client_name"] or r["client_id"],
+                 "seen": r["seen"], **json.loads(r["box"])}
+                for r in self.conn.execute(
+                    "SELECT i.box, i.seen, c.client_id, c.client_name, c.display_name "
+                    "FROM inbox i JOIN client c ON c.client_id = i.client_id "
+                    "WHERE c.approved IS NOT NULL AND c.revoked IS NULL "
+                    "ORDER BY 5, 4, i.store")]
 
     def find_client(self, ref: str) -> sqlite3.Row | None:
         """By client_id, or by the owner-given name (unique among live ones)."""

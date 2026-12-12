@@ -133,6 +133,36 @@ fornixdb sync
   everyone's memories. `timeline`, `show` and `lineage` take `--hosted` too.
   `brief` and the MCP startup context end with one line saying so, so an AI
   knows where to look when the local store has no answer.
+- **An inbox lets another client leave this machine a note.** Off by default:
+
+  ```bash
+  fornixdb sync set --inbox for-laptop --inbox-from "Web Assistant"
+  ```
+
+  The next sync also fetches memories on the server that carry the topic
+  `for-laptop` and were written by that client, including ones left before the
+  inbox was set. The writer is the name shown as `[by ...]` in recall; without
+  `--inbox-from`, any client that can write to the server can leave a note.
+  Both options repeat. To address several machines, give the note each one's
+  topic. `--inbox` with no topic uses `for-` and the computer's name. A memory's
+  other topics and its project play no part. Replacing a
+  note under the same title updates it on every machine that got it.
+  `--no-inbox` turns it off. The server must support inboxes too.
+
+  A connected client finds the inboxes by itself: once a machine has synced,
+  `startup_context` on the server lists each inbox topic, its machine and when
+  that machine last synced. `remember` answers with where the note will go, and
+  warns when no inbox has that topic or the inbox doesn't accept that client.
+- **The other direction needs no setup.** What a machine stores already goes up.
+  To let a client see what your sessions are doing, have each session keep one
+  status note under a fixed name and an agreed topic:
+
+  ```bash
+  fornixdb store --name status-api-work --topic for-assistant \
+    --gist "STATUS api-work: migrating the schema. Waiting on owner: nothing"
+  ```
+
+  Storing under the same name replaces the note and keeps its history.
 - **To copy everything both ways instead,** run `fornixdb sync set --two-way`
   (and `--push-only` to go back). Every machine then holds every memory on the
   server. Switching to push-only keeps what was already copied. `fornixdb

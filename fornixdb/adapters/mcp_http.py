@@ -28,7 +28,8 @@ Endpoints
   POST   /sync/info, /sync/pull                local-first sync: which store this
                                                is; one page of what changed
   POST   /sync/corrections                     push-only sync: what changed on
-                                               memories the caller holds
+                                               memories the caller holds, and
+                                               new ones left for its inbox
   POST   /sync/push/start|chunk|commit         send a machine's changes (merged
                                                like an import; see sync.py)
   GET    /healthz                              "ok" — no version, no counts
@@ -190,15 +191,16 @@ class Hub:
         try:
             return {"store_uuid": store_uuid(c),
                     "label": urlsplit(self.auth.public_url).hostname or "server",
-                    "features": ["corrections"]}
+                    "features": ["corrections", "inbox"]}
         finally:
             c.close()
 
     def sync_page(self, since: int, limit: int, *, client: str | None = None,
-                  held=()) -> tuple[bytes, dict]:
+                  held=(), inbox: dict | None = None) -> tuple[bytes, dict]:
         """One page of the server's changes after journal entry `since`, as a
         store file (bytes), plus {next, more, memories}. With `client` (a store
-        identity): only corrections to what that store holds."""
+        identity): only corrections to what that store holds, and new memories
+        that match its `inbox`."""
         import tempfile
         from ..db import connect
         from ..sync import PULL_PAGE, corrections_page, server_page
@@ -210,7 +212,7 @@ class Hub:
         dest.unlink()
         try:
             out = (server_page(c, since, dest, limit) if client is None else
-                   corrections_page(c, since, client, held, dest, limit))
+                   corrections_page(c, since, client, held, dest, limit, inbox))
             return dest.read_bytes(), out
         finally:
             c.close()
@@ -223,6 +225,7 @@ class Hub:
             if m is None or m.writer != p.name:
                 m = FornixMCP(self.db_path, shared=self.shared, writer=p.name,
                               source="mcp-http")
+                m.inboxes = self.auth.inboxes
                 self._mcp[p.client_id] = m
             return m
 
@@ -1085,14 +1088,23 @@ class Handler(BaseHTTPRequestHandler):
             since, limit = int(d.get("since", 0)), int(d.get("limit", 0))
         except (TypeError, ValueError):
             return self._json(400, {"error": "since and limit must be integers"})
-        client, held = None, []
+        client, held, inbox = None, [], None
         if corrections:
             client, held = d.get("store"), d.get("held", [])
             if not (isinstance(client, str) and client and isinstance(held, list)
                     and all(type(h) is int for h in held)):
                 return self._json(400, {"error": "store must be a string and held a "
                                                  "list of integers"})
-        data, out = self.hub.sync_page(since, limit, client=client, held=held)
+            from ..sync import clean_inbox
+            try:
+                inbox = clean_inbox(d.get("inbox"))
+            except ValueError as e:
+                return self._json(400, {"error": str(e)})
+        store = d.get("store")
+        if isinstance(store, str) and store:
+            self.hub.auth.note_inbox(p.client_id, store, inbox)   # two-way has none
+        data, out = self.hub.sync_page(since, limit, client=client, held=held,
+                                       inbox=inbox)
         self._rec.update(sync="corrections" if corrections else "pull",
                          rows=out["memories"])
         self._send(200, data, "application/octet-stream",

@@ -9,6 +9,33 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.14.0] - 2026-12-12
+
+*Notes for one machine.* Push-only sync kept each machine's recall about its own
+work, but it also meant that another client had no way to leave a machine a
+note. A machine can now have an inbox: it names a topic, and new memories that
+carry that topic come down to it. Everything else still stays on the server.
+Nothing changes for a store that doesn't set one.
+
+### Added
+- **An inbox for a push-only machine.** `sync set --inbox for-laptop` also
+  fetches new memories on the server that carry that topic, and
+  `--inbox-from "Web Assistant"` accepts them only from that writer, so a web
+  client can leave a note for one machine without every machine's memories
+  coming down. The server picks them, and the machine checks them again before
+  keeping any. `--no-inbox` turns it off. The server needs this version too.
+- **A connected client can see the inboxes.** On a server, `startup_context`
+  lists each machine's inbox topic and when it last synced, and `remember` says
+  which machine a note will reach, or why it won't: no inbox has that topic, or
+  the inbox doesn't accept that client. `--inbox` with no topic uses `for-` and
+  the computer's name.
+- **What's new on the main page.** The README opens with the latest feature in
+  plain words and an example; [WHATS_NEW.md](WHATS_NEW.md) has the earlier ones.
+
+### Fixed
+- **The wheel includes the license of the vendored CLIP code.** The MIT text
+  was in the repository but left out of installed packages.
+
 ## [1.13.0] - 2026-12-11
 
 *Share up, ask when needed.* Syncing every memory to every machine filled each

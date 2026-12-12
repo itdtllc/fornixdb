@@ -709,6 +709,18 @@ def main(argv: list[str] | None = None) -> int:
     syw.add_argument("--two-way", action="store_true",
                      help="with set: also copy every memory on the server into this "
                           "store")
+    syp.add_argument("--inbox", metavar="TOPIC", action="append", nargs="?", const="",
+                     help="with set, push-only: also fetch new memories on the server "
+                          "that carry this topic, e.g. for-laptop (default: for- and "
+                          "this computer's name; repeatable; replaces the topics set "
+                          "before)")
+    syp.add_argument("--inbox-from", metavar="WRITER", action="append",
+                     help="with set: accept inbox memories only from this writer, as "
+                          "recall shows it in [by ...] (repeatable; default: anyone "
+                          "who can write to the server)")
+    syp.add_argument("--no-inbox", action="store_true",
+                     help="with set: stop fetching inbox memories (keeps those "
+                          "already here)")
     syp.add_argument("action", nargs="?", default="now",
                      choices=("now", "set", "status", "off"),
                      help="now (default): sync once. set: start syncing this store "
@@ -1225,6 +1237,12 @@ _SYNC_MODE_TEXT = {
 }
 
 
+def _inbox_text(box: dict) -> str:
+    return ("inbox: new memories with topic " + " or ".join(box["topics"])
+            + (" from " + " or ".join(box["from"]) if box["from"] else " from anyone")
+            + " come here too")
+
+
 def _run_hosted(args, argv: list) -> int:
     """`recall --hosted` and friends: run the read on the server this store
     syncs with (or the remote-mode server), with the token already saved."""
@@ -1256,10 +1274,46 @@ def _sync_cmd(args, store) -> int:
     from .push import PushError, read_token
     path = Path(args.db or default_db_path()).expanduser()
     conn = store.conn
+    boxed = bool(args.inbox or args.inbox_from or args.no_inbox)
+    if boxed and args.action != "set":
+        print("--inbox, --inbox-from and --no-inbox go with `sync set`", file=sys.stderr)
+        return 2
+    if args.inbox:
+        args.inbox = [t.strip() or sy.default_inbox() for t in args.inbox]
     if args.action == "set":
         have = sy.load(path)
         want = "both" if args.two_way else "push" if args.push_only else None
+        box = None                                     # None: keep what is set
+        if args.no_inbox:
+            if args.inbox or args.inbox_from:
+                print("sync set: --no-inbox can't go with --inbox", file=sys.stderr)
+                return 2
+            box = {}
+        elif boxed:
+            if (want or (sy.mode(have) if have else "push")) != "push":
+                print("sync set: an inbox needs push-only sync; two-way already "
+                      "fetches everything (add --push-only to switch)", file=sys.stderr)
+                return 2
+            old = sy.inbox(have) or {}
+            try:
+                box = sy.clean_inbox({"topics": args.inbox or old.get("topics"),
+                                      "from": args.inbox_from or old.get("from")})
+            except ValueError as e:
+                print(f"sync set: {e}", file=sys.stderr)
+                return 2
+            if not box:
+                print("sync set: --inbox needs a topic", file=sys.stderr)
+                return 2
         if not args.to:
+            if have and boxed:
+                m = want or sy.mode(have)
+                sy.set_mode(path, conn, m)
+                sy.save(path, have["url"], have["token"], ca_file=have.get("ca_file"),
+                        insecure_lan=bool(have.get("insecure_lan")), mode=m, inbox=box)
+                print(f"{path}: {_SYNC_MODE_TEXT[m]}")
+                now = sy.inbox(sy.load(path))
+                print(f"  {_inbox_text(now) if now else 'no inbox'}")
+                return 0
             if not (have and want):
                 print("sync set: --to URL is required" + (
                     " (or --push-only / --two-way to change the mode)" if have else ""),
@@ -1275,13 +1329,16 @@ def _sync_cmd(args, store) -> int:
             if have:
                 sy.set_mode(path, conn, m)
             sy.save(path, args.to, token, ca_file=args.ca_file,
-                    insecure_lan=args.insecure_lan, mode=m)
+                    insecure_lan=args.insecure_lan, mode=m, inbox=box)
         except (PushError, OSError) as e:
             print(f"sync set: {e}", file=sys.stderr)
             return 1
         n = sy.enable_journal(conn)
         print(f"{path} now syncs with {sy.base_url(args.to)}")
         print(f"  {_SYNC_MODE_TEXT[m]}")
+        now = sy.inbox(sy.load(path))
+        if now:
+            print(f"  {_inbox_text(now)}")
         if n:
             print(f"  {n} existing memories are queued: the first sync sends them all")
         print("  run `fornixdb sync` now, or let the next session end do it")
@@ -1298,6 +1355,8 @@ def _sync_cmd(args, store) -> int:
             return 0
         print(f"{path} syncs with {st['url']}")
         print(f"  {_SYNC_MODE_TEXT[st['mode']]}")
+        if st["inbox"]:
+            print(f"  {_inbox_text(st['inbox'])}")
         print(f"  last sync:  {st['last'] or 'never'}")
         print(f"  waiting to send: {st['pending']} memor{'y' if st['pending'] == 1 else 'ies'}")
         if st["last_error"]:
@@ -1327,10 +1386,15 @@ def _sync_cmd(args, store) -> int:
     if not args.quiet:
         back = (f"fetched {rep['fetched']} ({rep['inserted']} new here)"
                 if rep["mode"] == "both" else f"{rep['corrected']} corrected here")
+        if rep["delivered"]:
+            back += f", {rep['delivered']} new for this machine's inbox"
         print(f"synced with {rep['server']}: sent {rep['sent']}, {back}")
         if rep["old_server"]:
             print("  note: this server is older than push-only sync, so corrections "
                   "made there can't come back until it is upgraded", file=sys.stderr)
+        elif rep["old_inbox"]:
+            print("  note: this server is older than inboxes, so nothing can be "
+                  "fetched for this one until it is upgraded", file=sys.stderr)
     return 0
 
 

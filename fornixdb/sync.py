@@ -14,6 +14,10 @@ Two modes, chosen per store:
     this store holds was superseded on the server (or its reminder delivered
     elsewhere). The replacement comes with it, because "that is outdated"
     without the new fact would leave the machine knowing less.
+    An INBOX (`sync set --inbox for-laptop --inbox-from "Web Assistant"`) adds
+    one more: new memories that carry one of the inbox topics, optionally only
+    from the named writers. That is how another client leaves this machine a
+    note. Everything else stays on the server.
   * BOTH (`sync set --two-way`): everything on the server is fetched too, so
     every machine holds every memory. A store set up before modes existed has
     none recorded and keeps syncing both ways.
@@ -73,6 +77,7 @@ SYNC_INTERVAL = 600            # the prompt hook syncs at most this often (secon
 PULL_PAGE = 2000               # journal entries per fetched page
 HELD_MAX = 50_000              # fetched rows whose corrections are asked for
 MODES = ("push", "both")
+INBOX_MAX = 20                 # topics, and writers, one inbox may name
 LOCK_STALE = 15 * 60           # a sync lock older than this is abandoned
 
 # ------------------------------------------------------------------ journal
@@ -299,22 +304,71 @@ def server_page(conn: sqlite3.Connection, since: int, dest: Path,
     return {"next": nxt, "more": more, "memories": counts["memories"]}
 
 
+def clean_inbox(raw) -> dict | None:
+    """An inbox setting in its one canonical form, or None when it names no
+    topic. Raises ValueError on anything that isn't {topics: [str], from: [str]}."""
+    if not raw:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("inbox must be an object")
+    out = {}
+    for key in ("topics", "from"):
+        vals = raw.get(key) or []
+        if not (isinstance(vals, list) and len(vals) <= INBOX_MAX
+                and all(isinstance(v, str) for v in vals)):
+            raise ValueError(f"inbox {key} must be a list of at most {INBOX_MAX} strings")
+        out[key] = sorted({v.strip().lower() for v in vals if v.strip()})
+    if not out["topics"]:
+        if out["from"]:
+            raise ValueError("inbox needs at least one topic")
+        return None
+    return out
+
+
+def default_inbox() -> str:
+    """`--inbox` with no topic: "for-" and this computer's name."""
+    import re
+    return "for-" + (re.sub(r"[^a-z0-9]+", "-", hostname().lower()).strip("-") or "computer")
+
+
+def _addressed(conn: sqlite3.Connection, inbox: dict | None) -> set:
+    """Live memories that carry an inbox topic, from a writer it accepts."""
+    if not inbox:
+        return set()
+    # names are compared here, not in SQL: SQLite's lower() is ASCII-only
+    tids = [r[0] for r in conn.execute("SELECT id, name FROM topic")
+            if r[1].strip().lower() in inbox["topics"]]
+    out = set()
+    for chunk in _chunks(tids):
+        for mid, writer in conn.execute(
+                f"SELECT m.id, m.writer FROM memory m JOIN memory_topic mt "
+                f"ON mt.memory_id = m.id WHERE m.superseded_by IS NULL "
+                f"AND mt.topic_id IN ({_q(chunk)})", chunk):
+            if not inbox["from"] or (writer or "").strip().lower() in inbox["from"]:
+                out.add(mid)
+    return out
+
+
 def corrections_page(conn: sqlite3.Connection, since: int, client: str, held,
-                     dest: Path, limit: int = PULL_PAGE) -> dict:
+                     dest: Path, limit: int = PULL_PAGE, inbox: dict | None = None) -> dict:
     """One page of corrections, for a push-only machine whose store is `client`:
     memories it sent (or lists in `held`, by this store's ids) that were
     superseded or whose reminder was delivered after journal entry `since`.
-    Each comes with the memories that replaced it, to the end of the chain,
-    and nothing else. Returns {next, more, memories}."""
+    Each comes with the memories that replaced it, to the end of the chain.
+    With `inbox`, new memories addressed to that machine come too. Nothing else
+    does. Returns {next, more, memories}."""
     top = journal_max(conn)
     own = {r[1]: (client, r[0]) for r in conn.execute(
         "SELECT source_row, memory_id FROM merge_origin WHERE source_store = ?",
         (client,))}
     theirs = set(own) | {int(h) for h in held}
+    # a topic can be added after the memory was written, so either entry counts
+    mail = _addressed(conn, inbox) - set(own)
     hits = [(r[0], r[1]) for r in conn.execute(
-        "SELECT seq, memory_id FROM sync_journal WHERE seq > ? AND seq <= ? "
-        "AND what IN ('supersede', 'reminder') ORDER BY seq", (int(since), top))
-        if r[1] in theirs]
+        "SELECT seq, memory_id, what FROM sync_journal WHERE seq > ? AND seq <= ? "
+        "AND what IN ('supersede', 'reminder', 'memory', 'topic') ORDER BY seq",
+        (int(since), top))
+        if (r[1] in mail if r[2] in ("memory", "topic") else r[1] in theirs)]
     more = len(hits) > limit
     hits = hits[:limit]
     nxt = hits[-1][0] if more else max(top, int(since))
@@ -338,14 +392,16 @@ def _with_successors(conn, ids: set) -> set:
 
 
 def apply_corrections(conn: sqlite3.Connection, delta: Path, server: str, *,
-                      label: str) -> dict:
+                      label: str, inbox: dict | None = None) -> dict:
     """Merge a corrections page into this store. Trusts the page only for rows
-    this store already holds and their replacements: anything else in it is
-    dropped, so push-only stays push-only whatever the server sends."""
+    this store already holds, their replacements, and memories that match this
+    store's own `inbox`: anything else in it is dropped, so push-only stays
+    push-only whatever the server sends."""
     from .merge import merge_stores, store_uuid
     here = {r[0] for r in conn.execute("SELECT id FROM memory")}
     d = sqlite3.connect(str(delta))
     try:
+        mail = _addressed(d, inbox)
         # a row this store wrote is found by the id it had here, so an edit
         # made in place since can't turn it into a second copy
         known = {r[0]: r[1] for r in d.execute(
@@ -356,14 +412,15 @@ def apply_corrections(conn: sqlite3.Connection, delta: Path, server: str, *,
                               "WHERE source_store = ?", (server,)):
             if r[0] in sids:
                 known[r[0]] = r[1]
-        keep = _with_successors(d, set(known)) & sids
+        keep = _with_successors(d, set(known) | mail) & sids
+        delivered = len(mail - set(known))
         for chunk in _chunks(sorted(sids - keep)):
             d.execute(f"DELETE FROM memory WHERE id IN ({_q(chunk)})", chunk)
         d.commit()
     finally:
         d.close()
     if not keep:
-        return {"corrected": 0, "inserted": 0}
+        return {"corrected": 0, "inserted": 0, "delivered": 0}
     with conn:
         conn.executemany("INSERT OR IGNORE INTO merge_origin(source_store, source_row, "
                          "memory_id) VALUES (?, ?, ?)",
@@ -375,7 +432,8 @@ def apply_corrections(conn: sqlite3.Connection, delta: Path, server: str, *,
     before = retired()
     m = merge_stores(delta, conn, label=label, sync=True, keep_journal=False,
                      target_name="this store")
-    return {"corrected": max(0, retired() - before), "inserted": m.inserted}
+    return {"corrected": max(0, retired() - before), "inserted": m.inserted,
+            "delivered": delivered}
 
 
 def _held(conn, server: str) -> list[int]:
@@ -443,6 +501,17 @@ def mode(cfg: dict | None) -> str:
     return m if m in MODES else "both"
 
 
+def inbox(cfg: dict | None) -> dict | None:
+    """This store's inbox ({topics, from}), or None. Only push mode has one:
+    two-way already fetches everything."""
+    if mode(cfg) != "push":
+        return None
+    try:
+        return clean_inbox((cfg or {}).get("inbox"))
+    except ValueError:
+        return None
+
+
 def set_mode(db_path, conn: sqlite3.Connection, new: str) -> bool:
     """Change an already syncing store's mode. True when it changed."""
     cfg = load(db_path)
@@ -457,7 +526,10 @@ def set_mode(db_path, conn: sqlite3.Connection, new: str) -> bool:
 
 
 def save(db_path, url: str, token: str, *, ca_file: str | None = None,
-         insecure_lan: bool = False, mode: str = "push") -> Path:
+         insecure_lan: bool = False, mode: str = "push",
+         inbox: dict | None = None) -> Path:
+    """Save this store's sync settings. `inbox` None keeps the one it has; an
+    empty dict removes it."""
     from .remote import _owner_only_write
     if mode not in MODES:
         raise ValueError(f"sync mode must be one of {MODES}")
@@ -469,6 +541,10 @@ def save(db_path, url: str, token: str, *, ca_file: str | None = None,
         d["ca_file"] = str(Path(ca_file).expanduser().resolve())
     if insecure_lan:
         d["insecure_lan"] = True
+    box = clean_inbox((allc.get(store_key(db_path)) or {}).get("inbox")
+                      if inbox is None else inbox)
+    if box:
+        d["inbox"] = box
     allc[store_key(db_path)] = d
     p = config_path()
     _owner_only_write(p, json.dumps(allc, indent=2) + "\n")
@@ -565,7 +641,7 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
     _set_meta(conn, sync_server_uuid=server)
     push_only = mode(cfg) == "push"
     rep = {"server": cli.base, "mode": mode(cfg), "sent": 0, "fetched": 0,
-           "inserted": 0, "corrected": 0, "pages": 0}
+           "inserted": 0, "corrected": 0, "delivered": 0, "pages": 0}
 
     # ---- up: everything journaled so far
     top = journal_max(conn)
@@ -586,16 +662,28 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
             delta.unlink(missing_ok=True)
 
     # ---- down: page by page from our cursor
+    features = info.get("features") or ()
+    box = inbox(cfg)
+    rep["old_inbox"] = bool(box) and "inbox" not in features
+    # The cursor only covers the inbox the server has been asked about so far.
+    # A new or changed one (or a server that just learned about inboxes) starts
+    # over, so notes left before then arrive too; merge skips what is here.
+    asked = json.dumps(box, sort_keys=True) if box and not rep["old_inbox"] else None
+    if asked != _meta(conn, "sync_inbox"):
+        _set_meta(conn, sync_inbox=asked, **({"sync_down_seq": 0} if asked else {}))
     since = int(_meta(conn, "sync_down_seq", "0") or 0)
     label = (info.get("label") or cli.base.split("//")[-1])[:100]
-    path, body = "/sync/pull", {"limit": PULL_PAGE}
+    path, body = "/sync/pull", {"limit": PULL_PAGE, "store": mine}
     # An older server can only send everything, which is exactly what push mode
     # is there to avoid: skip the fetch, leave the cursor, and say so.
-    rep["old_server"] = push_only and "corrections" not in (info.get("features") or ())
+    rep["old_server"] = push_only and "corrections" not in features
     if push_only:
         path = "/sync/corrections"
-        body.update(store=mine, held=_held(conn, server))
+        if asked:
+            body["inbox"] = box
     while not rep["old_server"]:
+        if push_only:
+            body["held"] = _held(conn, server)     # each page may have added some
         data, headers = cli.get(path, {**body, "since": since}, raw=True)
         nxt = int(headers.get("X-Sync-Next", since))
         more = headers.get("X-Sync-More") == "1"
@@ -605,8 +693,10 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
                 f.write(data)
             try:
                 if push_only:
-                    c = apply_corrections(conn, Path(name), server, label=label)
+                    c = apply_corrections(conn, Path(name), server, label=label,
+                                          inbox=box)
                     rep["corrected"] += c["corrected"]
+                    rep["delivered"] += c["delivered"]
                     rep["inserted"] += c["inserted"]
                 else:
                     m = merge_stores(name, conn, label=label, sync=True,
@@ -664,9 +754,14 @@ def hosted_hint(conn: sqlite3.Connection) -> str | None:
         return None
     if not cfg or mode(cfg) != "push":
         return None
-    return ("This store holds this machine's memories. Other machines' and web "
+    hint = ("This store holds this machine's memories. Other machines' and web "
             "clients' are on the hosted store: when nothing here answers, or the "
             "work was done elsewhere, run `fornixdb recall --hosted \"...\"`.")
+    box = inbox(cfg)
+    if box:
+        hint += (" Notes left for this machine arrive here with the topic "
+                 + " or ".join(box["topics"]) + ".")
+    return hint
 
 
 def status(conn: sqlite3.Connection, db_path) -> dict:
@@ -676,7 +771,7 @@ def status(conn: sqlite3.Connection, db_path) -> dict:
         pending = conn.execute("SELECT COUNT(DISTINCT memory_id) FROM sync_journal"
                                ).fetchone()[0]
     return {"configured": bool(cfg), "url": (cfg or {}).get("url"), "mode": mode(cfg),
-            "journal": has_journal(conn), "pending": pending,
+            "inbox": inbox(cfg), "journal": has_journal(conn), "pending": pending,
             "last": _meta(conn, "sync_last"), "last_error": _meta(conn, "sync_last_error"),
             "down_seq": int(_meta(conn, "sync_down_seq", "0") or 0)}
 
