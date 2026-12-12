@@ -91,8 +91,13 @@ Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
    older tags were replaced that day, so `git pull` stops on divergent branches
    and a plain `git fetch --tags` reports "would clobber existing tag". The
    force applies to tags only; your branches and files stay as they are.
-   On Windows, keep your AI client closed until this is done: while its MCP
-   server runs, `fornixdb-mcp.exe` is locked and pip can fail with WinError 32.
+   **On Windows, close every AI client first** and keep them closed until this
+   is done. While an MCP server runs, `fornixdb-mcp.exe` is locked, pip fails
+   with WinError 32, and its rollback can leave the old version broken too.
+   `tasklist /FI "IMAGENAME eq fornixdb-mcp.exe"` should list nothing before you
+   start (check by name: an ordinary window can't see the path of a process that
+   runs as administrator). If an install did fail this way, close the clients
+   and run the same `pip install` again.
 3. **Restart your AI client**, so its MCP server runs the new version.
 4. **Run `fornixdb doctor`.** It checks the store and the hooks, and lists any
    default that changed since the store was made and that you never set, with
