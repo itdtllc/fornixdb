@@ -1,10 +1,22 @@
-"""Local-first sync: every machine keeps its own full store and syncs it with a
-FornixDB server both ways.
+"""Local-first sync: every machine keeps its own store and sends what it learns
+to a FornixDB server.
 
     fornixdb sync set --to https://memory.example.com --token-file ~/token
-    fornixdb sync              # send what changed here, fetch what changed there
+    fornixdb sync              # send what changed here, take corrections back
+    fornixdb recall --hosted "..."     # ask the server's store
     fornixdb sync status
     fornixdb sync off
+
+Two modes, chosen per store:
+  * PUSH (the default for `sync set`): memories go up and are not copied down.
+    A machine's recall stays about its own work, and other projects' memories
+    never land on it. One thing does come back: a CORRECTION, when a memory
+    this store holds was superseded on the server (or its reminder delivered
+    elsewhere). The replacement comes with it, because "that is outdated"
+    without the new fact would leave the machine knowing less.
+  * BOTH (`sync set --two-way`): everything on the server is fetched too, so
+    every machine holds every memory. A store set up before modes existed has
+    none recorded and keeps syncing both ways.
 
 Nothing here runs unless `sync set` was used on a store. A store that never
 syncs gains no tables, no triggers and no network traffic: local-only use is
@@ -20,8 +32,8 @@ How it works:
   * A sync sends the journaled memories to the server as a small store file
     (chunked, resumable, checksummed), which the server merges exactly as
     `fornixdb merge` does: ids remapped, history kept, safe to repeat. Then it
-    fetches what changed on the server since the last sync, page by page, and
-    merges each page here the same way.
+    fetches what changed on the server since the last sync (corrections only,
+    in push mode), page by page, and merges each page here the same way.
   * Each side remembers where every merged row came from (`merge_origin`), and
     a row that comes back to the machine that wrote it is recognised by its
     content, so nothing is ever stored twice.
@@ -59,6 +71,8 @@ from .push import CHUNK, PushError, _Client, _ok, base_url, check_transport, ope
 
 SYNC_INTERVAL = 600            # the prompt hook syncs at most this often (seconds)
 PULL_PAGE = 2000               # journal entries per fetched page
+HELD_MAX = 50_000              # fetched rows whose corrections are asked for
+MODES = ("push", "both")
 LOCK_STALE = 15 * 60           # a sync lock older than this is abandoned
 
 # ------------------------------------------------------------------ journal
@@ -147,11 +161,16 @@ def journal_max(conn: sqlite3.Connection) -> int:
 
 # ------------------------------------------------------------------- deltas
 
-def build_delta(conn: sqlite3.Connection, ids, dest: Path) -> dict:
+def build_delta(conn: sqlite3.Connection, ids, dest: Path, *,
+                closed: bool = False, origins: dict | None = None) -> dict:
     """Write the memories `ids` (and every row they point at) to a new store
     file at `dest`, keeping their ids and this store's identity, so `merge`
     on the other side maps them exactly as it maps a whole store. Returns
-    counts."""
+    counts.
+
+    `closed` writes exactly `ids`: no linked rows and no project labels, so a
+    push-only machine is never sent a memory it has no claim to. `origins`
+    ({id: (store, row)}) records which rows came from the receiving store."""
     from .db import _setup
     from .merge import store_uuid
     uid = store_uuid(conn)                 # may write: before the read snapshot
@@ -159,13 +178,14 @@ def build_delta(conn: sqlite3.Connection, ids, dest: Path) -> dict:
     if own:
         conn.execute("BEGIN")              # one consistent view of the source
     try:
-        return _build_delta(conn, ids, dest, uid, _setup)
+        return _build_delta(conn, ids, dest, uid, _setup, closed, origins or {})
     finally:
         if own:
             conn.rollback()
 
 
-def _build_delta(conn, ids, dest: Path, uid: str, _setup) -> dict:
+def _build_delta(conn, ids, dest: Path, uid: str, _setup, closed: bool,
+                 origins: dict) -> dict:
     ids = {int(i) for i in ids}
     if ids:
         have = set()
@@ -174,7 +194,7 @@ def _build_delta(conn, ids, dest: Path, uid: str, _setup) -> dict:
                 f"SELECT id FROM memory WHERE id IN ({_q(chunk)})", chunk)}
         ids = have                        # pruned rows are simply gone
     refs = set()
-    for chunk in _chunks(sorted(ids)):
+    for chunk in ([] if closed else _chunks(sorted(ids))):
         q = _q(chunk)
         refs |= {r[0] for r in conn.execute(
             f"SELECT superseded_by FROM memory WHERE id IN ({q}) "
@@ -196,7 +216,7 @@ def _build_delta(conn, ids, dest: Path, uid: str, _setup) -> dict:
         out.execute("INSERT INTO meta(key, value) VALUES ('store_uuid', ?) "
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (uid,))
         al = conn.execute("SELECT value FROM meta WHERE key = 'project_aliases'").fetchone()
-        if al:
+        if al and not closed:
             out.execute("INSERT INTO meta(key, value) VALUES ('project_aliases', ?) "
                         "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (al[0],))
         cols = [c for c in _cols(conn, "memory") if c in set(_cols(out, "memory"))]
@@ -224,6 +244,8 @@ def _build_delta(conn, ids, dest: Path, uid: str, _setup) -> dict:
             for r in conn.execute(f"SELECT memory_id, related_id, relation FROM memory_link "
                                   f"WHERE memory_id IN ({q}) OR related_id IN ({q})",
                                   chunk + chunk):
+                if closed and not (r[0] in ids and r[1] in ids):
+                    continue
                 n_links += out.execute("INSERT OR IGNORE INTO memory_link VALUES (?, ?, ?)",
                                        tuple(r)).rowcount
             for r in conn.execute(f"SELECT memory_id, query, model, vector, created, "
@@ -251,6 +273,10 @@ def _build_delta(conn, ids, dest: Path, uid: str, _setup) -> dict:
             if r:
                 out.execute("INSERT OR IGNORE INTO session VALUES (?, ?, ?, ?, ?, ?)",
                             tuple(r))
+        for mid, (store, row) in origins.items():
+            if mid in ids:
+                out.execute("INSERT OR IGNORE INTO merge_origin(source_store, source_row, "
+                            "memory_id) VALUES (?, ?, ?)", (store, row, mid))
         out.commit()
         out.execute("PRAGMA journal_mode = DELETE")      # one self-contained file
     finally:
@@ -271,6 +297,96 @@ def server_page(conn: sqlite3.Connection, since: int, dest: Path,
                         (nxt,)).fetchone() is not None
     counts = build_delta(conn, {r[1] for r in rows}, dest)
     return {"next": nxt, "more": more, "memories": counts["memories"]}
+
+
+def corrections_page(conn: sqlite3.Connection, since: int, client: str, held,
+                     dest: Path, limit: int = PULL_PAGE) -> dict:
+    """One page of corrections, for a push-only machine whose store is `client`:
+    memories it sent (or lists in `held`, by this store's ids) that were
+    superseded or whose reminder was delivered after journal entry `since`.
+    Each comes with the memories that replaced it, to the end of the chain,
+    and nothing else. Returns {next, more, memories}."""
+    top = journal_max(conn)
+    own = {r[1]: (client, r[0]) for r in conn.execute(
+        "SELECT source_row, memory_id FROM merge_origin WHERE source_store = ?",
+        (client,))}
+    theirs = set(own) | {int(h) for h in held}
+    hits = [(r[0], r[1]) for r in conn.execute(
+        "SELECT seq, memory_id FROM sync_journal WHERE seq > ? AND seq <= ? "
+        "AND what IN ('supersede', 'reminder') ORDER BY seq", (int(since), top))
+        if r[1] in theirs]
+    more = len(hits) > limit
+    hits = hits[:limit]
+    nxt = hits[-1][0] if more else max(top, int(since))
+    ids = _with_successors(conn, {h[1] for h in hits})
+    counts = build_delta(conn, ids, dest, closed=True, origins=own)
+    return {"next": nxt, "more": more, "memories": counts["memories"]}
+
+
+def _with_successors(conn, ids: set) -> set:
+    """`ids` plus every memory that supersedes one of them, to the newest."""
+    out, todo = set(ids), set(ids)
+    while todo:
+        nxt = set()
+        for chunk in _chunks(sorted(todo)):
+            nxt |= {r[0] for r in conn.execute(
+                f"SELECT superseded_by FROM memory WHERE id IN ({_q(chunk)}) "
+                f"AND superseded_by IS NOT NULL", chunk)}
+        todo = nxt - out
+        out |= todo
+    return out
+
+
+def apply_corrections(conn: sqlite3.Connection, delta: Path, server: str, *,
+                      label: str) -> dict:
+    """Merge a corrections page into this store. Trusts the page only for rows
+    this store already holds and their replacements: anything else in it is
+    dropped, so push-only stays push-only whatever the server sends."""
+    from .merge import merge_stores, store_uuid
+    here = {r[0] for r in conn.execute("SELECT id FROM memory")}
+    d = sqlite3.connect(str(delta))
+    try:
+        # a row this store wrote is found by the id it had here, so an edit
+        # made in place since can't turn it into a second copy
+        known = {r[0]: r[1] for r in d.execute(
+            "SELECT memory_id, source_row FROM merge_origin WHERE source_store = ?",
+            (store_uuid(conn),)) if r[1] in here}
+        sids = {r[0] for r in d.execute("SELECT id FROM memory")}
+        for r in conn.execute("SELECT source_row, memory_id FROM merge_origin "
+                              "WHERE source_store = ?", (server,)):
+            if r[0] in sids:
+                known[r[0]] = r[1]
+        keep = _with_successors(d, set(known)) & sids
+        for chunk in _chunks(sorted(sids - keep)):
+            d.execute(f"DELETE FROM memory WHERE id IN ({_q(chunk)})", chunk)
+        d.commit()
+    finally:
+        d.close()
+    if not keep:
+        return {"corrected": 0, "inserted": 0}
+    with conn:
+        conn.executemany("INSERT OR IGNORE INTO merge_origin(source_store, source_row, "
+                         "memory_id) VALUES (?, ?, ?)",
+                         [(server, sid, mid) for sid, mid in known.items()])
+
+    def retired() -> int:
+        return conn.execute("SELECT COUNT(*) FROM memory WHERE superseded_by "
+                            "IS NOT NULL").fetchone()[0]
+    before = retired()
+    m = merge_stores(delta, conn, label=label, sync=True, keep_journal=False,
+                     target_name="this store")
+    return {"corrected": max(0, retired() - before), "inserted": m.inserted}
+
+
+def _held(conn, server: str) -> list[int]:
+    """The server's ids of live rows this store got FROM it (an earlier two-way
+    sync, or a replacement): the server can't know this machine holds them.
+    Merge stamps a writer on every row it inserts; a row written here that the
+    server sent back has none."""
+    return [r[0] for r in conn.execute(
+        "SELECT o.source_row FROM merge_origin o JOIN memory m ON m.id = o.memory_id "
+        "WHERE o.source_store = ? AND m.writer IS NOT NULL AND m.superseded_by IS NULL "
+        "ORDER BY o.source_row DESC LIMIT ?", (server, HELD_MAX))]
 
 
 def _cols(conn, table) -> list[str]:
@@ -320,13 +436,35 @@ def load(db_path) -> dict | None:
     return _load_all().get(store_key(db_path))
 
 
+def mode(cfg: dict | None) -> str:
+    """"push" or "both". Settings saved before modes existed name none: those
+    stores were set up to sync both ways, and an upgrade must not change that."""
+    m = (cfg or {}).get("mode")
+    return m if m in MODES else "both"
+
+
+def set_mode(db_path, conn: sqlite3.Connection, new: str) -> bool:
+    """Change an already syncing store's mode. True when it changed."""
+    cfg = load(db_path)
+    if not cfg or (cfg.get("mode") == new):
+        return False
+    was = mode(cfg)
+    save(db_path, cfg["url"], cfg["token"], ca_file=cfg.get("ca_file"),
+         insecure_lan=bool(cfg.get("insecure_lan")), mode=new)
+    if new == "both" and was != "both":
+        _set_meta(conn, sync_down_seq=0)     # fetch all that push mode left there
+    return was != new
+
+
 def save(db_path, url: str, token: str, *, ca_file: str | None = None,
-         insecure_lan: bool = False) -> Path:
+         insecure_lan: bool = False, mode: str = "push") -> Path:
     from .remote import _owner_only_write
+    if mode not in MODES:
+        raise ValueError(f"sync mode must be one of {MODES}")
     url = base_url(url)
     check_transport(url, insecure_lan=insecure_lan)
     allc = _load_all()
-    d = {"url": url, "token": token}
+    d = {"url": url, "token": token, "mode": mode}
     if ca_file:
         d["ca_file"] = str(Path(ca_file).expanduser().resolve())
     if insecure_lan:
@@ -405,7 +543,8 @@ def _client(cfg: dict, timeout: float = 120.0) -> _SyncClient:
 
 def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
         progress=None) -> dict:
-    """One sync: send this store's journaled changes, then fetch the server's.
+    """One sync: send this store's journaled changes, then fetch the server's
+    (in push mode, only corrections to memories this store holds).
     Returns a report dict. Raises SyncError (nothing half-done: each step is
     one merge transaction and the cursors move only after it commits)."""
     from .merge import merge_stores, store_uuid
@@ -424,7 +563,9 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
     if _meta(conn, "sync_server_uuid") not in (None, server):
         _set_meta(conn, sync_down_seq=0)          # a different server store: start over
     _set_meta(conn, sync_server_uuid=server)
-    rep = {"server": cli.base, "sent": 0, "fetched": 0, "inserted": 0, "pages": 0}
+    push_only = mode(cfg) == "push"
+    rep = {"server": cli.base, "mode": mode(cfg), "sent": 0, "fetched": 0,
+           "inserted": 0, "corrected": 0, "pages": 0}
 
     # ---- up: everything journaled so far
     top = journal_max(conn)
@@ -447,8 +588,15 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
     # ---- down: page by page from our cursor
     since = int(_meta(conn, "sync_down_seq", "0") or 0)
     label = (info.get("label") or cli.base.split("//")[-1])[:100]
-    while True:
-        data, headers = cli.get("/sync/pull", {"since": since, "limit": PULL_PAGE}, raw=True)
+    path, body = "/sync/pull", {"limit": PULL_PAGE}
+    # An older server can only send everything, which is exactly what push mode
+    # is there to avoid: skip the fetch, leave the cursor, and say so.
+    rep["old_server"] = push_only and "corrections" not in (info.get("features") or ())
+    if push_only:
+        path = "/sync/corrections"
+        body.update(store=mine, held=_held(conn, server))
+    while not rep["old_server"]:
+        data, headers = cli.get(path, {**body, "since": since}, raw=True)
         nxt = int(headers.get("X-Sync-Next", since))
         more = headers.get("X-Sync-More") == "1"
         if data[:16] == b"SQLite format 3\x00":
@@ -456,10 +604,15 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
             try:
-                m = merge_stores(name, conn, label=label, sync=True, keep_journal=False,
-                                 target_name="this store")
-                rep["fetched"] += m.memories
-                rep["inserted"] += m.inserted
+                if push_only:
+                    c = apply_corrections(conn, Path(name), server, label=label)
+                    rep["corrected"] += c["corrected"]
+                    rep["inserted"] += c["inserted"]
+                else:
+                    m = merge_stores(name, conn, label=label, sync=True,
+                                     keep_journal=False, target_name="this store")
+                    rep["fetched"] += m.memories
+                    rep["inserted"] += m.inserted
             finally:
                 Path(name).unlink(missing_ok=True)
         rep["pages"] += 1
@@ -500,13 +653,29 @@ def _upload(cli: _SyncClient, path: Path, progress=None) -> dict:
         raise SyncError(str(e).replace("owner-admin", "memory.write")) from e
 
 
+def hosted_hint(conn: sqlite3.Connection) -> str | None:
+    """One line for a session start: where the memories this store does NOT
+    hold are. None unless the store syncs in push mode."""
+    try:
+        dbfile = next((f for _, n, f in conn.execute("PRAGMA database_list")
+                       if n == "main" and f), None)
+        cfg = load(dbfile) if dbfile else None
+    except Exception:
+        return None
+    if not cfg or mode(cfg) != "push":
+        return None
+    return ("This store holds this machine's memories. Other machines' and web "
+            "clients' are on the hosted store: when nothing here answers, or the "
+            "work was done elsewhere, run `fornixdb recall --hosted \"...\"`.")
+
+
 def status(conn: sqlite3.Connection, db_path) -> dict:
     cfg = load(db_path)
     pending = 0
     if has_journal(conn):
         pending = conn.execute("SELECT COUNT(DISTINCT memory_id) FROM sync_journal"
                                ).fetchone()[0]
-    return {"configured": bool(cfg), "url": (cfg or {}).get("url"),
+    return {"configured": bool(cfg), "url": (cfg or {}).get("url"), "mode": mode(cfg),
             "journal": has_journal(conn), "pending": pending,
             "last": _meta(conn, "sync_last"), "last_error": _meta(conn, "sync_last_error"),
             "down_seq": int(_meta(conn, "sync_down_seq", "0") or 0)}

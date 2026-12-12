@@ -286,12 +286,20 @@ class TestWizardSyncStep(unittest.TestCase):
 
     def test_url_and_token_turn_sync_on_then_off(self):
         from fornixdb import sync as sy
-        plan, _ = self._plan("https://memory.example.com/mcp", str(self.tok))
+        plan, _ = self._plan("https://memory.example.com/mcp", str(self.tok), "")
         self.assertEqual([(c["label"], c["new"]) for c in plan],
-                         [("sync", "https://memory.example.com")])
+                         [("sync", "https://memory.example.com (push)")])
         plan[0]["apply"]()
         self.assertEqual(sy.load(self.db)["url"], "https://memory.example.com")
         self.assertTrue(sy.has_journal(self.s.conn))
+        self.assertEqual(sy.mode(sy.load(self.db)), "push")
+        self.assertEqual(self._plan("", "")[0], [])            # Enter, Enter: kept
+        plan, _ = self._plan("", "both")                       # only the mode
+        self.assertEqual([(c["label"], c["old"], c["new"]) for c in plan],
+                         [("sync mode", "push", "both")])
+        plan[0]["apply"]()
+        self.assertEqual(sy.mode(sy.load(self.db)), "both")
+        self.assertEqual(sy.load(self.db)["token"], "tok-123")
         plan, _ = self._plan("off")
         plan[0]["apply"]()
         self.assertIsNone(sy.load(self.db))

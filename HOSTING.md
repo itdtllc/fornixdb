@@ -11,13 +11,13 @@ it yourself, on a machine you control. There is no FornixDB cloud.
 ## How the pieces fit
 
 ```
-   laptop ──sync──┐
+   laptop ──push──┐
                   ├──  your server (fornixdb serve)  ──MCP──  web connector
-  desktop ──sync──┘          one store + auth.db
+  desktop ──push──┘          one store + auth.db
 ```
 
-- **Machines with Claude Code (or any local AI)** keep their own full store
-  and *sync* it with the server. Recall and writes stay local and fast, and a
+- **Machines with Claude Code (or any local AI)** keep their own store and
+  *push* what they learn to the server, which holds everyone's. Recall and writes stay local and fast, and a
   machine that is offline works as usual.
 - **Clients with no store** (a web connector, a hand-configured MCP client)
   use the server's store directly over MCP.
@@ -123,8 +123,21 @@ fornixdb sync set --to https://memory.example.com --token-file ~/.fornixdb/token
 fornixdb sync
 ```
 
-- **The first sync** sends everything this store holds and fetches
-  everything the server has.
+- **The first sync** sends everything this store holds. Other machines'
+  memories are not copied down, so this machine's recall stays about its own
+  work.
+- **Corrections come back.** When a memory this store holds is superseded on
+  the server, by a web client or another machine, the next sync retires it here
+  and brings the memory that replaced it.
+- **`fornixdb recall --hosted "..."`** asks the server's store, which holds
+  everyone's memories. `timeline`, `show` and `lineage` take `--hosted` too.
+  `brief` and the MCP startup context end with one line saying so, so an AI
+  knows where to look when the local store has no answer.
+- **To copy everything both ways instead,** run `fornixdb sync set --two-way`
+  (and `--push-only` to go back). Every machine then holds every memory on the
+  server. Switching to push-only keeps what was already copied. `fornixdb
+  configure` offers the same choice. A store that was syncing before 1.13.0
+  stays two-way until you change it.
 - **After that** the Claude Code hooks sync in the background at session end,
   and at most every ten minutes while you work. They never wait on the
   network.

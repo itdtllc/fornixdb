@@ -27,6 +27,8 @@ Endpoints
                                                fornixdb/remote.py)
   POST   /sync/info, /sync/pull                local-first sync: which store this
                                                is; one page of what changed
+  POST   /sync/corrections                     push-only sync: what changed on
+                                               memories the caller holds
   POST   /sync/push/start|chunk|commit         send a machine's changes (merged
                                                like an import; see sync.py)
   GET    /healthz                              "ok" — no version, no counts
@@ -187,16 +189,19 @@ class Hub:
         c = connect(self.db_path)
         try:
             return {"store_uuid": store_uuid(c),
-                    "label": urlsplit(self.auth.public_url).hostname or "server"}
+                    "label": urlsplit(self.auth.public_url).hostname or "server",
+                    "features": ["corrections"]}
         finally:
             c.close()
 
-    def sync_page(self, since: int, limit: int) -> tuple[bytes, dict]:
+    def sync_page(self, since: int, limit: int, *, client: str | None = None,
+                  held=()) -> tuple[bytes, dict]:
         """One page of the server's changes after journal entry `since`, as a
-        store file (bytes), plus {next, more, memories}."""
+        store file (bytes), plus {next, more, memories}. With `client` (a store
+        identity): only corrections to what that store holds."""
         import tempfile
         from ..db import connect
-        from ..sync import PULL_PAGE, server_page
+        from ..sync import PULL_PAGE, corrections_page, server_page
         limit = max(1, min(int(limit or PULL_PAGE), PULL_PAGE))
         c = connect(self.db_path)
         fd, name = tempfile.mkstemp(prefix="fornixdb-page-", suffix=".db")
@@ -204,7 +209,8 @@ class Hub:
         dest = Path(name)
         dest.unlink()
         try:
-            out = server_page(c, since, dest, limit)
+            out = (server_page(c, since, dest, limit) if client is None else
+                   corrections_page(c, since, client, held, dest, limit))
             return dest.read_bytes(), out
         finally:
             c.close()
@@ -1063,7 +1069,10 @@ class Handler(BaseHTTPRequestHandler):
         self._body()
         self._json(200, self.hub.sync_info())
 
-    def h_sync_pull(self):
+    def h_sync_corrections(self):
+        self.h_sync_pull(corrections=True)
+
+    def h_sync_pull(self, corrections: bool = False):
         p = self._scoped("memory.read")
         if p is None:
             return
@@ -1076,8 +1085,16 @@ class Handler(BaseHTTPRequestHandler):
             since, limit = int(d.get("since", 0)), int(d.get("limit", 0))
         except (TypeError, ValueError):
             return self._json(400, {"error": "since and limit must be integers"})
-        data, out = self.hub.sync_page(since, limit)
-        self._rec.update(sync="pull", rows=out["memories"])
+        client, held = None, []
+        if corrections:
+            client, held = d.get("store"), d.get("held", [])
+            if not (isinstance(client, str) and client and isinstance(held, list)
+                    and all(type(h) is int for h in held)):
+                return self._json(400, {"error": "store must be a string and held a "
+                                                 "list of integers"})
+        data, out = self.hub.sync_page(since, limit, client=client, held=held)
+        self._rec.update(sync="corrections" if corrections else "pull",
+                         rows=out["memories"])
         self._send(200, data, "application/octet-stream",
                    {"X-Sync-Next": str(out["next"]), "X-Sync-More": "1" if out["more"] else "0"})
 
@@ -1186,6 +1203,7 @@ class Handler(BaseHTTPRequestHandler):
         ("POST", "/admin/import/commit"): h_import_commit,
         ("POST", "/sync/info"): h_sync_info,
         ("POST", "/sync/pull"): h_sync_pull,
+        ("POST", "/sync/corrections"): h_sync_corrections,
         ("POST", "/sync/push/start"): h_sync_push_start,
         ("POST", "/sync/push/chunk"): h_sync_push_chunk,
         ("POST", "/sync/push/commit"): h_sync_push_commit,

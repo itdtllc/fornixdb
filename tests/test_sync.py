@@ -64,13 +64,15 @@ class SyncCase(unittest.TestCase):
                 os.environ[k] = v
         self.tmp.cleanup()
 
-    def machine(self, name, scope="memory.read memory.write"):
+    MODE = "both"
+
+    def machine(self, name, scope="memory.read memory.write", mode=None):
         path = self.d / name / "fornix.db"
         path.parent.mkdir(exist_ok=True)
         st = MemoryStore(db_path=str(path))
         self.stores[name] = st
         _, tok = self.auth.create_static(name, scope)
-        sy.save(path, self.url, tok)
+        sy.save(path, self.url, tok, mode=mode or self.MODE)
         sy.enable_journal(st.conn)
         return st
 
@@ -220,6 +222,207 @@ class TestTwoMachines(SyncCase):
         self.assertIn("memory.write", str(cm.exception))
 
 
+class TestPushOnly(SyncCase):
+    """The default: memories go up, other machines' never come down, and only a
+    correction to something this store holds does."""
+    MODE = "push"
+
+    def server_id(self, gist):
+        with self.server() as s:
+            return s.conn.execute("SELECT id FROM memory WHERE gist = ?",
+                                  (gist,)).fetchone()[0]
+
+    def test_memories_go_up_and_nobody_elses_come_down(self):
+        a, b = self.machine("laptop"), self.machine("desktop")
+        a.store("laptop fact")
+        b.store("desktop secret")
+        with self.server() as s:
+            s.store("web connector note")
+        for _ in range(2):
+            self.sync("laptop")
+            self.sync("desktop")
+        self.assertEqual(gists(a), ["laptop fact"])
+        self.assertEqual(gists(b), ["desktop secret"])
+        with self.server() as s:
+            self.assertEqual(gists(s), ["desktop secret", "laptop fact",
+                                        "web connector note"])
+
+    def test_a_correction_comes_back_with_its_replacement_only(self):
+        a = self.machine("laptop")
+        old = a.store("the meeting is on Tuesday", name="meeting")
+        self.sync("laptop")
+        with self.server() as s:
+            other = s.store("an unrelated note elsewhere")
+            mid = self.server_id("the meeting is on Tuesday")
+            # two steps, so the replacement was itself replaced before the sync
+            w = s.store("the meeting moved to Wednesday")
+            s.supersede(mid, w)
+            t = s.store("the meeting moved to Thursday")
+            s.supersede(w, t)
+            s.link(t, other, "relates")
+        r = self.sync("laptop")
+        self.assertEqual(r["corrected"], 2)
+        self.assertEqual(gists(a, live_only=True), ["the meeting moved to Thursday"])
+        self.assertNotIn("an unrelated note elsewhere", gists(a))
+        # the name follows the new version, and the history still reads
+        self.assertEqual(a.conn.execute("SELECT gist FROM memory WHERE name = 'meeting'"
+                                        ).fetchone()[0], "the meeting moved to Thursday")
+        self.assertIsNotNone(a.conn.execute("SELECT superseded_by FROM memory WHERE id = ?",
+                                            (old,)).fetchone()[0])
+        self.assertEqual(sy.status(a.conn, a._db_path)["pending"], 0)
+        self.assertEqual(self.sync("laptop")["corrected"], 0)
+        # a later change to the replacement, a row this machine never wrote
+        with self.server() as s:
+            f = s.store("the meeting is cancelled")
+            s.supersede(self.server_id("the meeting moved to Thursday"), f)
+        self.sync("laptop")
+        self.assertEqual(gists(a, live_only=True), ["the meeting is cancelled"])
+
+    def test_a_row_edited_in_place_is_corrected_not_doubled(self):
+        a = self.machine("laptop")
+        old = a.store("the port is 80")
+        self.sync("laptop")
+        a.conn.execute("UPDATE memory SET gist = 'the port is 80 (http)' WHERE id = ?", (old,))
+        a.conn.commit()
+        with self.server() as s:
+            n = s.store("the port is 443")
+            s.supersede(self.server_id("the port is 80"), n)
+        self.sync("laptop")
+        self.assertEqual(gists(a), ["the port is 443", "the port is 80 (http)"])
+        self.assertEqual(gists(a, live_only=True), ["the port is 443"])
+
+    def test_this_machines_own_supersede_does_not_echo(self):
+        a = self.machine("laptop")
+        x, y = a.store("v1"), a.store("v2")
+        a.supersede(x, y)
+        r = self.sync("laptop")
+        self.assertEqual((r["corrected"], r["inserted"]), (0, 0))
+        self.assertEqual(gists(a), ["v1", "v2"])
+
+    def test_corrections_page_and_resume(self):
+        a = self.machine("laptop")
+        for i in range(5):
+            a.store(f"old {i}")
+        self.sync("laptop")
+        with self.server() as s:
+            for i in range(5):
+                s.supersede(self.server_id(f"old {i}"), s.store(f"new {i}"))
+        real, sy.PULL_PAGE = sy.PULL_PAGE, 2
+        try:
+            r = self.sync("laptop")
+        finally:
+            sy.PULL_PAGE = real
+        self.assertEqual((r["pages"], r["corrected"]), (3, 5))
+        self.assertEqual(gists(a, live_only=True), [f"new {i}" for i in range(5)])
+
+    def test_a_page_with_rows_it_has_no_claim_to_adds_none_of_them(self):
+        a = self.machine("laptop")
+        a.store("mine")
+        self.sync("laptop")
+        with self.server() as s:
+            s.store("not yours")
+            from fornixdb.merge import store_uuid
+            page = self.d / "page.db"
+            sy.build_delta(s.conn, [r[0] for r in s.conn.execute("SELECT id FROM memory")],
+                           page)
+            uid = store_uuid(s.conn)
+        r = sy.apply_corrections(a.conn, page, uid, label="server")
+        self.assertEqual(r, {"corrected": 0, "inserted": 0})
+        self.assertEqual(gists(a), ["mine"])
+
+    def test_switching_modes(self):
+        a, b = self.machine("laptop"), self.machine("desktop", mode="both")
+        a.store("laptop fact")
+        self.sync("laptop")
+        self.sync("desktop")
+        self.assertEqual(gists(b), ["laptop fact"])
+        # two-way -> push: what it has stays, and is still corrected; nothing new
+        self.assertTrue(sy.set_mode(b._db_path, b.conn, "push"))
+        with self.server() as s:
+            s.supersede(self.server_id("laptop fact"), s.store("laptop fact, revised"))
+            s.store("new elsewhere")
+        self.sync("desktop")
+        self.assertEqual(gists(b), ["laptop fact", "laptop fact, revised"])
+        self.assertEqual(gists(b, live_only=True), ["laptop fact, revised"])
+        # push -> two-way: everything it was spared arrives, once
+        sy.set_mode(b._db_path, b.conn, "both")
+        for _ in range(2):
+            self.sync("desktop")
+        self.assertEqual(gists(b), ["laptop fact", "laptop fact, revised", "new elsewhere"])
+
+    def test_an_older_server_still_takes_the_push_and_sends_nothing(self):
+        a = self.machine("laptop")
+        a.store("goes up")
+        with self.server() as s:
+            s.store("stays there")
+        real = self.hub.sync_info
+        self.hub.sync_info = lambda: {k: v for k, v in real().items() if k != "features"}
+        r = self.sync("laptop")
+        self.assertTrue(r["old_server"])
+        self.assertEqual((r["sent"], gists(a)), (1, ["goes up"]))
+
+    def test_the_server_refuses_a_malformed_corrections_request(self):
+        a = self.machine("laptop")
+        cli = sy._client(sy.load(a._db_path))
+        for body in ({}, {"store": ""}, {"store": "x", "held": "1"},
+                     {"store": "x", "held": ["1 OR 1"]}):
+            with self.assertRaises(sy.SyncError):
+                cli.get("/sync/corrections", body, raw=True)
+
+    def test_settings_from_before_modes_existed_stay_two_way(self):
+        a = self.machine("laptop")
+        import json
+        p = sy.config_path()
+        d = json.loads(p.read_text())
+        for v in d.values():
+            del v["mode"]
+        p.write_text(json.dumps(d))
+        with self.server() as s:
+            s.store("from elsewhere")
+        self.assertEqual(sy.status(a.conn, a._db_path)["mode"], "both")
+        self.sync("laptop")
+        self.assertEqual(gists(a), ["from elsewhere"])
+
+
+class TestHostedRecall(SyncCase):
+    MODE = "push"
+
+    def cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli_main(list(argv))
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_recall_show_and_timeline_ask_the_server_and_store_nothing_here(self):
+        a = self.machine("laptop")
+        with self.server() as s:
+            mid = s.store("the gasket order ships Friday", "detail lives there")
+        db = ("--db", str(a._db_path), "--no-shared")
+        rc, out, err = self.cli(*db, "recall", "gasket order")
+        self.assertNotIn("ships Friday", out)
+        self.assertIn("recall --hosted", err)              # points at the server
+        rc, out, _ = self.cli(*db, "recall", "--hosted", "gasket order")
+        self.assertEqual(rc, 0)
+        self.assertIn("ships Friday", out)
+        self.assertIn("detail lives there", self.cli(*db, "show", str(mid), "--hosted")[1])
+        self.assertIn("ships Friday", self.cli(*db, "timeline", "today", "--hosted")[1])
+        self.assertEqual(gists(a), [])
+
+    def test_the_pointer_appears_only_in_push_mode(self):
+        a, b = self.machine("laptop"), self.machine("desktop", mode="both")
+        self.assertIn("--hosted", sy.hosted_hint(a.conn))
+        self.assertIsNone(sy.hosted_hint(b.conn))
+        self.assertIn("--hosted", self.cli("--db", str(a._db_path), "--no-shared",
+                                           "brief")[1])
+
+    def test_without_a_server_it_says_so(self):
+        path = self.d / "solo.db"
+        MemoryStore(db_path=str(path)).close()
+        rc, out, err = self.cli("--db", str(path), "recall", "--hosted", "x")
+        self.assertEqual((rc, out), (2, ""))
+        self.assertIn("sync set", err)
+
+
 class TestPaging(SyncCase):
     def test_a_row_first_seen_as_a_reference_still_gets_its_vectors(self):
         a, b = self.machine("laptop"), self.machine("desktop")
@@ -284,6 +487,26 @@ class TestSyncCli(SyncCase):
         with MemoryStore(db_path=str(path)) as st:
             self.assertFalse(sy.has_journal(st.conn))
             self.assertEqual(gists(st), ["cli memory"])        # kept everything
+
+    def test_set_defaults_to_push_and_the_mode_can_be_changed_alone(self):
+        path = self.d / "m" / "fornix.db"
+        path.parent.mkdir()
+        MemoryStore(db_path=str(path)).close()
+        _, tok = self.auth.create_static("m", "memory.read memory.write")
+        tf = self.d / "tok"
+        tf.write_text(tok)
+        to = ("set", "--to", self.url, "--token-file", str(tf))
+        rc, out = self.cli(path, *to)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("push only", out)
+        self.assertEqual(self.cli(path, "set", "--two-way")[0], 0)
+        self.assertIn("two-way", self.cli(path, "status")[1])
+        self.assertEqual(self.cli(path, *to)[0], 0)        # a new token keeps the mode
+        self.assertEqual(sy.mode(sy.load(path)), "both")
+        self.assertEqual(sy.load(path)["token"], tok)
+        self.assertEqual(self.cli(path, "set", "--push-only")[0], 0)
+        self.assertEqual(sy.mode(sy.load(path)), "push")
+        self.assertEqual(self.cli(path, "set")[0], 2)
 
     def test_a_failed_sync_is_recorded_not_raised(self):
         path = self.d / "cli2" / "fornix.db"

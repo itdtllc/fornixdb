@@ -714,10 +714,11 @@ class AuthStore:
                                     "AND used IS NULL", (now, row["code_hash"])).rowcount
             if won:
                 self.set_meta_txn(f"code_grant:{row['code_hash']}", grant)
-        if not won:
-            self._revoke_grant(self._grant_for_code(row["code_hash"]))
-            raise AuthError("invalid_grant", "code already used")
-        return self._issue(row["client_id"], grant, row["scope"])
+                # Issue inside the claim's transaction: a replay that loses the
+                # claim revokes the grant, and must find these tokens there.
+                return self._issue(row["client_id"], grant, row["scope"])
+        self._revoke_grant(self._grant_for_code(row["code_hash"]))
+        raise AuthError("invalid_grant", "code already used")
 
     def set_meta_txn(self, key: str, value: str) -> None:
         self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
@@ -767,10 +768,10 @@ class AuthStore:
             won = self.conn.execute("UPDATE token SET used = ? WHERE token_hash = ? "
                                     "AND used IS NULL AND revoked IS NULL",
                                     (now, row["token_hash"])).rowcount
-        if not won:                                # raced a second use: same as reuse
-            self._revoke_grant(row["grant_id"])
-            raise AuthError("invalid_grant", "refresh token reused; grant revoked")
-        return self._issue(row["client_id"], row["grant_id"], scope)
+            if won:                                # one transaction, as for a code
+                return self._issue(row["client_id"], row["grant_id"], scope)
+        self._revoke_grant(row["grant_id"])        # raced a second use: same as reuse
+        raise AuthError("invalid_grant", "refresh token reused; grant revoked")
 
     def _revoke_grant(self, grant: str | None) -> None:
         if not grant:

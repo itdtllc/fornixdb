@@ -207,17 +207,30 @@ def build_plan(store, ask, out, *, db_path=None) -> list[dict]:
     return plan
 
 
+def _ask_mode(ask, out, current: str) -> str:
+    out("  push: memories go up; only corrections to what this store holds come")
+    out("        back. `fornixdb recall --hosted` asks the server for the rest.")
+    out("  both: every memory on the server is copied into this store too.")
+    return _ask_keep(ask, out, "sync mode", current, ("push", "both"))
+
+
 def _sync_step(plan, store, ask, out, db_path) -> None:
     from . import sync as sy
     from .push import PushError, base_url, check_transport, read_token
     cfg = sy.load(db_path)
     cur = cfg["url"] if cfg else "off"
+    cur_mode = sy.mode(cfg) if cfg else "push"
     out("\nSync with your own FornixDB server (optional; see HOSTING.md):")
-    out("  keeps this store in step with a server you run. Off = local only.")
+    out("  sends this store's memories to a server you run. Off = local only.")
     while True:
         ans = ask(f"  sync [{cur}] (Enter keeps; a server URL turns it on; "
                   "'off' stops) ").strip()
         if not ans or ans == cur:
+            if cfg:
+                new = _ask_mode(ask, out, cur_mode)
+                if new != cur_mode:
+                    plan.append({"label": "sync mode", "old": cur_mode, "new": new,
+                                 "apply": lambda: sy.set_mode(db_path, store.conn, new)})
             return
         if ans.lower() == "off":
             if cfg:
@@ -238,9 +251,13 @@ def _sync_step(plan, store, ask, out, db_path) -> None:
         except (PushError, OSError) as e:
             out(f"  {e}")
             continue
-        plan.append({"label": "sync", "old": cur, "new": url,
-                     "apply": lambda u=url, t=token: (sy.save(db_path, u, t),
-                                                      sy.enable_journal(store.conn))})
+        m = _ask_mode(ask, out, cur_mode)
+
+        def apply(u=url, t=token):
+            sy.set_mode(db_path, store.conn, m)      # no-op on a first setup
+            sy.save(db_path, u, t, mode=m)
+            sy.enable_journal(store.conn)
+        plan.append({"label": "sync", "old": cur, "new": f"{url} ({m})", "apply": apply})
         out("  (after applying, run `fornixdb sync` once, or let the next "
             "session end do it)")
         return

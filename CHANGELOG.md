@@ -9,6 +9,53 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.13.0] - 2026-12-11
+
+*Share up, ask when needed.* Syncing every memory to every machine filled each
+store with every other project, and recall with it. A machine now sends its
+memories to your server and keeps its own recall about its own work. When the
+answer lives elsewhere, `recall --hosted` asks the server, and a correction to
+something the machine holds still finds its way back. Stores that already sync
+stay two-way until you change them. Upgrading is also less of a surprise:
+`doctor` says which defaults changed under an older store.
+
+### Added
+- **`doctor` says when an upgrade changed a default under you.** A store that
+  never set its push level went from pushing to pull-only in 1.7.0, and one
+  that never set `capture_mode` went from `suggest` to `auto` in 1.9.0. Both
+  happened without a word. For a store older than the change, `doctor` now
+  names each one, with the command that brings the old behavior back and the
+  one that keeps the new. Either command ends the notice. Nothing is changed
+  for you.
+- **The README has an Upgrading section**, including the extra step a clone
+  made before 2026-08-03 needs.
+- **`recall --hosted` asks the server's store** this store syncs with, using
+  the token `sync set` saved. `timeline`, `show` and `lineage` take it too. In
+  push-only mode, `brief`, the MCP startup context and a recall that finds
+  nothing point to it in one line.
+- **`fornixdb configure` asks for the sync mode.**
+
+### Changed
+- **`sync set` is push-only by default.** A machine's memories go to the
+  server, and other machines' are no longer copied down. With every project in
+  every store, recall filled with hits from elsewhere, and each machine held
+  everyone's memories. What still comes back is a correction: when a memory the
+  machine holds is superseded on the server, it is retired here and its
+  replacement comes with it, and nothing else does. `sync set --two-way` copies
+  everything as before, and `--push-only` switches back. **A store that already
+  syncs keeps syncing both ways** until you change it. Corrections need a
+  server on this version too; an older one still takes the push.
+
+### Fixed
+- **A replayed sign-in code always revokes the token it produced.** If the
+  replay arrived in the instant between the code being claimed and its tokens
+  being saved, the revocation ran too early and missed them. Claiming and
+  saving are now one transaction, for refresh tokens as well. A code or refresh
+  token never worked twice, before or after.
+- **A name follows its memory across machines.** When a named memory was
+  superseded elsewhere, a synced store kept the name on the outdated version,
+  so `show <name>` answered with it. The name now moves to the newest version.
+
 ## [1.12.0] - 2026-12-11
 
 *One memory, as many machines as you like.* FornixDB has always lived on one

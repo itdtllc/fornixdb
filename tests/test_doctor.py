@@ -136,6 +136,78 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class TestChangedDefaults(_FileStoreCase):
+    """An upgrade that changes a default the owner never set must not be silent."""
+
+    def _row(self, recorded, *, store=None, gist="an old fact"):
+        st = store or self.s
+        mid = st.store(gist=gist)
+        st.conn.execute("UPDATE memory SET recorded_time = ? WHERE id = ?",
+                        (recorded, mid))
+        st.conn.commit()
+        return mid
+
+    def _msgs(self):
+        return [r["msg"] for r in doctor.diagnose(self.s, host_paths=())
+                if "default changed in" in r["msg"]]
+
+    def test_an_old_store_hears_about_both_changes_and_how_to_undo_them(self):
+        self._row("2026-06-28T10:00:00")
+        push, capture = self._msgs()
+        self.assertIn("1.7.0", push)
+        self.assertIn("`fornixdb level L4`", push)
+        self.assertIn("1.9.0", capture)
+        self.assertIn("`fornixdb config capture_mode suggest`", capture)
+
+    def test_a_new_or_empty_store_hears_nothing(self):
+        self.assertEqual(self._msgs(), [])
+        self._row("2026-12-11T10:00:00")
+        self.assertEqual(self._msgs(), [])
+
+    def test_a_store_made_between_the_changes_hears_only_the_later_one(self):
+        self._row("2026-09-30T10:00:00")
+        self.assertEqual(len(self._msgs()), 1)
+        self.assertIn("1.9.0", self._msgs()[0])
+
+    def test_every_command_it_names_works_and_ends_the_notice(self):
+        from fornixdb.cli import main
+        import contextlib, io
+        self._row("2026-06-28T10:00:00")
+        for i, (_, _, keys, _, old, keep) in enumerate(doctor._CHANGED_DEFAULTS):
+            for cmd in (old, keep):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = main(["--db", self._db, *cmd.split()[1:]])
+                self.assertIn(rc, (0, None), cmd)
+                left = doctor.changed_defaults(self.s)
+                self.assertFalse(any(cmd in r["msg"] for r in left), cmd)
+                for k in (*keys, "capture_mode"):
+                    self.s.conn.execute("DELETE FROM meta WHERE key = ?", (k,))
+                self.s.conn.commit()
+
+    def test_old_rows_that_arrived_by_merge_do_not_age_a_new_store(self):
+        from fornixdb.merge import merge_stores
+        src_path = tempfile.mktemp(suffix=".db")
+        src = MemoryStore(db_path=src_path)
+        try:
+            self._row("2026-06-28T10:00:00", store=src)
+            merge_stores(src_path, self.s.conn)
+            self.assertEqual(self.s.conn.execute(
+                "SELECT COUNT(*) FROM memory").fetchone()[0], 1)
+            self.assertEqual(self._msgs(), [])
+        finally:
+            src.close()
+            for suffix in ("", "-wal", "-shm"):
+                if os.path.exists(src_path + suffix):
+                    os.remove(src_path + suffix)
+
+    def test_an_old_store_still_hears_it_after_its_rows_came_back_by_sync(self):
+        mid = self._row("2026-06-28T10:00:00")
+        self.s.conn.execute("INSERT INTO merge_origin(source_store, source_row, "
+                            "memory_id) VALUES ('server', 1, ?)", (mid,))
+        self.s.conn.commit()
+        self.assertEqual(len(self._msgs()), 2)
+
+
 class TestConfigIntegrityScannerGaps(_FileStoreCase):
     """Keys that ARE read, but not by a literal get_config("name") call — the
     scanner has to be told about each one or it reports a healthy store as sick.

@@ -101,7 +101,13 @@ class TestSingleUseUnderRaces(ServerCase):
         code = parse_qs(urlsplit(h["Location"]).query)["code"][0]
         form = {"code": code, "client_id": reg["client_id"],
                 "redirect_uri": "http://127.0.0.1:33418/callback", "code_verifier": v}
-        res = self._race(lambda: self.auth.exchange_code(dict(form)))
+        for _ in range(40):     # the window is microseconds wide: race it often
+            with self.auth.conn:
+                self.auth.conn.execute("UPDATE code SET used = NULL")
+            res = self._race(lambda: self.auth.exchange_code(dict(form)))
+            self._one_winner_and_it_is_revoked(res)
+
+    def _one_winner_and_it_is_revoked(self, res):
         wins = [r for r in res if r[0] == "ok"]
         self.assertLessEqual(len(wins), 1)
         for _, tok in wins:     # a raced replay revokes what the winner got
@@ -110,9 +116,13 @@ class TestSingleUseUnderRaces(ServerCase):
 
     def test_a_refresh_token_used_concurrently_rotates_once_at_most(self):
         _, toks = self.login()
-        res = self._race(lambda: self.auth.refresh(
-            {"refresh_token": toks["refresh_token"]}))
-        self.assertLessEqual(sum(1 for r in res if r[0] == "ok"), 1)
+        for _ in range(40):
+            with self.auth.conn:
+                self.auth.conn.execute("UPDATE token SET used = NULL, revoked = NULL "
+                                       "WHERE kind = 'refresh'")
+            res = self._race(lambda: self.auth.refresh(
+                {"refresh_token": toks["refresh_token"]}))
+            self._one_winner_and_it_is_revoked(res)
 
 
 class _Redirector(BaseHTTPRequestHandler):

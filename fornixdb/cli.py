@@ -288,6 +288,8 @@ def main(argv: list[str] | None = None) -> int:
                     help=f"character budget for the output (recall costs the "
                          f"consuming AI context); whole hits kept best-first. "
                          f"Default {DEFAULT_MAX_CHARS}; 0 = unlimited")
+    rp.add_argument("--hosted", action="store_true",
+                    help="ask the server this store syncs with, not the local store")
 
     tp = sub.add_parser("timeline", help='recall by time: fornixdb timeline "last thursday"')
     tp.add_argument("when", nargs="?", help='"yesterday", "last thursday", "2026-06-05", ...')
@@ -303,6 +305,8 @@ def main(argv: list[str] | None = None) -> int:
     tp.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS,
                     help=f"character budget for the output. "
                          f"Default {DEFAULT_MAX_CHARS}; 0 = unlimited")
+    tp.add_argument("--hosted", action="store_true",
+                    help="ask the server this store syncs with, not the local store")
 
     erp = sub.add_parser("errors", help="FornixDB failures that callers swallowed "
                                         "(the error_log.jsonl beside the store)")
@@ -337,11 +341,15 @@ def main(argv: list[str] | None = None) -> int:
     hp = sub.add_parser("show", help="full detail of one memory (reinforces it)")
     hp.add_argument("ref", help="memory id or name")
     hp.add_argument("--no-reinforce", action="store_true")
+    hp.add_argument("--hosted", action="store_true",
+                    help="ask the server this store syncs with, not the local store")
 
     lgp = sub.add_parser("lineage", help="how a status memory got here — its "
                                          "supersede chain, newest first")
     lgp.add_argument("ref", help="memory id or name (any edition — old or current)")
     lgp.add_argument("--depth", type=int, default=25, help="max editions to walk")
+    lgp.add_argument("--hosted", action="store_true",
+                    help="ask the server this store syncs with, not the local store")
 
     pjp = sub.add_parser("projects", help="project labels in the store, and which "
                                           "of them are spellings of one project")
@@ -691,8 +699,16 @@ def main(argv: list[str] | None = None) -> int:
                                        "private certificate")
     psp.add_argument("--insecure-lan", action="store_true",
                      help="allow plain http to a non-loopback server (trusted LAN only)")
-    syp = sub.add_parser("sync", help="local-first: keep this store and a FornixDB "
-                                      "server in step, both ways (opt-in; see `sync set`)")
+    syp = sub.add_parser("sync", help="local-first: send this store's memories to a "
+                                      "FornixDB server (opt-in; see `sync set`)")
+    syw = syp.add_mutually_exclusive_group()
+    syw.add_argument("--push-only", action="store_true",
+                     help="with set (the default): memories go up and are not copied "
+                          "down; only corrections to what this store holds come back. "
+                          "Read the rest with `recall --hosted`")
+    syw.add_argument("--two-way", action="store_true",
+                     help="with set: also copy every memory on the server into this "
+                          "store")
     syp.add_argument("action", nargs="?", default="now",
                      choices=("now", "set", "status", "off"),
                      help="now (default): sync once. set: start syncing this store "
@@ -942,6 +958,9 @@ def main(argv: list[str] | None = None) -> int:
 
     args = p.parse_args(argv)
 
+    if getattr(args, "hosted", False):
+        return _run_hosted(args, sys.argv[1:] if argv is None else list(argv))
+
     if args.cmd in REMOTE_READ_VERBS or args.cmd in REMOTE_WRITE_VERBS:
         rc = _run_remote(args, sys.argv[1:] if argv is None else list(argv))
         if rc is not None:
@@ -1080,12 +1099,14 @@ def _server_cmd(args) -> int:
             cid, tok = auth.create_static(args.name, args.scope)
             print(f"client {cid} ({args.name}), scope: {args.scope}")
             if out is not None:
-                # created owner-only (0600; on Windows the profile's own ACL);
+                # created owner-only;
                 # the token is never printed, so it can't reach a transcript
                 out.parent.mkdir(parents=True, exist_ok=True)
                 fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
                     f.write(tok + "\n")
+                from .db import _restrict_to_owner_path
+                _restrict_to_owner_path(out)      # Windows: mode bits aren't an ACL
                 print(f"token written to {out} (not shown)")
             else:
                 # the token appears on this ONE line only, so one redaction
@@ -1197,6 +1218,38 @@ def _server_cmd(args) -> int:
         auth.close()
 
 
+_SYNC_MODE_TEXT = {
+    "push": "push only: memories go up, only corrections come back "
+            "(`recall --hosted` asks the server)",
+    "both": "two-way: every memory on the server is copied here too",
+}
+
+
+def _run_hosted(args, argv: list) -> int:
+    """`recall --hosted` and friends: run the read on the server this store
+    syncs with (or the remote-mode server), with the token already saved."""
+    from . import remote as rm
+    from . import sync as sy
+    path = Path(args.db or default_db_path()).expanduser()
+    try:
+        cfg = sy.load(path)
+        rc = (rm.RemoteClient(cfg["url"], cfg["token"], ca_file=cfg.get("ca_file"),
+                              insecure_lan=bool(cfg.get("insecure_lan")))
+              if cfg else rm.remote_config())
+        if rc is None:
+            print(f"--hosted: {path} has no server: `fornixdb sync set --to URL` first",
+                  file=sys.stderr)
+            return 2
+        argv = [a for a in _remote_argv(argv) if a != "--hosted"]
+        out = rc.hook("/cli", {"argv": argv, "cwd": os.getcwd()}, timeout=60)
+    except (rm.RemoteError, OSError, ValueError) as e:
+        print(f"--hosted: {e}", file=sys.stderr)
+        return 1
+    sys.stdout.write(out.get("stdout", ""))
+    sys.stderr.write(out.get("stderr", ""))
+    return int(out.get("rc") or 0)
+
+
 def _sync_cmd(args, store) -> int:
     import time
     from . import sync as sy
@@ -1204,18 +1257,31 @@ def _sync_cmd(args, store) -> int:
     path = Path(args.db or default_db_path()).expanduser()
     conn = store.conn
     if args.action == "set":
+        have = sy.load(path)
+        want = "both" if args.two_way else "push" if args.push_only else None
         if not args.to:
-            print("sync set: --to URL is required", file=sys.stderr)
-            return 2
+            if not (have and want):
+                print("sync set: --to URL is required" + (
+                    " (or --push-only / --two-way to change the mode)" if have else ""),
+                    file=sys.stderr)
+                return 2
+            sy.set_mode(path, conn, want)
+            print(f"{path}: {_SYNC_MODE_TEXT[want]}")
+            return 0
         try:
             token = read_token(args.token_file)
+            # naming no mode keeps the one a syncing store already has
+            m = want or (sy.mode(have) if have else "push")
+            if have:
+                sy.set_mode(path, conn, m)
             sy.save(path, args.to, token, ca_file=args.ca_file,
-                    insecure_lan=args.insecure_lan)
+                    insecure_lan=args.insecure_lan, mode=m)
         except (PushError, OSError) as e:
             print(f"sync set: {e}", file=sys.stderr)
             return 1
         n = sy.enable_journal(conn)
         print(f"{path} now syncs with {sy.base_url(args.to)}")
+        print(f"  {_SYNC_MODE_TEXT[m]}")
         if n:
             print(f"  {n} existing memories are queued: the first sync sends them all")
         print("  run `fornixdb sync` now, or let the next session end do it")
@@ -1231,6 +1297,7 @@ def _sync_cmd(args, store) -> int:
             print(f"{path}: not syncing (local only)")
             return 0
         print(f"{path} syncs with {st['url']}")
+        print(f"  {_SYNC_MODE_TEXT[st['mode']]}")
         print(f"  last sync:  {st['last'] or 'never'}")
         print(f"  waiting to send: {st['pending']} memor{'y' if st['pending'] == 1 else 'ies'}")
         if st["last_error"]:
@@ -1258,8 +1325,12 @@ def _sync_cmd(args, store) -> int:
     finally:
         lock.unlink(missing_ok=True)
     if not args.quiet:
-        print(f"synced with {rep['server']}: sent {rep['sent']}, "
-              f"fetched {rep['fetched']} ({rep['inserted']} new here)")
+        back = (f"fetched {rep['fetched']} ({rep['inserted']} new here)"
+                if rep["mode"] == "both" else f"{rep['corrected']} corrected here")
+        print(f"synced with {rep['server']}: sent {rep['sent']}, {back}")
+        if rep["old_server"]:
+            print("  note: this server is older than push-only sync, so corrections "
+                  "made there can't come back until it is upgraded", file=sys.stderr)
     return 0
 
 
@@ -1586,6 +1657,11 @@ def _dispatch(p, args, store, stores) -> int:
         from .proactive import log_pull_decisions
         log_pull_decisions(store, args.query, rows)
         _print_rows(rows, args.json, args.max_chars)
+        if not rows:
+            from .sync import hosted_hint
+            hint = hosted_hint(store.conn)
+            if hint:
+                print(hint, file=sys.stderr)
 
     elif args.cmd == "brief":
         active = None
@@ -1651,6 +1727,10 @@ def _dispatch(p, args, store, stores) -> int:
                 print(f"--- reminder delivered {r['delivered_at']} but never "
                       f"followed up: #{r['id']} {r['gist'][:90]} "
                       f"(close with a supersede, or forget it) ---")
+            from .sync import hosted_hint
+            hint = hosted_hint(store.conn)
+            if hint:
+                print(hint)
 
     elif args.cmd == "consolidate":
         if args.action == "done":

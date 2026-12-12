@@ -760,6 +760,10 @@ class FornixMCP:
                     "disk, max 2 GB). Tell the owner and ask how they want "
                     "it set; they review with `fornixdb config "
                     "machine_budget_mb <MB> --shared` (or 'off').")
+        from ..sync import hosted_hint
+        hint = hosted_hint(self.store.conn)
+        if hint:
+            out += "\n" + hint
         return out
 
     def dream(self, weave: bool = False, done: bool = False) -> str:

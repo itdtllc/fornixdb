@@ -258,6 +258,46 @@ def config_integrity(store) -> list[dict]:
     return out
 
 
+# Defaults a release changed for stores that never set them: (release, its date,
+# the config keys, what changed, command for the old behavior, command that
+# keeps the new one). Setting any of the keys is the owner's choice, either way,
+# and ends the notice.
+_CHANGED_DEFAULTS = (
+    ("1.7.0", "2026-09-30",
+     ("proactive_recall", "rhythmic_recall", "parallel_recall"),
+     "memories are no longer added to prompts automatically; the AI recalls "
+     "when it needs to",
+     "fornixdb level L4", "fornixdb level L2"),
+    ("1.9.0", "2026-10-01",
+     ("capture_mode",),
+     "the AI now stores memories on its own judgment instead of offering first",
+     "fornixdb config capture_mode suggest", "fornixdb config capture_mode auto"),
+)
+
+
+def changed_defaults(store) -> list[dict]:
+    """Info rows for defaults that changed under a store older than the change.
+    Upgrading alters behavior there without a word, so doctor says so. Pure read.
+
+    The store's age is that of its oldest row written HERE. A row that came in
+    by merge or sync can be older than the store, so it doesn't count: merge
+    always stamps a writer on the rows it inserts. `merge_origin` alone can't
+    tell, because a machine's own rows are listed there too once the server has
+    sent them back."""
+    oldest = store.conn.execute(
+        "SELECT MIN(recorded_time) FROM memory WHERE writer IS NULL OR id NOT IN "
+        "(SELECT memory_id FROM merge_origin)").fetchone()[0]
+    if not oldest:
+        return []
+    return [{"level": "info",
+             "msg": f"default changed in {release}, and this store never set it: "
+                    f"{what}. `{old}` brings the old behavior back; `{keep}` "
+                    "keeps the new one and ends this notice"}
+            for release, date, keys, what, old, keep in _CHANGED_DEFAULTS
+            if oldest[:10] < date
+            and all(get_config(store, k) is None for k in keys)]
+
+
 def diagnose(store, *, host_paths=DEFAULT_HOST_SETTINGS) -> list[dict]:
     """Health rows: {level: ok|warn|info, msg}. Ordered: schema, host hooks,
     config smells, then config-integrity (keys set but unread). Pure read —
@@ -311,6 +351,7 @@ def diagnose(store, *, host_paths=DEFAULT_HOST_SETTINGS) -> list[dict]:
                     "msg": f"operating-levels ladder is incoherent — a level above "
                            f"an off level is on (set directly via `config`). "
                            f"`level {rung}` re-normalizes to a clean rung"})
+    out.extend(changed_defaults(store))
     out.extend(_sync_rows(store))
     # failures a caller swallowed (hooks, background programs, MCP calls):
     # the one health problem no other check can see, because the callers that
@@ -343,7 +384,8 @@ def _sync_rows(store) -> list[dict]:
     if not st["journal"]:
         return [{"level": "warn", "msg": f"sync is set to {st['url']} but this store has "
                                          "no change journal — run `fornixdb sync set` again"}]
-    msg = (f"syncs with {st['url']}: last {st['last'] or 'never'}, "
+    how = "pushes to" if st["mode"] == "push" else "syncs both ways with"
+    msg = (f"{how} {st['url']}: last {st['last'] or 'never'}, "
            f"{st['pending']} memor{'y' if st['pending'] == 1 else 'ies'} waiting to send")
     if st["last_error"]:
         return [{"level": "warn", "msg": msg + f"; last error {st['last_error']}"}]

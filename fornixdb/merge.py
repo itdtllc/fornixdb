@@ -272,14 +272,18 @@ def _sync_state(src, t, idmap: dict) -> None:
     """Carry what happened to already-shared rows: a supersede, a delivered
     reminder. Only ever forward (a tombstone is never lifted, a delivered
     reminder never re-armed), so two machines converge whatever the order."""
+    retired = []
     for r in src.execute("SELECT id, superseded_by, superseded_time FROM memory "
                          "WHERE superseded_by IS NOT NULL"):
         mid, new = idmap.get(r[0]), idmap.get(r[1])
         if mid is None or new is None or mid == new:
             continue
-        t.execute("UPDATE memory SET superseded_by = ?, superseded_time = "
-                  "COALESCE(superseded_time, ?) WHERE id = ? AND superseded_by IS NULL",
-                  (new, r[2], mid))
+        if t.execute("UPDATE memory SET superseded_by = ?, superseded_time = "
+                     "COALESCE(superseded_time, ?) WHERE id = ? AND superseded_by IS NULL",
+                     (new, r[2], mid)).rowcount:
+            retired.append(mid)
+    for mid in retired:
+        _hand_over_name(t, mid)
     for r in src.execute("SELECT memory_id, delivered_at, deliveries, last_delivery "
                          "FROM prospective WHERE delivered_at IS NOT NULL"):
         mid = idmap.get(r[0])
@@ -288,6 +292,27 @@ def _sync_state(src, t, idmap: dict) -> None:
         t.execute("UPDATE prospective SET delivered_at = ?, deliveries = MAX(deliveries, ?), "
                   "last_delivery = COALESCE(last_delivery, ?) "
                   "WHERE memory_id = ? AND delivered_at IS NULL", (r[1], r[2], r[3], mid))
+
+
+def _hand_over_name(t, old: int) -> None:
+    """A supersede moves the name to the new version; do the same here, or the
+    name would keep answering with the outdated memory. It goes to the newest
+    row of the chain, which either has no name or was filed as name@label
+    because the old row still held the name when it arrived."""
+    name = t.execute("SELECT name FROM memory WHERE id = ?", (old,)).fetchone()[0]
+    if not name:
+        return
+    new, seen = old, {old}
+    while True:
+        nxt = t.execute("SELECT superseded_by FROM memory WHERE id = ?", (new,)).fetchone()[0]
+        if nxt is None or nxt in seen:
+            break
+        new = nxt
+        seen.add(nxt)
+    mine = t.execute("SELECT name FROM memory WHERE id = ?", (new,)).fetchone()[0]
+    if new != old and (mine is None or mine.startswith(name + "@")):
+        t.execute("UPDATE memory SET name = NULL WHERE id = ?", (old,))
+        t.execute("UPDATE memory SET name = ? WHERE id = ?", (name, new))
 
 
 def _merge_side_tables(src, t, idmap: dict, rep: MergeReport, *,

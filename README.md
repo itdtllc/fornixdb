@@ -64,11 +64,39 @@ active development branch and can change through the day; for a stable checkout,
 install a tagged release instead:
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.12.0"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.13.0"
 ```
 
 Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
 [CHANGELOG.md](CHANGELOG.md) for what each version contains.
+
+### Upgrading
+
+1. **Back up the store.** Close the programs that use it, then copy the `.db`
+   file, with its `-wal` and `-shm` files if they are there. A newer version
+   updates the store in place the first time it opens it.
+2. **Install the new version** in the same Python environment as before:
+
+   ```bash
+   # installed from GitHub
+   pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.13.0"
+
+   # installed from a clone (run inside it, with its environment active)
+   git fetch --tags --force
+   git checkout v1.13.0
+   pip install -e .
+   ```
+
+   A clone made before 2026-08-03 needs that `--force`: the public history and
+   older tags were replaced that day, so `git pull` stops on divergent branches
+   and a plain `git fetch --tags` reports "would clobber existing tag". The
+   force applies to tags only; your branches and files stay as they are.
+   On Windows, keep your AI client closed until this is done: while its MCP
+   server runs, `fornixdb-mcp.exe` is locked and pip can fail with WinError 32.
+3. **Restart your AI client**, so its MCP server runs the new version.
+4. **Run `fornixdb doctor`.** It checks the store and the hooks, and lists any
+   default that changed since the store was made and that you never set, with
+   the command that brings the old behavior back.
 
 ## Semantic recall (on by default)
 
@@ -203,16 +231,17 @@ All of this is safe to run **at the same time**: a store file can be hit concurr
 
 ## Several machines, one memory (optional)
 
-FornixDB is local by default and needs no server. If you want your memory on more than one machine, run your own server (`fornixdb serve`, on your LAN or behind your own reverse proxy and certificate) and keep each machine's store in step with it:
+FornixDB is local by default and needs no server. If you want your memory on more than one machine, run your own server (`fornixdb serve`, on your LAN or behind your own reverse proxy and certificate) and let each machine send its memories there:
 
 ```bash
 fornixdb sync set --to https://memory.example.com --token-file ~/fornixdb-token
 fornixdb sync          # or let the Claude Code hooks do it in the background
+fornixdb recall --hosted "what did we decide about the API"   # ask the server
 ```
 
-Every machine keeps its own full store, so writes and recall stay local and a machine that is offline works as usual. A sync sends what changed here and fetches what changed elsewhere; history, supersedes, links and topics come along, and nothing is stored twice. A web client with no store of its own connects to the server over MCP (OAuth login on your server), and the machines fetch what it writes at their next sync. `fornixdb sync status`, `fornixdb doctor` and `fornixdb sync off` cover the rest. A store that never runs `sync set` is untouched.
+Every machine keeps its own store, so writes and recall stay local and a machine that is offline works as usual. By default a sync only **pushes**: what changed here goes up, with its history, links and topics, and nothing is stored twice. Other machines' memories are not copied down, so a machine's recall stays about its own work and its results aren't crowded by every other project. Two things cover the rest. If a memory this machine holds is superseded on the server, the correction comes back with its replacement. And `recall --hosted` (also `timeline`, `show` and `lineage`) asks the server's store, which holds everything. To copy every memory to a machine instead, use `fornixdb sync set --two-way`. A web client with no store of its own connects to the server over MCP (OAuth login on your server). `fornixdb sync status`, `fornixdb doctor` and `fornixdb sync off` cover the rest. A store that never runs `sync set` is untouched.
 
-**[HOSTING.md](HOSTING.md)** walks through it end to end: installing and running the server behind your own proxy, the owner login and authenticator, tokens for your machines, connecting a web connector, day-to-day admin, and troubleshooting. `fornixdb configure` can turn sync on or off for a store.
+**[HOSTING.md](HOSTING.md)** walks through it end to end: installing and running the server behind your own proxy, the owner login and authenticator, tokens for your machines, connecting a web connector, day-to-day admin, and troubleshooting. `fornixdb configure` can turn sync on or off for a store and choose its mode.
 
 ## Long-running agents and loops
 
