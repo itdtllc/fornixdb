@@ -66,7 +66,8 @@ def remind(store: MemoryStore, what: str, when: str, *,
            topics: list[str] | None = None,
            session_id: str | None = None,
            source: str = "prospective",
-           detail: str | None = None) -> dict:
+           detail: str | None = None,
+           writer: str | None = None) -> dict:
     """Store an intention to be surfaced at `when` (a natural phrase —
     "in 20 minutes", "tomorrow morning", "friday at 3pm" — or an ISO stamp).
     `urgent=True` makes it nag until acknowledged (and stores it at high
@@ -90,6 +91,7 @@ def remind(store: MemoryStore, what: str, when: str, *,
         session_id=session_id,
         salience=URGENT_SALIENCE if urgent else 0.5,
         source=source,
+        writer=writer,
         _in_txn=lambda conn, mem_id: conn.execute(
             "INSERT INTO prospective (memory_id, due, urgent) VALUES (?, ?, ?)",
             (mem_id, due_iso, 1 if urgent else 0)),

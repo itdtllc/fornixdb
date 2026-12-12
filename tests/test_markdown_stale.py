@@ -7,6 +7,7 @@ with its cheap revalidation.
 """
 import json
 import os
+import contextlib
 import tempfile
 import time
 import unittest
@@ -26,8 +27,25 @@ OLD = (datetime.now() - timedelta(days=9)).replace(microsecond=0)
 NEWER = (datetime.now() - timedelta(days=2)).replace(microsecond=0)
 
 
+_OPEN: list = []
+
+
 def _store(tmp):
-    return MemoryStore(db_path=Path(tmp) / "t.db")
+    s = MemoryStore(db_path=Path(tmp) / "t.db")
+    _OPEN.append(s)
+    return s
+
+
+@contextlib.contextmanager
+def _tmp():
+    """A temp folder whose stores are closed before it is removed (Windows
+    cannot delete a folder while a store file in it is open)."""
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            yield d
+        finally:
+            while _OPEN:
+                _OPEN.pop().close()
 
 
 def _embed(store, mem_id, vec):
@@ -92,7 +110,7 @@ class TestForwardBlocks(unittest.TestCase):
 
     def test_frontmatter_title_does_not_fire(self):
         # `name: Session Pickup — …` is a title, not an open-work claim
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s, md = _store(tmp), Path(tmp) / "mem"
             md.mkdir()
             fid, eid = _seed(s, md, body="history only, all shipped long ago")
@@ -110,7 +128,7 @@ class TestForwardBlocks(unittest.TestCase):
 
 class TestScan(unittest.TestCase):
     def test_overtaken_pickup_flags(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s, md = _store(tmp), Path(tmp) / "mem"
             md.mkdir()
             fid, eid = _seed(s, md)
@@ -124,35 +142,35 @@ class TestScan(unittest.TestCase):
 
     def test_extended_closure_vocabulary_fires(self):
         # "filmed and posted" carries none of _CLOSURE_RE's code words
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s, md = _store(tmp), Path(tmp) / "mem"
             md.mkdir()
             _seed(s, md, epi_gist="7/14: demo already filmed + posted to X")
             self.assertEqual(len(markdown_stale.scan(s, md)), 1)
 
     def test_file_edited_after_the_session_never_flags(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s, md = _store(tmp), Path(tmp) / "mem"
             md.mkdir()
             _seed(s, md, file_mtime=datetime.now())
             self.assertEqual(markdown_stale.scan(s, md), [])
 
     def test_no_closure_language_never_flags(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s, md = _store(tmp), Path(tmp) / "mem"
             md.mkdir()
             _seed(s, md, epi_gist="Session: discussed the demo plan further")
             self.assertEqual(markdown_stale.scan(s, md), [])
 
     def test_dissimilar_vectors_never_flag(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s, md = _store(tmp), Path(tmp) / "mem"
             md.mkdir()
             _seed(s, md, epi_vec=(0.0, 1.0, 0.0))
             self.assertEqual(markdown_stale.scan(s, md), [])
 
     def test_distinct_link_accepts_the_pair(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s, md = _store(tmp), Path(tmp) / "mem"
             md.mkdir()
             fid, eid = _seed(s, md)
@@ -161,7 +179,7 @@ class TestScan(unittest.TestCase):
 
     def test_superseded_episodic_row_is_never_evidence(self):
         # retired stays retired: a superseded session row must not flag a file
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s, md = _store(tmp), Path(tmp) / "mem"
             md.mkdir()
             fid, eid = _seed(s, md)
@@ -170,7 +188,7 @@ class TestScan(unittest.TestCase):
             self.assertEqual(markdown_stale.scan(s, md), [])
 
     def test_superseded_file_row_is_skipped(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s, md = _store(tmp), Path(tmp) / "mem"
             md.mkdir()
             fid, eid = _seed(s, md)
@@ -180,7 +198,7 @@ class TestScan(unittest.TestCase):
             self.assertEqual(markdown_stale.scan(s, md), [])
 
     def test_file_without_imported_row_is_skipped(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s, md = _store(tmp), Path(tmp) / "mem"
             md.mkdir()
             _seed(s, md)
@@ -190,7 +208,7 @@ class TestScan(unittest.TestCase):
             self.assertEqual([f["name"] for f in flags], ["project_demo"])
 
     def test_index_files_and_marker_free_files_are_skipped(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s, md = _store(tmp), Path(tmp) / "mem"
             md.mkdir()
             _seed(s, md, body="history only, nothing forward-looking")
@@ -198,19 +216,19 @@ class TestScan(unittest.TestCase):
             self.assertEqual(markdown_stale.scan(s, md), [])
 
     def test_missing_directory_is_empty(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s = _store(tmp)
             self.assertEqual(markdown_stale.scan(s, Path(tmp) / "nope"), [])
 
 
 class TestDreamWiring(unittest.TestCase):
     def test_propose_without_native_dir_is_empty(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s = _store(tmp)
             self.assertEqual(propose(s)["markdown_stale"], [])
 
     def test_config_gate_off_disables(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s, md = _store(tmp), Path(tmp) / "mem"
             md.mkdir()
             _seed(s, md)
@@ -219,7 +237,7 @@ class TestDreamWiring(unittest.TestCase):
             self.assertEqual(propose(s)["markdown_stale"], [])
 
     def test_dream_counts_narrative_and_persisted_flags(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s, md = _store(tmp), Path(tmp) / "mem"
             md.mkdir()
             _seed(s, md)
@@ -232,7 +250,7 @@ class TestDreamWiring(unittest.TestCase):
             self.assertEqual(persisted[0]["name"], "project_demo")
 
     def test_clean_scan_clears_persisted_flags(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s, md = _store(tmp), Path(tmp) / "mem"
             md.mkdir()
             path = _md_file(md, "project_demo", "## PICKUP\nfilm it", mtime=OLD)
@@ -247,7 +265,7 @@ class TestDreamWiring(unittest.TestCase):
 
 class TestBriefLine(unittest.TestCase):
     def test_line_appears_and_clears_on_file_rewrite(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s, md = _store(tmp), Path(tmp) / "mem"
             md.mkdir()
             _seed(s, md)
@@ -264,7 +282,7 @@ class TestBriefLine(unittest.TestCase):
             self.assertIsNone(markdown_stale.brief_line(s))
 
     def test_line_clears_on_distinct_accept(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s, md = _store(tmp), Path(tmp) / "mem"
             md.mkdir()
             fid, eid = _seed(s, md)
@@ -277,7 +295,7 @@ class TestBriefLine(unittest.TestCase):
     def test_line_clears_when_evidence_row_is_superseded_between_dreams(self):
         # flags persist between dreams; a row retired AFTER the scan must
         # never be re-cited by the brief line
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s, md = _store(tmp), Path(tmp) / "mem"
             md.mkdir()
             fid, eid = _seed(s, md)
@@ -289,7 +307,7 @@ class TestBriefLine(unittest.TestCase):
             self.assertIsNone(markdown_stale.brief_line(s))
 
     def test_line_clears_when_file_row_is_superseded_between_dreams(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s, md = _store(tmp), Path(tmp) / "mem"
             md.mkdir()
             fid, eid = _seed(s, md)
@@ -301,11 +319,11 @@ class TestBriefLine(unittest.TestCase):
             self.assertIsNone(markdown_stale.brief_line(s))
 
     def test_no_flags_no_line(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             self.assertIsNone(markdown_stale.brief_line(_store(tmp)))
 
     def test_malformed_flags_never_raise(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s = _store(tmp)
             set_config(s, markdown_stale.FLAGS_KEY, "{not json")
             self.assertIsNone(markdown_stale.brief_line(s))

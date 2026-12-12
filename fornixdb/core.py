@@ -449,6 +449,35 @@ def _fts_query(text: str, mode: str = "AND") -> str:
     return joiner.join(f'"{tok}"' for tok in tokens)
 
 
+def _begin_immediate(conn: sqlite3.Connection) -> None:
+    """BEGIN IMMEDIATE that waits out the connection's busy timeout even where
+    SQLite itself won't. SQLite skips its busy handler when the connection
+    already holds a read snapshot (a statement not yet reset), returning
+    "database is locked" at once rather than risk a deadlock; seen
+    intermittently on Windows with eight threads writing one store. So retry
+    here, with short jittered sleeps, until the configured busy timeout runs
+    out, and only then raise."""
+    import random
+    import time
+    try:
+        budget_ms = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+    except (sqlite3.Error, TypeError, ValueError):
+        budget_ms = 5000
+    deadline = time.monotonic() + max(budget_ms, 1000) / 1000.0
+    delay = 0.002
+    while True:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            return
+        except sqlite3.OperationalError as e:
+            msg = str(e).lower()
+            if ("locked" not in msg and "busy" not in msg) \
+                    or conn.in_transaction or time.monotonic() >= deadline:
+                raise
+        time.sleep(delay * (0.5 + random.random()))
+        delay = min(delay * 2, 0.1)
+
+
 class MemoryStore:
     """One handle to one store. Safe to share across threads: each thread
     gets its own SQLite connection to the same file (WAL serializes them,
@@ -460,9 +489,20 @@ class MemoryStore:
         self._db_path = db_path
         self._fixed_conn: sqlite3.Connection | None = None
         self._local = threading.local()
-        self._conns: list[sqlite3.Connection] = []
+        # (owning thread, connection): a connection whose thread has ended is
+        # closed the next time a new one opens, so a host that runs each
+        # request on a fresh thread (an HTTP server) never piles them up
+        self._conns: list[tuple[threading.Thread, sqlite3.Connection]] = []
         self._conns_lock = threading.Lock()
         self._embedder_lock = threading.Lock()
+        # Writers in THIS process queue here instead of racing for SQLite's
+        # write lock. SQLite's busy handler polls with sleeps and is not fair:
+        # with many threads committing back to back (slow fsync on Windows),
+        # one thread could lose every race until its timeout ran out (seen
+        # 2026-12-11: plain SQLITE_BUSY after 5 s, 8 threads, one store).
+        # A blocking lock hands the turn over on release. Other processes
+        # still meet the busy timeout as before.
+        self._write_lock = threading.RLock()
         if conn is not None:
             self._fixed_conn = conn
         elif db_path is not None and Path(db_path).name == ":memory:":
@@ -483,7 +523,14 @@ class MemoryStore:
             c = connect(self._db_path, check_same_thread=False)
             self._local.conn = c
             with self._conns_lock:
-                self._conns.append(c)
+                dead = [dc for t, dc in self._conns if not t.is_alive()]
+                self._conns = [(t, dc) for t, dc in self._conns if t.is_alive()]
+                self._conns.append((threading.current_thread(), c))
+            for dc in dead:          # their threads are gone: nobody else uses them
+                try:
+                    dc.close()
+                except Exception:
+                    pass
         return c
 
     @contextmanager
@@ -499,13 +546,30 @@ class MemoryStore:
         if conn.in_transaction:
             yield conn
             return
-        conn.execute("BEGIN IMMEDIATE")
+        with self._writer_turn(conn):
+            _begin_immediate(conn)
+            try:
+                yield conn
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+
+    @contextmanager
+    def _writer_turn(self, conn):
+        """Hold this store's in-process write lock, waiting at most the
+        connection's busy timeout (at least 1 s); raise "database is locked"
+        like SQLite would if the turn never comes."""
         try:
-            yield conn
-            conn.commit()
-        except BaseException:
-            conn.rollback()
-            raise
+            ms = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+        except (sqlite3.Error, TypeError, ValueError):
+            ms = 5000
+        if not self._write_lock.acquire(timeout=max(ms, 1000) / 1000.0):
+            raise sqlite3.OperationalError("database is locked")
+        try:
+            yield
+        finally:
+            self._write_lock.release()
 
     def close(self) -> None:
         """Release every SQLite connection this store opened (one per thread
@@ -517,7 +581,7 @@ class MemoryStore:
             self._fixed_conn.close()
             return
         with self._conns_lock:
-            conns, self._conns = self._conns, []
+            conns, self._conns = [c for _, c in self._conns], []
         for c in conns:
             try:
                 c.close()
@@ -1789,14 +1853,25 @@ class MemoryStore:
         bump = REINFORCE_BUMP if reinforce else 0.0
         reinforced = ", last_reinforced = ?" if reinforce else ""
         ts = now_iso()
-        self.conn.executemany(
-            f"""UPDATE memory SET last_recalled = ?, recall_count = recall_count + 1,
-                                  salience = min(salience + ?, ?){reinforced}
-                WHERE id = ?""",
-            [((ts, bump, SALIENCE_CAP, ts, i) if reinforce
-              else (ts, bump, SALIENCE_CAP, i)) for i in ids],
-        )
-        self.conn.commit()
+        try:
+            with self._writer_turn(self.conn):
+                self.conn.executemany(
+                    f"""UPDATE memory SET last_recalled = ?,
+                               recall_count = recall_count + 1,
+                               salience = min(salience + ?, ?){reinforced}
+                        WHERE id = ?""",
+                    [((ts, bump, SALIENCE_CAP, ts, i) if reinforce
+                      else (ts, bump, SALIENCE_CAP, i)) for i in ids],
+                )
+                self.conn.commit()
+        except sqlite3.OperationalError as e:
+            # Bookkeeping, not content: a recall that already has its answer
+            # must not fail because the stats update lost a lock race with a
+            # busy writer (seen on a slow Windows server). Skip this bump.
+            if "locked" not in str(e) and "busy" not in str(e):
+                raise
+            self.conn.rollback()
+            return
         # Redemption: reinforcement is a deliberate single-target engagement
         # (show, explicit recall detail) — the host demonstrated the memory
         # matters, so it earns its way back into the push channels. Passive

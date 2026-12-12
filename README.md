@@ -64,7 +64,7 @@ active development branch and can change through the day; for a stable checkout,
 install a tagged release instead:
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.11.0"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.12.0"
 ```
 
 Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
@@ -201,6 +201,19 @@ Each store also carries an owner-settable **capture mode** (`config capture_mode
 
 All of this is safe to run **at the same time**: a store file can be hit concurrently by several agents, several processes (MCP server, hooks, CLI), and several threads sharing one `MemoryStore` handle — writers serialize through WAL + per-store busy timeout (`config busy_timeout_ms`), schema migrations are single-winner, and reminders fire exactly once no matter how many hosts poll. Details in INTEGRATION.md §Concurrency.
 
+## Several machines, one memory (optional)
+
+FornixDB is local by default and needs no server. If you want your memory on more than one machine, run your own server (`fornixdb serve`, on your LAN or behind your own reverse proxy and certificate) and keep each machine's store in step with it:
+
+```bash
+fornixdb sync set --to https://memory.example.com --token-file ~/fornixdb-token
+fornixdb sync          # or let the Claude Code hooks do it in the background
+```
+
+Every machine keeps its own full store, so writes and recall stay local and a machine that is offline works as usual. A sync sends what changed here and fetches what changed elsewhere; history, supersedes, links and topics come along, and nothing is stored twice. A web client with no store of its own connects to the server over MCP (OAuth login on your server), and the machines fetch what it writes at their next sync. `fornixdb sync status`, `fornixdb doctor` and `fornixdb sync off` cover the rest. A store that never runs `sync set` is untouched.
+
+**[HOSTING.md](HOSTING.md)** walks through it end to end: installing and running the server behind your own proxy, the owner login and authenticator, tokens for your machines, connecting a web connector, day-to-day admin, and troubleshooting. `fornixdb configure` can turn sync on or off for a store.
+
 ## Long-running agents and loops
 
 A looping agent — a session re-woken on a schedule (Claude Code's `/loop`, a cron-driven agent, any host that re-prompts the same conversation on an interval) — is where a memory earns its keep, because loops are exactly where context windows fail. What FornixDB adds to a loop:
@@ -266,7 +279,7 @@ A store can also be frozen outright, independent of any cap — `config frozen o
 
 ## Connecting an AI
 
-The fastest path is MCP: `fornixdb-mcp` is a zero-dependency [Model Context Protocol](https://modelcontextprotocol.io) server over stdio, so any MCP-capable client connects with one config line (e.g. `claude mcp add fornixdb -- fornixdb-mcp`). For everything else, tooling is the standard way to add capabilities to a model, and FornixDB is designed to be reached through tools. **See [INTEGRATION.md](INTEGRATION.md)** for the recommended nine-tool surface (subject recall, time-axis recall, remember/update, list, forget, negative feedback, usage, shrink, startup context), the system-prompt guidance that makes small models use it well, and the two capture layers — **passive** episodic session capture (`session_capture on|off`, the shell remembers each session like a person remembers their day) and **interactive** semantic capture governed by the capture mode.
+The fastest path is MCP: `fornixdb-mcp` is a zero-dependency [Model Context Protocol](https://modelcontextprotocol.io) server over stdio, so any MCP-capable client connects with one config line (e.g. `claude mcp add fornixdb -- fornixdb-mcp`). To reach a store from another machine or a web connector, see **[HOSTING.md](HOSTING.md)**. For everything else, tooling is the standard way to add capabilities to a model, and FornixDB is designed to be reached through tools. **See [INTEGRATION.md](INTEGRATION.md)** for the recommended nine-tool surface (subject recall, time-axis recall, remember/update, list, forget, negative feedback, usage, shrink, startup context), the system-prompt guidance that makes small models use it well, and the two capture layers — **passive** episodic session capture (`session_capture on|off`, the shell remembers each session like a person remembers their day) and **interactive** semantic capture governed by the capture mode.
 
 ## Markdown in, Markdown out
 

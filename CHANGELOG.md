@@ -9,6 +9,162 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-11
+
+*One memory, as many machines as you like.* FornixDB has always lived on one
+machine, and that is still the default: upgrading changes nothing about how a
+local-only store behaves. This release adds an optional server you run yourself. Each
+of your machines keeps its own full store and syncs it with the server, so
+recall stays local and an offline machine works as usual. An AI with no store
+of its own, such as a web connector, uses the server directly over MCP after
+an OAuth sign-in with your password and authenticator code. The sign-in is
+built so a stranger can't lock you out. [HOSTING.md](HOSTING.md) walks
+through the whole setup. Stores gain one small table (`merge_origin`),
+added in place the first time they open.
+
+### Added
+- **`fornixdb merge <source.db>` moves one store's memory into another.**
+  Everything comes along: superseded history (so `lineage` still reads
+  true), links, topics, explicit feedback, usage counts, reminders with
+  their delivery state, sessions, vectors and un-promoted jots. Original
+  dates are kept, so time recall finds merged rows on the days they
+  happened. Each store numbers its memories from #1, so every merged row
+  gets a new id and every reference to it is rewritten in the same
+  transaction. It is safe to run again: a new `merge_origin` table records
+  where each row came from, so a second run, or a run after an
+  interruption, skips what already arrived. A row whose content is already
+  in the target is mapped onto it, not copied twice. Merged rows keep their
+  own `writer`, or are stamped with `--label` (default: the source file's
+  name). A name already taken in the target is kept as `name@label`.
+  `--dry-run` does the whole merge and rolls it back, so its counts are
+  exactly what a real run will do. `--shared` merges into the machine's
+  shared tier. The source is never modified, except that a store without
+  an identity is given one so a later merge recognizes it.
+- **`fornixdb serve`: the store as a remote MCP server.** MCP over
+  Streamable HTTP, next to the stdio server, which is unchanged, and
+  stdlib-only like the core. It runs three ways: on loopback for testing,
+  on a LAN with your own certificate (`--tls-cert/--tls-key`), or behind
+  your own TLS reverse proxy (`--trust-proxy`). Plain http on a network
+  address is refused unless you pass `--insecure-lan`. Web connectors need
+  the reverse-proxy setup with a publicly trusted certificate, because
+  they call from the vendor's servers.
+- **OAuth 2.1 login for the server.** Discovery (RFC 9728, RFC 8414),
+  dynamic client registration (RFC 7591) limited to loopback and
+  configured redirect URIs, PKCE S256 only, single-use codes, refresh
+  tokens that rotate (a reused one revokes the whole grant), and
+  revocation (RFC 7009). The owner approves each client on a login page
+  with a password and an authenticator code. Codes can't be replayed, and
+  repeated failures hold the address they came from (see below). The name the owner gives a
+  client is stamped as `writer` on everything it stores, and a client's
+  own rows read back without the `[by …]` mark. Credentials live in
+  `auth.db`, separate from the memory store; tokens are stored only as
+  hashes. `fornixdb server init|token|clients|revoke|lock|unlock|status`
+  manages it, and `server token create` makes a bearer token for clients
+  configured by hand. `server redirects --add URL` allows another web
+  client's redirect URI in place, without resetting the login as `init`
+  would, and a refused registration logs the URI it asked for.
+- **A stranger's guessing can't lock the owner out of the login page.**
+  Wrong logins are counted per source address (an IPv6 address by its
+  /64). Five in a row hold that address for a minute, then two, four and
+  so on up to an hour, and a source quiet for six hours starts fresh.
+  Behind a reverse proxy the address comes from the proxy's own
+  `X-Forwarded-For` entry, so a client can't pick its key. A global
+  breaker trips only on a wide attack (100 wrong logins from 10 or more
+  sources within an hour). Neither hold applies to a browser the owner
+  has logged in from before: a successful login sets a known-device
+  cookie (HttpOnly, SameSite=Strict, scoped to the login page, stored only
+  as a hash, revocable), and that browser still needs the password and a
+  fresh code. Neither hold applies to addresses the owner lists with
+  `fornixdb server trust` either; nothing is trusted by default. `server
+  logins` shows holds and recent refusals, and `server logins --clear`
+  lifts them. `server devices` lists and revokes known browsers, and
+  `server status` sums it all up. Every refusal is logged with its
+  reason, never the password or code. A held attempt takes as long to
+  answer as any other.
+- **What a remote client may do is narrower than over stdio.** Tools that
+  touch the server's own files, camera, sensors or models, and
+  `shrink_memory`, are never listed or callable over HTTP. Every other
+  tool needs a scope: `memory.read`, `memory.write`, or `owner-admin` for
+  `dream`. Requests are rate-limited per client and per address, and
+  every request is logged (who, what, status, time), never its arguments
+  or results.
+- **`fornixdb push` moves a machine's store into the server.** It takes a
+  consistent snapshot (so a session writing meanwhile is not disturbed),
+  uploads it in chunks of at most 1 MiB, and the server checks the
+  checksum and then merges it exactly as `fornixdb merge` does. A dropped
+  connection is retried, a repeated chunk is not written twice, and a run
+  interrupted mid-upload resumes where it stopped if the store has not
+  changed since. Pushing again is safe: rows that already arrived are
+  skipped. Pushed rows are stamped with the token's client name (or
+  `--label`). The token needs the `owner-admin` scope and is read from
+  `FORNIXDB_TOKEN` or `--token-file`, never the command line. `--dry-run`
+  merges on the server and rolls back. `--freeze` makes the local store
+  read-only afterwards, so nothing keeps writing to a copy that is no
+  longer the memory. Plain http to another machine is refused unless you
+  pass `--insecure-lan`; `--ca-file` trusts a private certificate.
+- **Local-first sync: every machine keeps its own store, and a server
+  keeps them in step.** `fornixdb sync set --to URL --token-file F` turns
+  it on for one store (the token needs `memory.read` and `memory.write`
+  and is kept in an owner-only `~/.fornixdb/sync.json`, never inside the
+  store). Writes and recall stay local, so a machine offline works as
+  usual. A sync sends what changed here since the last one, merged on the
+  server exactly as `fornixdb merge` does. It then fetches what changed
+  there, page by page, merged here the same way. New memories,
+  supersedes, links, topics, feedback, reminder deliveries and vectors
+  travel. Usage counters, in-place gist edits, pruned rows and jots stay
+  with the machine. A row that comes back to the machine that wrote it is
+  recognized, so nothing is stored twice, and repeating a sync is safe.
+  The Claude Code hooks start a sync in the background at session end and,
+  at most every ten minutes, at a prompt; neither ever waits on the
+  network. `fornixdb sync` runs one by hand, `sync status` and `doctor`
+  report it, and `sync off` stops it, keeping everything the store holds.
+  A store that never runs `sync set` gains no tables, no triggers and no
+  network traffic. A client with no store of its own (a web connector)
+  keeps using the server over MCP, and the machines fetch what it writes
+  at their next sync.
+- **Remote mode: a machine's memory can live on the server.**
+  `fornixdb remote set --to URL --token-file F` checks the token against
+  the server, then saves it to an owner-only `~/.fornixdb/remote.json`.
+  From then on the Claude Code hooks send the store side of their work to
+  the server and the commands in `settings.json` don't change. Recall and
+  tool pulses run there and return exactly what they would locally. At
+  session end the transcript is read and summarized on this machine, so it
+  never leaves whole; only the summary is sent. Everything is stamped with
+  the token's client name. Memory verbs (`store`, `recall`, `timeline`,
+  `show`, `lineage`, `brief`, `supersede`, `remind`, `jot`, and the
+  others that touch only memory) run on the server with the same output.
+  An explicit `--db` stays local unless that store was pushed. Offline,
+  recall and pulses add nothing; a session capture waits in an owner-only
+  outbox and goes out at the next session end that reaches the server, or
+  with `fornixdb remote flush`. `remote show` reports where the hooks go
+  and whether the server answers, and `remote off` returns to the local
+  store. `FORNIXDB_URL` / `FORNIXDB_TOKEN` override the file, and
+  `FORNIXDB_REMOTE=off` forces local mode.
+- **Server hardening.** A request body the server answers without
+  reading (an early refusal) now closes the connection, so it can never
+  be read as a second request, and chunked bodies are refused. Idle or
+  trickling connections are dropped after 30 s. Authorization codes and
+  refresh tokens are claimed atomically, so two simultaneous uses can't
+  both succeed. The `push` and `remote` clients never follow a redirect
+  with the token. New owner passwords are hashed with scrypt N=2^16. The
+  consent page says plainly that `owner-admin` can import whole stores,
+  and the rate limiter's memory is bounded.
+- **[HOSTING.md](HOSTING.md): running your own server, end to end.**
+  Install, the owner login and how to add its secret to an authenticator
+  app, the reverse proxy, tokens for your machines, connecting a web
+  connector, admin commands and troubleshooting.
+- **`fornixdb configure` can turn sync on or off** for the store it is
+  configuring: give it your server's URL and a token file, or `off`.
+- **`server token create --out FILE`** writes the token to a new
+  owner-only file and prints nothing secret. Without it the token is
+  printed on one line only, so one redaction covers it.
+- **The server's bare address is its MCP endpoint too**, so a connector set
+  up as `https://host` instead of `https://host/mcp` works.
+- **A merge now carries project aliases.** `config project_aliases`
+  describes the memories' labels, so the source's groups are unioned into
+  the target's, with the target's canonical spelling first. Every other
+  setting belongs to the machine and stays behind.
+
 ## [1.11.0] - 2026-12-10
 
 *Nothing lost, nothing misfiled.* A memory is only as good as what lands in

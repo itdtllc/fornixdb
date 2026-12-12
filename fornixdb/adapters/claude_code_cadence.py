@@ -174,6 +174,18 @@ def build_thought(event: str, tool_name: str, tool_input: dict,
     return " ".join(p for p in parts if p)
 
 
+def pulse_block(store: MemoryStore, thought: str, session_id: str | None,
+                project: str | None, now: float | None = None) -> str | None:
+    """The store side of the hook (run locally, or by a FornixDB server)."""
+    import time
+    now = time.time() if now is None else now
+    episode = load_episode(store, session_id, now)
+    block = cadence.pulse(store, thought, episode, active_project=project,
+                          session_id=session_id)
+    save_episode(store, session_id, episode, now)
+    return block
+
+
 def main(argv=None) -> int:
     for _stream in (sys.stdin, sys.stdout, sys.stderr):
         try:
@@ -199,23 +211,29 @@ def main(argv=None) -> int:
     if not thought:
         return 0
 
-    import time
-    now = time.time()
     try:
-        with MemoryStore(db_path=args.db) as store:
-            episode = load_episode(store, session_id, now)
-            block = cadence.pulse(store, thought, episode,
-                                  active_project=active_project_from_cwd(cwd),
-                                  session_id=session_id)
-            save_episode(store, session_id, episode, now)
-            if block:
-                # additionalContext for tool events lands next to the tool result,
-                # where the next reasoning step reads it (plain stdout is NOT shown
-                # for PreToolUse/PostToolUse — only via this field).
-                print(json.dumps({"hookSpecificOutput": {
-                    "hookEventName": event,
-                    "additionalContext": block,
-                }}))
+        project = active_project_from_cwd(cwd)
+        from ..remote import RemoteError, remote_config
+        rc = remote_config()
+        if rc is not None:      # this machine's memory lives on a server
+            try:
+                block = rc.hook("/hook/pulse", {"thought": thought, "session_id": session_id,
+                                                 "write_cmd": f"{sys.executable} -m fornixdb",
+                                                "project": project}, timeout=5).get("block")
+            except RemoteError as e:   # offline: add nothing, journal nothing
+                print(f"fornixdb rhythmic-recall: {e}", file=sys.stderr)
+                block = None
+        else:
+            with MemoryStore(db_path=args.db) as store:
+                block = pulse_block(store, thought, session_id, project)
+        if block:
+            # additionalContext for tool events lands next to the tool result,
+            # where the next reasoning step reads it (plain stdout is NOT shown
+            # for PreToolUse/PostToolUse — only via this field).
+            print(json.dumps({"hookSpecificOutput": {
+                "hookEventName": event,
+                "additionalContext": block,
+            }}))
     except Exception as e:  # never make a tool call look like it failed
         print(f"fornixdb rhythmic-recall: error: {e}", file=sys.stderr)
         from .. import errlog   # ...but never let it vanish either

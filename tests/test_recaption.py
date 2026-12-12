@@ -7,6 +7,7 @@ test_watchloop drives the loop deterministically.
 import contextlib
 import io
 import json
+import os
 import tempfile
 import unittest
 import urllib.error
@@ -218,6 +219,18 @@ class TestRecaptionCli(unittest.TestCase):
             self.assertEqual(gists, ["a quiet room", "a quiet room"])
 
 
+@contextlib.contextmanager
+def _jpg():
+    """A .jpg temp file another opener can read while it exists (Windows
+    refuses to reopen a NamedTemporaryFile that is still open)."""
+    f = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False)
+    try:
+        yield f
+    finally:
+        f.close()
+        os.unlink(f.name)
+
+
 class TestVlmCaptioner(unittest.TestCase):
     """The Ollama-backed captioner is pure stdlib (urllib) — no daemon needed
     for the test: urlopen is faked. It reads the keyframe, sends the model +
@@ -230,7 +243,7 @@ class TestVlmCaptioner(unittest.TestCase):
         def __exit__(self, *a): return False
 
     def test_posts_image_and_returns_response(self):
-        with tempfile.NamedTemporaryFile(suffix=".jpg") as f:
+        with _jpg() as f:
             f.write(b"\xff\xd8jpegbytes"); f.flush()
             sent = {}
             def fake_urlopen(req, timeout=None):
@@ -251,7 +264,7 @@ class TestVlmCaptioner(unittest.TestCase):
         cap = mac_vision.vlm_captioner("llava")
         def boom(req, timeout=None):
             raise urllib.error.URLError("connection refused")
-        with tempfile.NamedTemporaryFile(suffix=".jpg") as f:
+        with _jpg() as f:
             f.write(b"\xff\xd8x"); f.flush()
             with mock.patch("urllib.request.urlopen", boom):
                 with self.assertRaises(RuntimeError) as ctx:

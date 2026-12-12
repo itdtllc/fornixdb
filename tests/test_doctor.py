@@ -162,6 +162,16 @@ class TestConfigIntegrityScannerGaps(_FileStoreCase):
         self.assertNotIn("mcp_tools_enabled", flagged)
         self.assertNotIn("reproject_undo", flagged)
 
+    def test_store_identity_and_sync_state_are_not_flagged(self):
+        # written and read with raw SQL by merge.py / sync.py
+        keys = ("store_uuid", "sync_down_seq", "sync_last", "sync_last_try",
+                "sync_last_error", "sync_server_uuid")
+        for k in keys:
+            set_config(self.s, k, "x")
+        flagged = self._flagged()
+        for k in keys:
+            self.assertNotIn(k, flagged)
+
     def test_a_genuinely_unread_key_is_still_flagged(self):
         # the check must still do its job — this is the bug class it exists for
         set_config(self.s, "prooactive_recall", "on")     # typo, nothing reads it

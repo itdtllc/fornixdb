@@ -864,6 +864,19 @@ def _markdown_stale_scan(store: MemoryStore) -> list:
         return []
 
 
+def _secrets_scan(store: MemoryStore) -> list:
+    """Rows that look like they hold a credential (secrets_scan.scan), so the
+    owner decides what moves to a password manager — most of all before a store
+    goes online. `dream_secrets off` disables. Never raises."""
+    if store._setting_off("dream_secrets"):
+        return []
+    try:
+        from .secrets_scan import scan
+        return scan(store.conn)
+    except Exception:
+        return []
+
+
 def _reproject_scan(store: MemoryStore) -> list:
     """Mis-scoped rows are the OTHER root of cross-project push noise (the floor
     penalty and project-scoped pulse only treat symptoms of a wrong/missing
@@ -1038,7 +1051,8 @@ def propose(store: MemoryStore) -> dict:
             "resolutions": resolutions, "reality": _reality_scan(store),
             "chronic": _chronic_scan(store),
             "reproject": _reproject_scan(store),
-            "markdown_stale": _markdown_stale_scan(store)}
+            "markdown_stale": _markdown_stale_scan(store),
+            "secrets": _secrets_scan(store)}
 
 
 # ------------------------------------------------------------- sleep / dream
@@ -1073,6 +1087,11 @@ def _dream_narrative(st: dict, counts: dict, woven: int = 0,
         parts.append(plural(counts["reality"],
                             "pointer to a missing file to verify",
                             "pointers to missing files to verify"))
+    if counts.get("secrets"):
+        # a credential in memory is reachable by every client that can recall
+        parts.append(plural(counts["secrets"],
+                            "memory that looks like it holds a credential",
+                            "memories that look like they hold a credential"))
     if counts.get("markdown_stale"):
         # markdown vs timeline: a file's open PICKUP/NEXT block looks
         # overtaken by a later session the store captured passively
@@ -1224,7 +1243,7 @@ def dream(store: MemoryStore, weave: bool = False, done: bool = False) -> dict:
                                         "contradictions", "associations",
                                         "resolutions", "reality", "chronic",
                                         "reproject", "markdown_stale",
-                                        "topicless")}
+                                        "topicless", "secrets")}
     counts["total"] = sum(counts.values())
     counts["woven"] = woven
 

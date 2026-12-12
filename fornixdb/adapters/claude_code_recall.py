@@ -62,6 +62,20 @@ from ..proactive import (  # noqa: F401
 )
 
 
+def recall_block(store: MemoryStore, prompt: str, session_id: str | None,
+                 project: str | None) -> str:
+    """The store side of the hook (run locally, or by a FornixDB server for a
+    machine whose memory lives there)."""
+    # Bump the per-session turn counter the L4 cadence adapter reads to scope
+    # its episode (pulse budget + dedup) to one user turn. Cheap and
+    # best-effort: if L4 isn't wired this is just an unused config row, and a
+    # read-only store simply skips it.
+    if session_id:
+        _bump_turn(store, session_id)
+    return proactive_recall(store, prompt, session_id=session_id,
+                            active_project=project) or ""
+
+
 def main(argv=None) -> int:
     # Claude Code reads this hook's stdout as UTF-8 and writes the hook JSON as
     # UTF-8, but Python's piped stdio defaults to the OS code page on Windows
@@ -92,19 +106,28 @@ def main(argv=None) -> int:
         return 0  # nothing to recall on — silent success
 
     try:
-        with MemoryStore(db_path=args.db) as store:
-            # Bump the per-session turn counter the L4 cadence adapter reads to
-            # scope its episode (pulse budget + dedup) to one user turn. Cheap and
-            # best-effort: if L4 isn't wired this is just an unused config row, and
-            # a read-only store simply skips it.
-            if session_id:
-                _bump_turn(store, session_id)
-            block = proactive_recall(store, prompt, session_id=session_id,
-                                     active_project=active_project_from_cwd(cwd))
-            if block:
-                # stdout of a UserPromptSubmit hook is added to the model's
-                # context (the additive injection seam)
-                print(block)
+        project = active_project_from_cwd(cwd)
+        from ..remote import RemoteError, remote_config
+        rc = remote_config()
+        if rc is not None:      # this machine's memory lives on a server
+            try:
+                block = rc.hook("/hook/recall", {"prompt": prompt, "session_id": session_id,
+                                                 "write_cmd": f"{sys.executable} -m fornixdb",
+                                                 "project": project}, timeout=8).get("block")
+            except RemoteError as e:   # offline: add nothing, journal nothing
+                print(f"fornixdb proactive-recall: {e}", file=sys.stderr)
+                block = None
+        else:
+            with MemoryStore(db_path=args.db) as store:
+                block = recall_block(store, prompt, session_id, project)
+                # local-first sync (opt-in): fetch other machines' memories now
+                # and then, in the background — this prompt never waits on it
+                from ..sync import maybe_background
+                maybe_background(args.db, store.conn)
+        if block:
+            # stdout of a UserPromptSubmit hook is added to the model's
+            # context (the additive injection seam)
+            print(block)
     except Exception as e:  # never make submitting a prompt look like an error
         print(f"fornixdb proactive-recall: error: {e}", file=sys.stderr)
         from .. import errlog   # ...but never let it vanish either

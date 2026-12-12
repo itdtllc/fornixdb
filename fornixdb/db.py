@@ -10,6 +10,7 @@ Schema notes:
 from __future__ import annotations
 
 import os
+import threading
 import sqlite3
 from pathlib import Path
 
@@ -280,6 +281,18 @@ CREATE TABLE IF NOT EXISTS modal_embedding (
 -- raw thought here mid-work (no title/kind/embedding cost); at a checkpoint the
 -- AI reviews these and promotes the keepers into real memories, discarding the
 -- rest. NOT memories — never recalled — until promoted; this table stays small.
+-- Merge provenance: which source store and source row each merged memory came
+-- from, so `fornixdb merge` run twice (or after an interruption) skips what
+-- already arrived. memory_id may point at a pre-existing row when the source
+-- row was a content duplicate. Additive table, so no schema-version bump.
+CREATE TABLE IF NOT EXISTS merge_origin (
+    source_store TEXT NOT NULL,
+    source_row   INTEGER NOT NULL,
+    memory_id    INTEGER NOT NULL REFERENCES memory(id) ON DELETE CASCADE,
+    merged       TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (source_store, source_row)
+);
+
 CREATE TABLE IF NOT EXISTS candidate (
     id         INTEGER PRIMARY KEY,
     note       TEXT NOT NULL,
@@ -586,11 +599,41 @@ def append_log_line(path: str | os.PathLike, payload: str) -> None:
     if not data.endswith(b"\n"):
         data += b"\n"
     flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+    if os.name == "nt":
+        return _append_nt(path, flags, data)
     fd = os.open(path, flags, 0o600)
     try:
         os.write(fd, data)
     finally:
         os.close(fd)
+
+
+_APPEND_LOCK = threading.Lock()
+_NT_LOCK_AT = 0x7FFFFFF0
+
+
+def _append_nt(path, flags: int, data: bytes) -> None:
+    """Windows: the C runtime's O_APPEND is a seek-to-end then a write, not one
+    atomic step, so two writers can land on the same offset and one line is
+    lost (measured: 129 of 160 concurrent lines survived). Serialize writers
+    in this process with a lock and across processes with a byte-range lock
+    (LK_LOCK retries for ~10 s, then raises). Windows locks are mandatory, so
+    the locked byte sits far past any real data (_NT_LOCK_AT, under 2 GB so a
+    32-bit offset can hold it): readers of the log are never blocked."""
+    import msvcrt
+    with _APPEND_LOCK:
+        fd = os.open(path, flags | getattr(os, "O_BINARY", 0), 0o600)
+        try:
+            os.lseek(fd, _NT_LOCK_AT, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            try:
+                os.lseek(fd, 0, os.SEEK_END)
+                os.write(fd, data)
+            finally:
+                os.lseek(fd, _NT_LOCK_AT, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        finally:
+            os.close(fd)
 
 
 def _restrict_to_owner_path(path: Path, *, is_dir: bool = False) -> None:

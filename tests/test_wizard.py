@@ -246,3 +246,67 @@ class TestFreshStoreWizard(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestWizardSyncStep(unittest.TestCase):
+    """The optional sync step: asked only for a real store file, keeps the
+    current state on Enter, and turns sync on/off exactly as `sync set/off`."""
+
+    def setUp(self):
+        import os, tempfile
+        from pathlib import Path
+        self.tmp = tempfile.TemporaryDirectory()
+        d = Path(self.tmp.name)
+        self._env = {k: os.environ.get(k) for k in ("FORNIXDB_SYNC_CONFIG", "FORNIXDB_SYNC")}
+        os.environ["FORNIXDB_SYNC_CONFIG"] = str(d / "sync.json")
+        os.environ.pop("FORNIXDB_SYNC", None)
+        self.db = d / "fornix.db"
+        self.s = MemoryStore(db_path=str(self.db))
+        self.tok = d / "t.token"
+        self.tok.write_text("tok-123\n")
+
+    def tearDown(self):
+        import os
+        self.s.close()
+        for k, v in self._env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def _plan(self, *answers):
+        sc = _Script(*answers)
+        wizard._sync_step(plan := [], self.s, sc.ask, sc.out, self.db)
+        return plan, sc
+
+    def test_enter_keeps_local_only(self):
+        plan, _ = self._plan("")
+        self.assertEqual(plan, [])
+
+    def test_url_and_token_turn_sync_on_then_off(self):
+        from fornixdb import sync as sy
+        plan, _ = self._plan("https://memory.example.com/mcp", str(self.tok))
+        self.assertEqual([(c["label"], c["new"]) for c in plan],
+                         [("sync", "https://memory.example.com")])
+        plan[0]["apply"]()
+        self.assertEqual(sy.load(self.db)["url"], "https://memory.example.com")
+        self.assertTrue(sy.has_journal(self.s.conn))
+        plan, _ = self._plan("off")
+        plan[0]["apply"]()
+        self.assertIsNone(sy.load(self.db))
+        self.assertFalse(sy.has_journal(self.s.conn))
+
+    def test_plain_http_off_box_is_refused_and_asked_again(self):
+        plan, sc = self._plan("http://memory.example.com", "")
+        self.assertEqual(plan, [])
+        self.assertIn("insecure-lan", sc.text())
+
+    def test_the_full_wizard_skips_the_step_without_a_store_path(self):
+        s = MemoryStore(db_path=":memory:")
+        try:
+            sc = _Script(*([""] * 12))
+            wizard.run_configure(s, ask=sc.ask, out=sc.out)
+            self.assertNotIn("Sync with your own", sc.text())
+        finally:
+            s.close()

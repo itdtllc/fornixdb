@@ -152,6 +152,14 @@ def _writeback_key(session_id: str) -> str:
     return f"writeback_hint_shown_{session_id}"
 
 
+import contextvars
+
+# The command the AI should run to write, when the hook's caller is not on the
+# store's machine (a FornixDB server answering a remote machine's hook): that
+# machine's own `python -m fornixdb`, which reaches the server in remote mode.
+WRITE_CMD: contextvars.ContextVar = contextvars.ContextVar("write_cmd", default=None)
+
+
 def writeback_hint(store: MemoryStore, session_id: str | None) -> str | None:
     """The one-line "here is how you write to me" note, or None if already sent
     this session (or disabled). Best-effort: a read-only store just skips it."""
@@ -170,7 +178,8 @@ def writeback_hint(store: MemoryStore, session_id: str | None) -> str | None:
     mode = capture_mode(store)
     return (f"[FornixDB is WRITABLE — capture mode: {mode} "
             f"({CAPTURE_MODE_HELP.get(mode, '')}): "
-            f"`{sys.executable} -m fornixdb --db {db} store --gist \"…\" "
+            f"`{WRITE_CMD.get() or f'{sys.executable} -m fornixdb --db {db}'} "
+            f"store --gist \"…\" "
             f"[--kind semantic|episodic|feedback|reference]`; "
             f"also `recall`, `timeline`, `jot`. Run with --help for the rest.]")
 

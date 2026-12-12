@@ -615,6 +615,10 @@ class TestResolutionHeal(unittest.TestCase):
 # Reality check (2026-07-01): the dream verifies file-path claims against the
 # world. Motivating case: the project's own design doc vanished in a disk
 # reorg and its pointer memories sat stale for two weeks.
+@unittest.skipIf(os.name == "nt", "path extraction reads POSIX-style paths "
+                                   "(~/… and /Users/…); Windows paths are not "
+                                   "scanned yet, and the anchor would land in "
+                                   "the real home folder")
 class TestRealityCheck(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

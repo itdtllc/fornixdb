@@ -27,13 +27,16 @@ class _IsolatedHome:
     """Point HOME at a temp dir and clear the FornixDB env overrides so the
     default-path logic resolves under the temp dir, not the real home."""
 
-    _ENV = ("HOME", "FORNIXDB_DB", "FORNIXDB_REGISTRY", "FORNIXDB_SHARED_DB")
+    # USERPROFILE: Windows' expanduser("~") reads it, not HOME
+    _ENV = ("HOME", "USERPROFILE", "FORNIXDB_DB", "FORNIXDB_REGISTRY",
+            "FORNIXDB_SHARED_DB")
 
     def __enter__(self):
         self._tmp = tempfile.TemporaryDirectory()
         self._saved = {k: os.environ.get(k) for k in self._ENV}
         os.environ["HOME"] = self._tmp.name
-        for k in self._ENV[1:]:
+        os.environ["USERPROFILE"] = self._tmp.name
+        for k in self._ENV[2:]:
             os.environ.pop(k, None)
         return Path(self._tmp.name)
 

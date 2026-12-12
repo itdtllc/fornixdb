@@ -70,7 +70,7 @@ def _ask_transcripts_path(ask, out, current: str) -> str:
         out(f"    '{raw}' is not an existing directory — try again (or 'off')")
 
 
-def build_plan(store, ask, out) -> list[dict]:
+def build_plan(store, ask, out, *, db_path=None) -> list[dict]:
     """Collect intended changes as {label, old, new, apply}. Pure prompting —
     no writes happen here."""
     plan: list[dict] = []
@@ -199,10 +199,55 @@ def build_plan(store, ask, out) -> list[dict]:
                 plan.append({"label": f"tool:{nm}", "old": cur, "new": new,
                              "apply": lambda n=nm, v=new: set_tool_enabled(store, n, v == "on")})
 
+    # 9) Sync with the owner's own server — optional; local-only stays the
+    #    default. Asked only for a real store file (sync is keyed by its path).
+    if db_path:
+        _sync_step(plan, store, ask, out, db_path)
+
     return plan
 
 
-def run_configure(store, *, ask=input, out=print, db_label: str = "") -> dict:
+def _sync_step(plan, store, ask, out, db_path) -> None:
+    from . import sync as sy
+    from .push import PushError, base_url, check_transport, read_token
+    cfg = sy.load(db_path)
+    cur = cfg["url"] if cfg else "off"
+    out("\nSync with your own FornixDB server (optional; see HOSTING.md):")
+    out("  keeps this store in step with a server you run. Off = local only.")
+    while True:
+        ans = ask(f"  sync [{cur}] (Enter keeps; a server URL turns it on; "
+                  "'off' stops) ").strip()
+        if not ans or ans == cur:
+            return
+        if ans.lower() == "off":
+            if cfg:
+                plan.append({"label": "sync", "old": cur, "new": "off",
+                             "apply": lambda: (sy.forget(db_path),
+                                               sy.disable_journal(store.conn))})
+            return
+        url = base_url(ans)
+        try:
+            check_transport(url)
+        except PushError as e:
+            out(f"  {e}  (a LAN server without TLS: use `fornixdb sync set "
+                "--insecure-lan`)")
+            continue
+        tf = ask("  token file (from `server token create --out`): ").strip()
+        try:
+            token = read_token(tf or None)
+        except (PushError, OSError) as e:
+            out(f"  {e}")
+            continue
+        plan.append({"label": "sync", "old": cur, "new": url,
+                     "apply": lambda u=url, t=token: (sy.save(db_path, u, t),
+                                                      sy.enable_journal(store.conn))})
+        out("  (after applying, run `fornixdb sync` once, or let the next "
+            "session end do it)")
+        return
+
+
+def run_configure(store, *, ask=input, out=print, db_label: str = "",
+                  db_path=None) -> dict:
     """Drive the wizard. Returns {applied: [labels], aborted: bool}."""
     out("FornixDB configuration wizard")
     if db_label:
@@ -219,7 +264,7 @@ def run_configure(store, *, ask=input, out=print, db_label: str = "") -> dict:
         out("Unfrozen.")
 
     try:
-        plan = build_plan(store, ask, out)
+        plan = build_plan(store, ask, out, db_path=db_path)
     except (EOFError, KeyboardInterrupt):
         out("\nAborted — no changes made.")
         return {"applied": [], "aborted": True}

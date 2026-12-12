@@ -6,6 +6,7 @@ migration idempotence.
 """
 import json
 import os
+import contextlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,8 +19,25 @@ from fornixdb.multistore import set_config
 from fornixdb.proactive import push_suppressed, relevant_memories
 
 
+_OPEN: list = []
+
+
 def _store(tmp):
-    return MemoryStore(db_path=Path(tmp) / "t.db")
+    s = MemoryStore(db_path=Path(tmp) / "t.db")
+    _OPEN.append(s)
+    return s
+
+
+@contextlib.contextmanager
+def _tmp():
+    """A temp folder whose stores are closed before it is removed (Windows
+    cannot delete a folder while a store file in it is open)."""
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            yield d
+        finally:
+            while _OPEN:
+                _OPEN.pop().close()
 
 
 class TestRule(unittest.TestCase):
@@ -44,7 +62,7 @@ class TestRule(unittest.TestCase):
         self.assertEqual(earned, {1, 2})
 
     def test_thresholds_are_config_overridable(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s = _store(tmp)
             self.assertEqual(suppress.thresholds(s), (8, 0))
             set_config(s, "suppress_min_pushed", "12")
@@ -59,7 +77,7 @@ class TestRule(unittest.TestCase):
 
 class TestStoreMechanics(unittest.TestCase):
     def test_suppress_stamps_and_is_idempotent(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s = _store(tmp)
             mid = s.store("chronic never-referenced note", kind="semantic")
             self.assertEqual(s.suppress_proactive({mid: (9, 0)}), 1)
@@ -71,12 +89,12 @@ class TestStoreMechanics(unittest.TestCase):
             self.assertEqual(s.suppress_proactive({mid: (9, 0)}), 0)
 
     def test_suppress_skips_missing_rows(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s = _store(tmp)
             self.assertEqual(s.suppress_proactive({99999: (9, 0)}), 0)
 
     def test_list_and_clear(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s = _store(tmp)
             a = s.store("alpha noisy", kind="semantic")
             b = s.store("beta noisy", kind="semantic")
@@ -89,7 +107,7 @@ class TestStoreMechanics(unittest.TestCase):
             self.assertEqual(s.clear_proactive_suppression([a], "test"), 0)
 
     def test_predicate_respects_config(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s = _store(tmp)
             mid = s.store("noisy", kind="semantic")
             s.suppress_proactive({mid: (9, 0)})
@@ -110,28 +128,28 @@ class TestRedemption(unittest.TestCase):
         return mid
 
     def test_show_redeems(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s = _store(tmp)
             mid = self._suppressed(s)
             s.show(mid)   # reinforce=True by default
             self.assertEqual(s.proactive_suppressed(), [])
 
     def test_mark_helpful_redeems(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s = _store(tmp)
             mid = self._suppressed(s)
             s.mark_helpful(mid)
             self.assertEqual(s.proactive_suppressed(), [])
 
     def test_set_gist_redeems(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s = _store(tmp)
             mid = self._suppressed(s)
             s.set_gist(mid, "a materially rewritten gist")
             self.assertEqual(s.proactive_suppressed(), [])
 
     def test_supersede_clears_old(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s = _store(tmp)
             old = self._suppressed(s)
             new = s.store("the corrected fact", kind="semantic")
@@ -141,7 +159,7 @@ class TestRedemption(unittest.TestCase):
     def test_plain_recall_does_NOT_redeem(self):
         # a suppressed row appearing as a low-ranked recall hit must not clear
         # suppression (else it never sticks) — only reinforce=True does
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s = _store(tmp)
             mid = self._suppressed(s)
             hits = s.recall("ledgers")            # count_recall=True, reinforce=False
@@ -151,7 +169,7 @@ class TestRedemption(unittest.TestCase):
 
 class TestPushFilterAndInvariant(unittest.TestCase):
     def test_suppressed_excluded_from_L3_but_recall_show_still_return(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s = _store(tmp)
             keep = s.store("quarterly widget revenue forecast", kind="semantic")
             mute = s.store("quarterly widget revenue appendix", kind="semantic")
@@ -165,7 +183,7 @@ class TestPushFilterAndInvariant(unittest.TestCase):
             self.assertIsNotNone(s.show(mute, reinforce=False))
 
     def test_feature_off_pushes_suppressed_again(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s = _store(tmp)
             mute = s.store("orphaned turbine maintenance log", kind="semantic")
             s.suppress_proactive({mute: (12, 0)})
@@ -175,7 +193,7 @@ class TestPushFilterAndInvariant(unittest.TestCase):
 
     def test_suppressed_excluded_from_L5_field(self):
         from fornixdb.field import run_field
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s = _store(tmp)
             mute = s.store("solar inverter derating curve note", kind="semantic")
             s.suppress_proactive({mute: (12, 0)})
@@ -198,7 +216,7 @@ class TestScanApplyAndSelfCorrect(unittest.TestCase):
         Path(path).write_text("\n".join(lines), encoding="utf-8")
 
     def test_scan_applies_and_then_redeems_when_referenced(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s = _store(tmp)
             noisy = s.store("never-referenced chronic push", kind="semantic")
             useful = s.store("proven useful chronic push", kind="semantic")
@@ -227,7 +245,7 @@ class TestScanApplyAndSelfCorrect(unittest.TestCase):
             self.assertEqual({r["id"] for r in s.proactive_suppressed()}, {noisy})
 
     def test_dry_run_does_not_write(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             s = _store(tmp)
             noisy = s.store("dry-run chronic push", kind="semantic")
             tdir = Path(tmp) / "t"
@@ -242,13 +260,14 @@ class TestScanApplyAndSelfCorrect(unittest.TestCase):
 
 class TestMigrationIdempotence(unittest.TestCase):
     def test_reopen_keeps_columns_and_data(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with _tmp() as tmp:
             p = Path(tmp) / "m.db"
             s = MemoryStore(db_path=p)
             mid = s.store("x", kind="semantic")
             s.suppress_proactive({mid: (9, 0)})
-            s.conn.close()
+            s.close()
             s2 = MemoryStore(db_path=p)       # re-run _migrate + schema script
+            _OPEN.append(s2)
             cols = [r[1] for r in s2.conn.execute("PRAGMA table_info(memory)")]
             for c in ("proactive_suppressed_at", "suppressed_pushed",
                       "suppressed_referenced"):

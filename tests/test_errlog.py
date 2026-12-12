@@ -52,7 +52,8 @@ class TestJournal(unittest.TestCase):
         line = errlog.summary_line(self.log)
         self.assertIn("1 FornixDB failure in the last 24h", line)
         self.assertIn("RuntimeError: disk full", line)
-        self.assertEqual(oct(self.log.stat().st_mode & 0o777), "0o600")
+        if os.name != "nt":   # no mode bits on Windows (icacls sets the ACL)
+            self.assertEqual(oct(self.log.stat().st_mode & 0o777), "0o600")
 
     def test_old_entries_fall_out_of_the_window(self):
         old = (datetime.now() - timedelta(days=3)).isoformat(timespec="seconds")

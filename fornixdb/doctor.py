@@ -208,6 +208,10 @@ _INDIRECT_CONFIG_READERS = frozenset({
     # read via the FLAGS_KEY constant (markdown_stale.standing_flags), which
     # the literal scan cannot see
     "markdown_stale_flags",
+    # the store's identity and local-first sync state, read with raw SQL by
+    # merge.py and sync.py (the meta row is read before config helpers apply)
+    "store_uuid", "sync_down_seq", "sync_last", "sync_last_try",
+    "sync_last_error", "sync_server_uuid",
 })
 # Per-entity dynamic keys (prefix + session-id / kind), read via helper-built
 # names or a `LIKE` scan — recognized by prefix, never flagged.
@@ -307,6 +311,7 @@ def diagnose(store, *, host_paths=DEFAULT_HOST_SETTINGS) -> list[dict]:
                     "msg": f"operating-levels ladder is incoherent — a level above "
                            f"an off level is on (set directly via `config`). "
                            f"`level {rung}` re-normalizes to a clean rung"})
+    out.extend(_sync_rows(store))
     # failures a caller swallowed (hooks, background programs, MCP calls):
     # the one health problem no other check can see, because the callers that
     # hit it were built not to report it
@@ -320,6 +325,29 @@ def diagnose(store, *, host_paths=DEFAULT_HOST_SETTINGS) -> list[dict]:
                            f"{last.get('error')} — `fornixdb errors` lists them"})
     out.extend(config_integrity(store))
     return out
+
+
+def _sync_rows(store) -> list[dict]:
+    """Local-first sync health, only for a store that syncs (silent otherwise)."""
+    try:
+        from . import sync as sy
+        dbfile = next((f for _, n, f in store.conn.execute("PRAGMA database_list")
+                       if n == "main" and f), None)
+        if not dbfile:
+            return []
+        st = sy.status(store.conn, dbfile)
+    except Exception:
+        return []
+    if not st["configured"]:
+        return []
+    if not st["journal"]:
+        return [{"level": "warn", "msg": f"sync is set to {st['url']} but this store has "
+                                         "no change journal — run `fornixdb sync set` again"}]
+    msg = (f"syncs with {st['url']}: last {st['last'] or 'never'}, "
+           f"{st['pending']} memor{'y' if st['pending'] == 1 else 'ies'} waiting to send")
+    if st["last_error"]:
+        return [{"level": "warn", "msg": msg + f"; last error {st['last_error']}"}]
+    return [{"level": "ok", "msg": msg}]
 
 
 def _store_dir(store) -> Path:

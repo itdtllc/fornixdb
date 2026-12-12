@@ -105,11 +105,8 @@ class ConcurrencyCase(unittest.TestCase):
 # ---------------------------------------------------------------- threads
 
 class TestThreadSafety(ConcurrencyCase):
-    def test_one_store_shared_across_threads(self):
-        """The exact shape that used to raise sqlite3.ProgrammingError
-        ('objects created in a thread can only be used in that same thread')
-        and forced hosts into per-thread stores."""
-        store = MemoryStore(db_path=self.db_path)
+    def _one_round(self, db_path: str) -> None:
+        store = MemoryStore(db_path=db_path)
         errors: list[str] = []
         barrier = threading.Barrier(THREADS)
 
@@ -122,17 +119,36 @@ class TestThreadSafety(ConcurrencyCase):
                     assert got and f"thread {tag} row {i}" in got["gist"]
                     store.recall(f"thread {tag}")
             except Exception as e:  # noqa: BLE001
-                errors.append(f"{type(e).__name__}: {e}")
+                import traceback
+                where = " < ".join(f"{Path(f.filename).name}:{f.lineno}:{f.name}"
+                                   for f in traceback.extract_tb(e.__traceback__)[-4:])
+                code = getattr(e, "sqlite_errorname", "")
+                errors.append(f"{type(e).__name__}: {e}"
+                              f"{' [' + code + ']' if code else ''} @ {where}")
 
         threads = [threading.Thread(target=work, args=(t,)) for t in range(THREADS)]
         for t in threads:
             t.start()
         for t in threads:
-            t.join(30)
-        self.assertEqual(errors, [])
-        n = store.conn.execute("SELECT COUNT(*) FROM memory").fetchone()[0]
-        self.assertEqual(n, THREADS * WRITES_PER_THREAD)
-        store.close()
+            t.join(60)
+        try:
+            self.assertEqual(errors, [])
+            n = store.conn.execute("SELECT COUNT(*) FROM memory").fetchone()[0]
+            self.assertEqual(n, THREADS * WRITES_PER_THREAD)
+        finally:
+            store.close()          # release the files before the temp dir goes
+
+    def test_one_store_shared_across_threads(self):
+        """The exact shape that used to raise sqlite3.ProgrammingError
+        ('objects created in a thread can only be used in that same thread')
+        and forced hosts into per-thread stores. Also the shape that hit an
+        intermittent "database is locked" on Windows, so it can be repeated:
+        FORNIXDB_STRESS_REPEAT=30 runs it 30 times, each on a fresh store, and
+        one lucky pass does not count."""
+        rounds = max(1, int(os.environ.get("FORNIXDB_STRESS_REPEAT", "1") or 1))
+        for r in range(rounds):
+            with self.subTest(round=r + 1):
+                self._one_round(str(Path(self._tmp.name) / f"store-{r}.db"))
 
     def test_each_thread_gets_its_own_connection(self):
         store = MemoryStore(db_path=self.db_path)
@@ -395,3 +411,103 @@ class TestBusyTimeoutConfig(ConcurrencyCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestThreadPerRequestHost(unittest.TestCase):
+    """A host that runs every request on a fresh thread (ThreadingHTTPServer)
+    must not pile up one open connection per thread it ever saw."""
+
+    def test_connections_of_ended_threads_are_closed(self):
+        with tempfile.TemporaryDirectory() as d:
+            store = MemoryStore(db_path=os.path.join(d, "store.db"))
+            try:
+                for i in range(30):
+                    t = threading.Thread(target=lambda i=i: store.store(f"req {i}"))
+                    t.start()
+                    t.join()
+                store.recall("req")                    # one more open, prunes the rest
+                self.assertLessEqual(len(store._conns), 2)
+                n = store.conn.execute("SELECT COUNT(*) FROM memory").fetchone()[0]
+                self.assertEqual(n, 30)
+            finally:
+                store.close()
+
+
+class TestBeginImmediateRetry(ConcurrencyCase):
+    """write_txn's BEGIN IMMEDIATE waits out a held write lock even where
+    SQLite's own busy handler is skipped (simulated with busy_timeout = 0)."""
+
+    def test_waits_for_the_writer_then_begins(self):
+        from fornixdb.core import _begin_immediate
+        MemoryStore(db_path=self.db_path).close()       # create the schema
+        holder = sqlite3.connect(self.db_path, check_same_thread=False)
+        waiter = sqlite3.connect(self.db_path)
+        try:
+            waiter.execute("PRAGMA busy_timeout = 0")   # SQLite won't wait
+            holder.execute("BEGIN IMMEDIATE")
+            t = threading.Timer(0.3, holder.commit)
+            t.start()
+            _begin_immediate(waiter)                     # retries past 0.3 s
+            self.assertTrue(waiter.in_transaction)
+            waiter.rollback()
+            t.join()
+        finally:
+            holder.close()
+            waiter.close()
+
+    def test_gives_up_after_the_budget(self):
+        import time
+        from fornixdb.core import _begin_immediate
+        MemoryStore(db_path=self.db_path).close()
+        holder = sqlite3.connect(self.db_path)
+        waiter = sqlite3.connect(self.db_path)
+        try:
+            waiter.execute("PRAGMA busy_timeout = 0")
+            holder.execute("BEGIN IMMEDIATE")
+            t0 = time.monotonic()
+            with self.assertRaises(sqlite3.OperationalError):
+                _begin_immediate(waiter)
+            self.assertLess(time.monotonic() - t0, 5)
+            holder.rollback()
+        finally:
+            holder.close()
+            waiter.close()
+
+
+class TestWriterStarvation(ConcurrencyCase):
+    """Many threads writing one store with a tight busy timeout: SQLite's
+    polling busy handler is unfair, so before the in-process writer queue one
+    thread could lose every race until its timeout ran out (plain
+    SQLITE_BUSY; 39 failures in 3 rounds of 64 threads on a Mac)."""
+
+    def test_no_thread_starves(self):
+        from unittest import mock
+        import fornixdb.db as fdb
+        with mock.patch.object(fdb, "DEFAULT_BUSY_TIMEOUT_MS", 1):
+            store = MemoryStore(db_path=self.db_path)
+        errors: list[str] = []
+        n_threads, writes = 48, 8
+        barrier = threading.Barrier(n_threads)
+
+        def work(tag: int) -> None:
+            try:
+                barrier.wait(10)
+                for i in range(writes):
+                    mid = store.store(f"starve {tag} row {i}", kind="semantic")
+                    store.show(mid)
+                    store.recall(f"starve {tag}")
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"{type(e).__name__}: {e} "
+                              f"[{getattr(e, 'sqlite_errorname', '')}]")
+
+        threads = [threading.Thread(target=work, args=(t,)) for t in range(n_threads)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(120)
+        try:
+            self.assertEqual(errors, [])
+            n = store.conn.execute("SELECT COUNT(*) FROM memory").fetchone()[0]
+            self.assertEqual(n, n_threads * writes)
+        finally:
+            store.close()

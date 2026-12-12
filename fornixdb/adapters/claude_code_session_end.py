@@ -39,28 +39,44 @@ def _compose(s: dict, path: Path, project: str) -> tuple[str, str]:
     return compose_session(s, path)
 
 
-def capture_session(store: MemoryStore, transcript_path: str | Path,
-                    session_id: str | None = None) -> str:
-    """Store (or refresh) the episodic row for one session transcript.
-    Returns a short status string for the hook log."""
-    from .native_memory import ingest_mode
-    if ingest_mode(store) == "explicit":  # the user's "no background" switch
-        return "ingest_mode=explicit — background capture off"
-    if get_config(store, "session_capture", "on") in ("off", "0", "false"):
-        return "session_capture off — skipped"
+def prepare_capture(transcript_path: str | Path,
+                    session_id: str | None = None) -> dict | str:
+    """The half that needs THIS machine: read and summarize the transcript.
+    Returns the capture as plain data, or a status string when there is
+    nothing to capture. Pure data out, so it can be sent to a server."""
     path = Path(transcript_path).expanduser()
     if not path.is_file():
         return f"no transcript at {path} — skipped"
     s = summarize_session(path)
     if s is None:
         return "empty session — skipped"
-    session_id = session_id or s["session_id"]
     # The session's actual cwd is the project; path.parent encodes the LAUNCH
     # dir, which is wrong when the session cd'd into another project.
     project = (active_project_from_cwd(s["cwd"])
                or path.parent.name.split("-")[-1] or path.parent.name)
     gist, detail = _compose(s, path, project)
+    return {"session_id": session_id or s["session_id"], "project": project,
+            "gist": gist, "detail": detail, "started": s["started"],
+            "ended": s["ended"], "user_turns": s["user_turns"],
+            "source_ref": str(path)}
 
+
+def capture_off(store: MemoryStore) -> str | None:
+    """The owner's switches, read from the store that would receive it."""
+    from .native_memory import ingest_mode
+    if ingest_mode(store) == "explicit":  # the user's "no background" switch
+        return "ingest_mode=explicit — background capture off"
+    if get_config(store, "session_capture", "on") in ("off", "0", "false"):
+        return "session_capture off — skipped"
+    return None
+
+
+def record_capture(store: MemoryStore, cap: dict, *, writer: str | None = None) -> str:
+    """The half that needs the STORE: write (or refresh) the episodic row."""
+    off = capture_off(store)
+    if off:
+        return off
+    session_id = cap["session_id"]
     existing = store.conn.execute(
         "SELECT id FROM memory WHERE session_id = ? AND source = ?",
         (session_id, SOURCE)).fetchone()
@@ -72,21 +88,22 @@ def capture_session(store: MemoryStore, transcript_path: str | Path,
             """UPDATE memory SET gist = ?, detail = ?, event_time = ?,
                                  event_time_end = ?, recorded_time = ?
                WHERE id = ?""",
-            (gist, detail, s["started"], s["ended"], now_iso(), existing["id"]))
+            (cap["gist"], cap["detail"], cap["started"], cap["ended"], now_iso(),
+             existing["id"]))
         store.conn.execute("DELETE FROM embedding WHERE memory_id = ?",
                            (existing["id"],))
         store.conn.commit()
         mem_id, verb = existing["id"], "refreshed"
     else:
         mem_id = store.store(
-            gist, detail, kind="episodic", project=project,
-            event_time=s["started"], event_time_end=s["ended"],
+            cap["gist"], cap["detail"], kind="episodic", project=cap["project"],
+            event_time=cap["started"], event_time_end=cap["ended"],
             session_id=session_id, salience=0.4, source=SOURCE,
-            source_ref=str(path))
+            source_ref=cap["source_ref"], writer=writer)
         verb = "captured"
-    store.record_session(session_id, project=project, started=s["started"],
-                         ended=s["ended"], source="claude-code",
-                         source_ref=str(path))
+    store.record_session(session_id, project=cap["project"], started=cap["started"],
+                         ended=cap["ended"], source="claude-code",
+                         source_ref=cap["source_ref"])
     try:  # vectors are an upgrade, never a requirement — and never a failure
         from ..vectors import embed_memory, get_default_embedder
         emb = get_default_embedder()
@@ -94,7 +111,18 @@ def capture_session(store: MemoryStore, transcript_path: str | Path,
             embed_memory(store, emb, mem_id)
     except Exception:
         pass
-    return f"{verb} #{mem_id} ({s['user_turns']} user turns)"
+    return f"{verb} #{mem_id} ({cap['user_turns']} user turns)"
+
+
+def capture_session(store: MemoryStore, transcript_path: str | Path,
+                    session_id: str | None = None) -> str:
+    """Store (or refresh) the episodic row for one session transcript.
+    Returns a short status string for the hook log."""
+    off = capture_off(store)
+    if off:
+        return off
+    cap = prepare_capture(transcript_path, session_id)
+    return cap if isinstance(cap, str) else record_capture(store, cap)
 
 
 def main(argv=None) -> int:
@@ -127,10 +155,22 @@ def main(argv=None) -> int:
         return 0
 
     try:
+        from ..remote import remote_config
+        rc = remote_config()
+        if rc is not None:      # this machine's memory lives on a server
+            print(f"fornixdb session-end: {rc.capture(transcript, session_id)}",
+                  file=sys.stderr)
+            return 0
         with MemoryStore(db_path=args.db) as store:
             print(f"fornixdb session-end: "
                   f"{capture_session(store, transcript, session_id)}",
                   file=sys.stderr)
+            # local-first sync (opt-in): send this session's memories on, in
+            # the background so ending a session never waits on the network
+            from ..sync import maybe_background
+            if maybe_background(args.db, store.conn, force=True):
+                print("fornixdb session-end: sync started in the background",
+                      file=sys.stderr)
             # passive/both + a configured native dir: follow native memory
             # downstream (additive, never a takeover). explicit mode skips this.
             from .native_memory import auto_background_enabled, ingest, native_dir

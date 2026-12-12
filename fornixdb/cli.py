@@ -86,6 +86,25 @@ def _fmt_gist_line(m: dict) -> str:
     return f"#{sid:<7} {date}  {m['kind'][:3]}{proj}{flag}  {m['gist']}"
 
 
+import contextvars
+
+# Set by a FornixDB server running a remote machine's CLI command (`/cli`):
+# the client's name, stamped as `writer` on what that command stores.
+REMOTE_WRITER: contextvars.ContextVar = contextvars.ContextVar("remote_writer",
+                                                               default=None)
+# ...and that machine's working directory, for project inference (the server's
+# own cwd says nothing about where the remote session is working).
+REMOTE_CWD: contextvars.ContextVar = contextvars.ContextVar("remote_cwd", default=None)
+
+# Verbs a remote machine may run on the server (`fornixdb <verb>` in remote
+# mode). Memory operations only: none reads or writes a file or device.
+REMOTE_READ_VERBS = frozenset({"recall", "timeline", "show", "lineage", "brief",
+                               "topics", "stats", "projects", "secrets-scan"})
+REMOTE_WRITE_VERBS = frozenset({"store", "supersede", "link", "jot", "candidates",
+                                "remind", "due", "ack", "tag", "untag", "set-gist",
+                                "irrelevant", "helpful"})
+
+
 def _agent_label(store) -> str:
     """The writing agent's identity for shared-tier provenance (B3): the
     store's own label (`config store_label`), else its filename stem — the
@@ -585,6 +604,141 @@ def main(argv: list[str] | None = None) -> int:
     lkp.add_argument("--project", help="file the memory under a project "
                                        "(with --remember)")
 
+    svp = sub.add_parser("serve", help="serve this store as a remote MCP server "
+                                       "(Streamable HTTP + OAuth); see `server init`")
+    svp.add_argument("--host", default="127.0.0.1")
+    svp.add_argument("--port", type=int, default=8765)
+    svp.add_argument("--auth-db", help="credentials file (default: auth.db beside the store)")
+    svp.add_argument("--tls-cert", help="certificate (PEM) for serving https directly")
+    svp.add_argument("--tls-key", help="private key (PEM) for --tls-cert")
+    svp.add_argument("--insecure-lan", action="store_true",
+                     help="allow plain http on a non-loopback address (trusted LAN only)")
+    svp.add_argument("--trust-proxy", action="store_true",
+                     help="behind a local reverse proxy: take the client address "
+                          "from X-Forwarded-For")
+    srp = sub.add_parser("server", help="set up and manage the remote server's "
+                                        "owner login and clients")
+    srp.add_argument("--auth-db", help="credentials file (default: auth.db beside the store)")
+    ssub = srp.add_subparsers(dest="server_cmd", required=True)
+    si = ssub.add_parser("init", help="set the owner password, a new authenticator "
+                                      "secret, and the public URL")
+    si.add_argument("--public-url", required=True,
+                    help="the https URL clients use, e.g. https://memory.example.com "
+                         "(http://127.0.0.1:8765 for local testing)")
+    si.add_argument("--allow-redirect", action="append", default=[],
+                    help="an extra OAuth redirect URI a web client may use (repeatable)")
+    st = ssub.add_parser("token", help="personal bearer tokens for hand-configured clients")
+    stsub = st.add_subparsers(dest="token_cmd", required=True)
+    stc = stsub.add_parser("create", help="make a client + token (shown once)")
+    stc.add_argument("--name", required=True, help="client name, stamped on its writes")
+    stc.add_argument("--scope", default="memory.read memory.write",
+                     help="space-separated: memory.read memory.write owner-admin")
+    stc.add_argument("--out", metavar="FILE",
+                     help="write the token to FILE (owner-only, must not exist) "
+                          "and print nothing secret")
+    srd = ssub.add_parser("redirects", help="OAuth redirect URIs web clients may use "
+                                            "(changed in place: the login is kept)")
+    srd.add_argument("--add", action="append", default=[], metavar="URL")
+    srd.add_argument("--remove", action="append", default=[], metavar="URL")
+    ssub.add_parser("clients", help="list clients: name, kind, last seen, calls")
+    sr = ssub.add_parser("revoke", help="cut a client off now (its tokens stop working)")
+    sr.add_argument("client", help="client id or name")
+    ssub.add_parser("lock", help="refuse every token until unlock")
+    ssub.add_parser("unlock", help="accept tokens again")
+    ssub.add_parser("status", help="public URL, lock state, client count, login holds")
+    slg = ssub.add_parser("logins", help="refused owner logins and the sources held "
+                                         "by backoff; --clear lifts the holds")
+    slg.add_argument("--clear", action="store_true",
+                     help="lift every login hold and reset the global breaker "
+                          "(or only --ip's hold)")
+    slg.add_argument("--ip", help="with --clear: lift only this address's hold")
+    slg.add_argument("-n", type=int, default=20, help="how many recent refusals to list")
+    sdv = ssub.add_parser("devices", help="browsers known from an owner login (their "
+                                          "logins skip the holds strangers cause)")
+    sdv.add_argument("--revoke", metavar="ID", help="forget one device ('all' for every one)")
+    stt = ssub.add_parser("trust", help="addresses whose owner logins are never held "
+                                        "(behind a router's NAT hairpin your LAN shows "
+                                        "as your public IP)")
+    stt.add_argument("--add", action="append", default=[], metavar="IP_OR_NET")
+    stt.add_argument("--remove", action="append", default=[], metavar="IP_OR_NET")
+    mgp = sub.add_parser("merge", help="merge another store into this one "
+                                       "(history, links, topics kept; safe to re-run)")
+    mgp.add_argument("source", help="path of the store to merge in (never modified, "
+                                    "except that it is given an id if it has none)")
+    mgp.add_argument("--label", help="name stamped as `writer` on merged rows that have "
+                                     "none (default: the source file's name)")
+    mgp.add_argument("--shared", action="store_true",
+                     help="merge into this machine's shared tier instead of --db")
+    mgp.add_argument("--dry-run", action="store_true",
+                     help="do the whole merge, report it, then roll it back")
+    psp = sub.add_parser("push", help="move this store into a hosted FornixDB server "
+                                      "(resumable upload, then a merge on the server)")
+    psp.add_argument("--to", metavar="URL",
+                     help="the server, e.g. https://memory.example.com "
+                          "(default: $FORNIXDB_URL)")
+    psp.add_argument("--token-file", help="file holding an owner-admin token "
+                                          "(default: $FORNIXDB_TOKEN)")
+    psp.add_argument("--label", help="writer stamped on pushed rows that have none "
+                                     "(default: the token's client name)")
+    psp.add_argument("--shared", action="store_true",
+                     help="push this machine's shared tier instead of --db")
+    psp.add_argument("--dry-run", action="store_true",
+                     help="upload and merge on the server, report, then roll back")
+    psp.add_argument("--freeze", action="store_true",
+                     help="after a successful push, make the local store read-only "
+                          "(only once this machine's sessions use the server)")
+    psp.add_argument("--ca-file", help="CA certificate (PEM) for a server with a "
+                                       "private certificate")
+    psp.add_argument("--insecure-lan", action="store_true",
+                     help="allow plain http to a non-loopback server (trusted LAN only)")
+    syp = sub.add_parser("sync", help="local-first: keep this store and a FornixDB "
+                                      "server in step, both ways (opt-in; see `sync set`)")
+    syp.add_argument("action", nargs="?", default="now",
+                     choices=("now", "set", "status", "off"),
+                     help="now (default): sync once. set: start syncing this store "
+                          "with --to. status. off: stop syncing (the store keeps "
+                          "everything it has)")
+    syp.add_argument("--to", metavar="URL", help="with set: the server, e.g. "
+                                                 "https://memory.example.com")
+    syp.add_argument("--token-file", help="with set: file holding a token with "
+                                          "memory.read + memory.write "
+                                          "(default: $FORNIXDB_TOKEN)")
+    syp.add_argument("--ca-file", help="with set: CA certificate (PEM) for a server "
+                                       "with a private certificate")
+    syp.add_argument("--insecure-lan", action="store_true",
+                     help="with set: allow plain http to a non-loopback server")
+    syp.add_argument("--quiet", action="store_true",
+                     help="print nothing (background runs); errors go to `sync status`")
+    rmp = sub.add_parser("remote", help="point this machine's Claude Code hooks at a "
+                                        "FornixDB server (after `push`)")
+    rsub = rmp.add_subparsers(dest="remote_cmd", required=True)
+    rset = rsub.add_parser("set", help="save the server URL + token (owner-only file); "
+                                       "the hooks use it from their next run")
+    rset.add_argument("--to", metavar="URL", required=True)
+    rset.add_argument("--token-file", help="file holding a memory.read+memory.write "
+                                           "token (default: $FORNIXDB_TOKEN)")
+    rset.add_argument("--ca-file", help="CA certificate (PEM) for a private certificate")
+    rset.add_argument("--insecure-lan", action="store_true",
+                      help="allow plain http to a non-loopback server (trusted LAN only)")
+    rsub.add_parser("show", help="where the hooks go now, and whether the server answers")
+    rsub.add_parser("off", help="back to the local store (deletes the saved config)")
+    rsub.add_parser("flush", help="send session captures kept while offline")
+    bkp = sub.add_parser("backup", help="online backup of this store, its shared tier "
+                                        "and the server's auth.db (safe while serving)")
+    bkp.add_argument("--to", metavar="DIR", help="backup folder (created owner-only)")
+    bkp.add_argument("--keep", type=int, default=14,
+                     help="copies of each file to keep (default 14; 0 keeps all)")
+    bkp.add_argument("--auth-db", help="server credentials file (default: auth.db "
+                                       "beside the store, if present)")
+    bkp.add_argument("--verify", metavar="FILE",
+                     help="report what a backup file holds instead of making one")
+    ssp = sub.add_parser("secrets-scan", help="list memories that look like they "
+                                              "hold a password, key or token "
+                                              "(masked; changes nothing)")
+    ssp.add_argument("--current-only", action="store_true",
+                     help="skip superseded rows (default: scan them too — they "
+                          "stay recoverable and a push carries them)")
+    ssp.add_argument("--json", action="store_true")
     usp = sub.add_parser("usage", help="disk usage of EVERY FornixDB store on this "
                                        "machine (per AI + total)")
     usp.add_argument("--forget", metavar="PATH",
@@ -788,6 +942,14 @@ def main(argv: list[str] | None = None) -> int:
 
     args = p.parse_args(argv)
 
+    if args.cmd in REMOTE_READ_VERBS or args.cmd in REMOTE_WRITE_VERBS:
+        rc = _run_remote(args, sys.argv[1:] if argv is None else list(argv))
+        if rc is not None:
+            return rc
+
+    if args.cmd == "backup":
+        return _backup_cmd(args)
+
     # `configure` is meant to be launched argument-free (the fornix-config
     # wrapper). With no explicit --db, resolve which store to configure from the
     # registry (asking only if there is more than one) BEFORE the no-store guard
@@ -831,6 +993,439 @@ def main(argv: list[str] | None = None) -> int:
             st.close()
 
 
+def _print_secrets(rows, note=""):
+    print(f"\n--- possible credentials ({len(rows)}) {note} ---")
+    for r in rows:
+        tag = " (superseded)" if r["superseded"] else ""
+        print(f"#{r['id']:<6} {r['date']} {r['project'] or '-'}{tag}")
+        for f in r["findings"]:
+            print(f"        {f['kind']}: {f['context'][:110]}")
+
+
+def _backup_cmd(args) -> int:
+    from pathlib import Path
+    from . import backup as bk
+    from .multistore import shared_db_path
+    if args.verify:
+        if not Path(args.verify).expanduser().is_file():
+            print(f"backup: no file at {args.verify}", file=sys.stderr)
+            return 2
+        info = bk.verify(Path(args.verify))
+        for k, v in info.items():
+            print(f"{k:10} {v}")
+        return 0 if info["integrity"] == "ok" else 1
+    if not args.to:
+        print("backup: --to DIR is required (or --verify FILE)", file=sys.stderr)
+        return 2
+    db = Path(args.db or os.environ.get(DEFAULT_DB_ENV) or default_db_path()).expanduser()
+    if not db.is_file():
+        print(f"backup: no store at {db}", file=sys.stderr)
+        return 2
+    sources = [db]
+    if not args.no_shared:
+        sources.append(Path(shared_db_path()))
+    sources.append(_auth_path(args))
+    out = bk.backup(sources, Path(args.to), keep=args.keep)
+    for p in out["written"]:
+        info = bk.verify(p)
+        extra = f", {info['memories']} memories" if "memories" in info else \
+            (f", {info['clients']} clients" if "clients" in info else "")
+        print(f"wrote {p} ({info['integrity']}{extra})")
+    for p in out["pruned"]:
+        print(f"removed old {p.name}")
+    return 0
+
+
+def _auth_path(args):
+    from pathlib import Path
+    if getattr(args, "auth_db", None):
+        return Path(args.auth_db).expanduser()
+    return Path(args.db or default_db_path()).expanduser().with_name("auth.db")
+
+
+def _server_cmd(args) -> int:
+    import getpass
+    from datetime import datetime
+    from .auth import AuthStore, totp_uri
+    path = _auth_path(args)
+    if args.cmd == "serve":
+        from .adapters.mcp_http import serve
+        return serve(args.db or str(default_db_path()), path, args.host, args.port,
+                     tls_cert=args.tls_cert, tls_key=args.tls_key,
+                     insecure_lan=args.insecure_lan, trust_proxy=args.trust_proxy,
+                     shared=not args.no_shared)
+    auth = AuthStore(path)
+    try:
+        sc = args.server_cmd
+        if sc == "init":
+            pw = os.environ.get("FORNIXDB_OWNER_PASSWORD")
+            if pw is None:
+                pw = getpass.getpass("New owner password (12+ characters): ")
+                if pw != getpass.getpass("Again: "):
+                    print("passwords differ; nothing changed", file=sys.stderr)
+                    return 1
+            secret = auth.init_owner(pw, args.public_url,
+                                     allow_redirects=args.allow_redirect)
+            print(f"credentials: {path}")
+            print(f"public URL:  {auth.public_url}  (MCP endpoint {auth.public_url}/mcp)")
+            print("Add this to your authenticator app (shown once):")
+            print(f"  secret: {secret}")
+            print(f"  {totp_uri(secret, 'owner')}")
+            print("Any earlier authenticator secret no longer works.")
+        elif sc == "token":
+            out = Path(args.out).expanduser() if args.out else None
+            if out is not None and out.exists():
+                print(f"token: {out} already exists; pick a new file", file=sys.stderr)
+                return 1
+            cid, tok = auth.create_static(args.name, args.scope)
+            print(f"client {cid} ({args.name}), scope: {args.scope}")
+            if out is not None:
+                # created owner-only (0600; on Windows the profile's own ACL);
+                # the token is never printed, so it can't reach a transcript
+                out.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(tok + "\n")
+                print(f"token written to {out} (not shown)")
+            else:
+                # the token appears on this ONE line only, so one redaction
+                # covers it; the hint below names it, never repeats it
+                print(f"token (shown once): {tok}")
+            print(f"use: claude mcp add --transport http fornixdb {auth.public_url}/mcp "
+                  '--header "Authorization: Bearer <the token>"')
+        elif sc == "redirects":
+            try:
+                allow = auth.set_redirect_allow(args.add, args.remove) \
+                    if (args.add or args.remove) else auth.redirect_allow()
+            except ValueError as e:
+                print(f"redirects: {e}", file=sys.stderr)
+                return 1
+            print("allowed redirect URIs (plus any loopback http address):")
+            for u in allow:
+                print(f"  {u}")
+        elif sc == "clients":
+            def when(t):
+                return datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M") if t else "-"
+            rows = auth.clients()
+            if not rows:
+                print("(no clients)")
+            for c in rows:
+                state = ("revoked " + when(c["revoked"]) if c["revoked"]
+                         else "approved" if c["approved"] else "registered, not approved")
+                print(f"{c['client_id']:<28} {c['display_name'] or c['client_name'] or '-':<20} "
+                      f"{c['kind']:<6} {state:<26} last {when(c['last_seen'])} "
+                      f"{c['last_ip'] or ''} calls {c['calls']}")
+        elif sc == "revoke":
+            c = auth.find_client(args.client)
+            if not c:
+                print(f"no single client matches {args.client!r}", file=sys.stderr)
+                return 1
+            auth.revoke_client(c["client_id"])
+            print(f"revoked {c['client_id']} ({c['display_name'] or c['client_name']}); "
+                  "its tokens stop working now")
+        elif sc in ("lock", "unlock"):
+            auth.set_locked(sc == "lock")
+            print("locked: every token is refused" if sc == "lock" else "unlocked")
+        elif sc == "status":
+            live = sum(1 for c in auth.clients() if c["approved"] and not c["revoked"])
+            print(f"credentials: {path}  ({'set up' if auth.initialized() else 'NOT set up'})")
+            print(f"public URL:  {auth.public_url or '-'}")
+            print(f"locked:      {'yes' if auth.locked() else 'no'}")
+            print(f"clients:     {live} active")
+            ls = auth.login_status()
+            print(f"logins:      {ls['refused_24h']} refused in 24h, "
+                  f"{len(ls['held'])} source(s) held"
+                  + (", GLOBAL BREAKER TRIPPED" if ls["global_tripped"] else "")
+                  + f"; {ls['devices']} known device(s), "
+                  f"{len(ls['trusted'])} trusted source(s)  (`server logins`)")
+        elif sc == "logins":
+            if args.clear:
+                try:
+                    n = auth.clear_login_holds(args.ip)
+                except ValueError as e:
+                    print(str(e), file=sys.stderr)
+                    return 1
+                print(f"lifted {n} hold(s)" + ("" if args.ip else
+                                              "; global breaker reset"))
+                return 0
+            if args.ip:
+                print("--ip goes with --clear", file=sys.stderr)
+                return 2
+            def when(t):
+                return datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M:%S") if t else "-"
+            ls = auth.login_status(recent=args.n)
+            print(f"global breaker: {'TRIPPED' if ls['global_tripped'] else 'ok'} "
+                  f"({ls['global_fails']} wrong logins from {ls['global_sources']} "
+                  f"source(s) in the last hour)")
+            print(f"held now: {len(ls['held']) or 'none'}")
+            for h in ls["held"]:
+                print(f"  {h['key']:<34} until {when(h['locked_until'])}  "
+                      f"(hold #{h['strikes']})")
+            print(f"refused in 24h: {ls['refused_24h']}")
+            for r in ls["recent"]:
+                print(f"  {when(r['t'])}  {r['ip'] or '-':<40} {r['reason']}")
+            print(f"known devices: {ls['devices']}   trusted: "
+                  f"{', '.join(ls['trusted']) or 'none'}")
+        elif sc == "devices":
+            if args.revoke:
+                n = auth.revoke_device(None if args.revoke == "all" else args.revoke)
+                print(f"revoked {n} device(s)")
+                return 0 if n else 1
+            def when(t):
+                return datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M") if t else "-"
+            rows = auth.devices()
+            if not rows:
+                print("(no known devices: one is added at each owner login "
+                      "from a new browser)")
+            for d in rows:
+                print(f"{d['device_id']:<14} since {when(d['created'])}  last "
+                      f"{when(d['last_used'])} {d['last_ip'] or ''}  "
+                      f"expires {when(d['expires'])}")
+        elif sc == "trust":
+            cur = set(auth.trusted_sources())
+            try:
+                import ipaddress
+                rm = {str(ipaddress.ip_network(n.strip(), strict=False)) for n in args.remove}
+                cur = auth.set_trusted_sources(sorted((cur | set(args.add)) - rm)) \
+                    if (args.add or args.remove) else sorted(cur)
+            except ValueError as e:
+                print(f"trust: {e}", file=sys.stderr)
+                return 1
+            print("trusted: " + (", ".join(cur) or "none"))
+        return 0
+    finally:
+        auth.close()
+
+
+def _sync_cmd(args, store) -> int:
+    import time
+    from . import sync as sy
+    from .push import PushError, read_token
+    path = Path(args.db or default_db_path()).expanduser()
+    conn = store.conn
+    if args.action == "set":
+        if not args.to:
+            print("sync set: --to URL is required", file=sys.stderr)
+            return 2
+        try:
+            token = read_token(args.token_file)
+            sy.save(path, args.to, token, ca_file=args.ca_file,
+                    insecure_lan=args.insecure_lan)
+        except (PushError, OSError) as e:
+            print(f"sync set: {e}", file=sys.stderr)
+            return 1
+        n = sy.enable_journal(conn)
+        print(f"{path} now syncs with {sy.base_url(args.to)}")
+        if n:
+            print(f"  {n} existing memories are queued: the first sync sends them all")
+        print("  run `fornixdb sync` now, or let the next session end do it")
+        return 0
+    if args.action == "off":
+        had = sy.forget(path)
+        sy.disable_journal(conn)
+        print(f"{path} no longer syncs" if had else f"{path} was not syncing")
+        return 0
+    if args.action == "status":
+        st = sy.status(conn, path)
+        if not st["configured"]:
+            print(f"{path}: not syncing (local only)")
+            return 0
+        print(f"{path} syncs with {st['url']}")
+        print(f"  last sync:  {st['last'] or 'never'}")
+        print(f"  waiting to send: {st['pending']} memor{'y' if st['pending'] == 1 else 'ies'}")
+        if st["last_error"]:
+            print(f"  last error: {st['last_error']}")
+        return 0
+    cfg = sy.load(path)
+    if not cfg:
+        if not args.quiet:
+            print(f"{path} does not sync: `fornixdb sync set --to URL` first",
+                  file=sys.stderr)
+        return 2
+    lock = sy.acquire_lock(path)
+    if lock is None:
+        if not args.quiet:
+            print("a sync of this store is already running", file=sys.stderr)
+        return 0
+    try:
+        rep = sy.run(conn, cfg, work_dir=path.parent)
+    except (sy.SyncError, OSError) as e:
+        sy._set_meta(conn, sync_last_error=f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {e}")
+        if not args.quiet:
+            print(f"sync: {e} (this store keeps working; the next sync catches up)",
+                  file=sys.stderr)
+        return 1
+    finally:
+        lock.unlink(missing_ok=True)
+    if not args.quiet:
+        print(f"synced with {rep['server']}: sent {rep['sent']}, "
+              f"fetched {rep['fetched']} ({rep['inserted']} new here)")
+    return 0
+
+
+def _push_cmd(args, store, stores) -> int:
+    from .push import PushError, mark_pushed, push, read_token
+    if args.shared:
+        if len(stores) < 2:
+            print("push: no shared tier is open (--no-shared?)", file=sys.stderr)
+            return 2
+        local, lpath = stores[-1][1], Path(shared_db_path())
+    else:
+        local, lpath = store, Path(args.db or default_db_path()).expanduser()
+    url = args.to or os.environ.get("FORNIXDB_URL", "")
+    if not url:
+        print("push: no server: pass --to URL or set FORNIXDB_URL", file=sys.stderr)
+        return 2
+    if args.freeze and args.dry_run:
+        print("push: --freeze needs a real push, not --dry-run", file=sys.stderr)
+        return 2
+
+    def progress(sent, size):
+        if sys.stderr.isatty():
+            print(f"\r  uploading {sent / size:6.1%}  ({sent // 1024} of "
+                  f"{size // 1024} KiB)", end="" if sent < size else "\n",
+                  file=sys.stderr, flush=True)
+
+    try:
+        out = push(local.conn, url, read_token(args.token_file), label=args.label,
+                   dry_run=args.dry_run, ca_file=args.ca_file,
+                   insecure_lan=args.insecure_lan, work_dir=lpath.parent,
+                   progress=progress)
+    except (PushError, OSError) as e:
+        print(f"push: {e}", file=sys.stderr)
+        return 1
+    print(f"push {lpath} -> {url}")
+    print("\n".join(out.get("report", [])))
+    if not args.dry_run:
+        mark_pushed(local.conn, url, freeze=args.freeze)
+        if args.freeze:
+            print(f"local store frozen (read-only): {lpath}\n"
+                  "  undo with `fornixdb config frozen off`")
+        else:
+            print("local store left writable. Once this machine's sessions use the "
+                  "server, run push again with --freeze (it skips what already "
+                  "arrived).")
+    return 0
+
+
+def _moved_to(db_path) -> str | None:
+    """Where an existing store was pushed (`fornixdb push`), or None."""
+    import sqlite3
+    path = Path(db_path).expanduser()
+    if not path.exists():
+        return None
+    try:
+        c = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            r = c.execute("SELECT value FROM meta WHERE key = 'pushed_to'").fetchone()
+        finally:
+            c.close()
+    except sqlite3.Error:
+        return None
+    return r[0] if r else None
+
+
+def _remote_argv(argv: list) -> list:
+    """The command line minus the options that pick a LOCAL store."""
+    out, i = [], 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--db",):
+            i += 2
+            continue
+        if a.startswith("--db=") or a in ("--no-shared", "--create"):
+            i += 1
+            continue
+        out.append(a)
+        if not a.startswith("-"):
+            out.extend(argv[i + 1:])        # the verb and everything after it
+            break
+        i += 1
+    return out
+
+
+def _run_remote(args, argv: list) -> int | None:
+    """Run a memory verb on the server when this machine is in remote mode.
+    None = stay local: no remote config, a shared-tier write (the shared tier
+    is this machine's own), or an explicit --db naming a store that was never
+    pushed (some other store on this machine)."""
+    from . import remote as rm
+    try:
+        rc = rm.remote_config()
+    except (rm.RemoteError, OSError, ValueError) as e:
+        print(f"[warn] remote mode is misconfigured ({e}); using the local store",
+              file=sys.stderr)
+        return None
+    if rc is None or getattr(args, "shared", False):
+        return None
+    explicit = args.db or os.environ.get(DEFAULT_DB_ENV)
+    if explicit:
+        moved = _moved_to(explicit)
+        if not moved:
+            return None
+        print(f"[remote] this store moved to {moved}; answering from the server",
+              file=sys.stderr)
+    try:
+        out = rc.hook("/cli", {"argv": _remote_argv(argv), "cwd": os.getcwd()},
+                      timeout=60)
+    except rm.RemoteError as e:
+        print(f"fornixdb: {rc.url} not reachable ({e}). Nothing was "
+              f"{'stored' if args.cmd in REMOTE_WRITE_VERBS else 'read'}.",
+              file=sys.stderr)
+        return 1
+    sys.stdout.write(out.get("stdout", ""))
+    sys.stderr.write(out.get("stderr", ""))
+    return int(out.get("rc") or 0)
+
+
+def _remote_cmd(args) -> int:
+    from . import remote as rm
+    from .push import PushError, read_token
+    rc = args.remote_cmd
+    try:
+        if rc == "set":
+            tok = read_token(args.token_file)
+            cli = rm.RemoteClient(args.to, tok, ca_file=args.ca_file,
+                                  insecure_lan=args.insecure_lan)
+            who = cli.hook("/hook/ping", {}, timeout=10)     # prove it before saving
+            path = rm.save_config(args.to, tok, ca_file=args.ca_file,
+                                  insecure_lan=args.insecure_lan)
+            print(f"saved {path}\n  server: {cli.url}\n  this machine writes as: "
+                  f"{who.get('client')}  (scope: {' '.join(who.get('scope', []))})")
+            print("Claude Code hooks use the server from their next run; the hook "
+                  "commands in settings.json do not change.")
+        elif rc == "show":
+            d = rm.load_config()
+            if not d:
+                print("local mode: hooks use the --db store in their command")
+            else:
+                print(f"remote mode ({d['source']}): {rm.base_url(d['url'])}")
+                try:
+                    who = rm.remote_config().hook("/hook/ping", {}, timeout=10)
+                    print(f"  server answers; this machine writes as {who.get('client')}")
+                except rm.RemoteError as e:
+                    print(f"  NOT reachable now: {e}")
+            n = rm.outbox_count()
+            if n:
+                print(f"outbox: {n} session capture(s) waiting to be sent")
+        elif rc == "off":
+            print("remote config removed: hooks use their local --db store again"
+                  if rm.clear_config() else "already in local mode")
+            if os.environ.get("FORNIXDB_URL"):
+                print("note: FORNIXDB_URL is still set in this environment")
+        elif rc == "flush":
+            cli = rm.remote_config()
+            if cli is None:
+                print("local mode: nothing to flush to", file=sys.stderr)
+                return 1
+            sent, left = cli.flush()
+            print(f"sent {sent}; {left} still waiting")
+    except (rm.RemoteError, PushError, OSError, ValueError) as e:
+        print(f"remote: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _dispatch(p, args, store, stores) -> int:
     if args.cmd == "init":
         print(f"store ready: {args.db or default_db_path()}")
@@ -841,7 +1436,8 @@ def _dispatch(p, args, store, stores) -> int:
         target = stores[-1][1] if (args.shared and len(stores) > 1) else store
         if args.project is None and not args.shared:
             from .context import project_for_write
-            args.project, why = project_for_write(target, args.gist)
+            args.project, why = project_for_write(target, args.gist,
+                                                  cwd=REMOTE_CWD.get())
             if args.project:
                 src = ("named at the start of the gist" if why == "gist"
                        else "from the working directory")
@@ -859,7 +1455,8 @@ def _dispatch(p, args, store, stores) -> int:
                 source=args.source, source_ref=args.source_ref,
                 # every agent reads the shared tier with full trust, so shared
                 # rows carry who wrote them (B3); own-store rows are implicit
-                writer=_agent_label(store) if args.shared else None,
+                writer=(REMOTE_WRITER.get()
+                        or (_agent_label(store) if args.shared else None)),
             )
         except FrozenStoreError as e:
             print(f"not stored: {e}", file=sys.stderr)
@@ -1202,6 +1799,11 @@ def _dispatch(p, args, store, stores) -> int:
                     print(f"        overtaken by #{m['overtaken_by']} "
                           f"({m['epi_time']}) cos {m['cosine']:.2f}: "
                           f"{(m['epi_gist'] or '')[:70]}")
+            if work.get("secrets") and not args.done:
+                _print_secrets(work["secrets"],
+                               "— looks like a credential (move it to a password "
+                               "manager and supersede, or accept with: "
+                               "tag <id> secret-ok)")
             if work.get("chronic") and not args.done:
                 print(f"\n--- chronic push-noise ({len(work['chronic'])}) — pushed "
                       "over and over, never used downstream (the floor already "
@@ -1471,7 +2073,8 @@ def _dispatch(p, args, store, stores) -> int:
         from .wizard import run_configure
         label = args.db or str(default_db_path())
         try:
-            run_configure(store, db_label=label)
+            run_configure(store, db_label=label,
+                          db_path=Path(label).expanduser())
         except (FrozenStoreError, ValueError) as e:
             print(f"refused: {e}", file=sys.stderr)
             return 1
@@ -1871,6 +2474,43 @@ def _dispatch(p, args, store, stores) -> int:
         else:
             print(caption or "(nothing to describe)")
         return 0
+
+    elif args.cmd in ("serve", "server"):
+        return _server_cmd(args)
+
+    elif args.cmd == "merge":
+        from .merge import merge_stores
+        if args.shared:
+            if len(stores) < 2:
+                print("merge: no shared tier is open (--no-shared?)", file=sys.stderr)
+                return 2
+            target, tname = stores[-1][1], str(shared_db_path())
+        else:
+            target, tname = store, str(args.db or default_db_path())
+        rep = merge_stores(args.source, target.conn, label=args.label,
+                           dry_run=args.dry_run, target_name=tname)
+        print("\n".join(rep.lines()))
+
+    elif args.cmd == "secrets-scan":
+        from .secrets_scan import scan
+        rows = scan(store.conn, include_superseded=not args.current_only)
+        if args.json:
+            print(json.dumps(rows, indent=2))
+        elif not rows:
+            print("No memory looks like it holds a credential.")
+        else:
+            _print_secrets(rows, "— review each; nothing was changed. Accept a "
+                                 "reviewed row with: tag <id> secret-ok")
+        return 0
+
+    elif args.cmd == "push":
+        return _push_cmd(args, store, stores)
+
+    elif args.cmd == "remote":
+        return _remote_cmd(args)
+
+    elif args.cmd == "sync":
+        return _sync_cmd(args, store)
 
     elif args.cmd == "usage":
         from .budget import machine_usage

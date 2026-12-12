@@ -1,0 +1,1309 @@
+"""Hosted FornixDB: the MCP tool surface over Streamable HTTP, behind OAuth 2.1.
+Stdlib only, next to the stdio server (`fornixdb-mcp`), which is unchanged.
+
+    fornixdb server init --public-url https://memory.example.com   # once
+    fornixdb serve                                                 # run it
+
+Endpoints
+  POST   /mcp                                  MCP JSON-RPC (bearer token)
+  GET    /mcp                                  405 (no server-initiated stream)
+  DELETE /mcp                                  end an MCP session
+  GET    /.well-known/oauth-protected-resource RFC 9728
+  GET    /.well-known/oauth-authorization-server  RFC 8414
+  POST   /oauth/register                       RFC 7591 (public clients)
+  GET    /oauth/authorize, POST                owner login + consent (PKCE S256)
+  POST   /oauth/token                          code + refresh grants
+  POST   /oauth/revoke                         RFC 7009
+  POST   /admin/import/start                   begin (or resume) a store upload
+  POST   /admin/import/chunk?id=…&offset=…     append one chunk (≤ 1 MiB)
+  POST   /admin/import/commit                  verify it, then merge it in
+                                               (the three need owner-admin;
+                                               `fornixdb push` drives them)
+  POST   /hook/recall, /hook/pulse, /hook/session, /hook/ping
+  POST   /cli                                  a remote machine's `fornixdb <verb>`
+                                               (memory verbs only; see cli.py)
+                                               a remote machine's Claude Code
+                                               hooks (memory.write; see
+                                               fornixdb/remote.py)
+  POST   /sync/info, /sync/pull                local-first sync: which store this
+                                               is; one page of what changed
+  POST   /sync/push/start|chunk|commit         send a machine's changes (merged
+                                               like an import; see sync.py)
+  GET    /healthz                              "ok" — no version, no counts
+
+Three ways to run it (one program):
+  * loopback   127.0.0.1, plain http — local testing.
+  * LAN        your own certificate (`--tls-cert/--tls-key`). A non-loopback
+               bind without TLS is refused unless `--insecure-lan` is passed.
+  * web        behind your own reverse proxy (nginx, Caddy) doing TLS with your
+               own certificate; bind loopback and pass `--trust-proxy` so the
+               client address comes from X-Forwarded-For.
+Web connectors such as claude.ai call from the vendor's servers, so they need
+the web shape: a public https URL with a publicly trusted certificate.
+
+What a remote client can do is narrower than over stdio. Tools that touch the
+SERVER's own files or hardware are never offered or callable remotely, and
+every tool needs the matching scope (read, write, owner-admin).
+"""
+
+from __future__ import annotations
+
+import html
+import ipaddress
+import json
+import os
+import secrets
+import ssl
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+from ..auth import DEVICE_COOKIE, DEVICE_TTL, SCOPES, AuthError, AuthStore, Principal
+
+SUPPORTED_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+LATEST_VERSION = SUPPORTED_VERSIONS[0]
+MAX_BODY = 1 << 20                 # 1 MiB
+SESSION_IDLE = 24 * 3600
+MAX_SESSIONS = 2000
+MAX_IMPORT = 4 << 30               # 4 GiB: a whole store, uploaded in chunks
+IMPORT_TTL = 24 * 3600             # an unfinished upload is discarded after this
+
+# Never over HTTP: they read or write the server's filesystem, camera, sensors
+# or local models, or shrink the store.
+REMOTE_DENIED = frozenset({"import_markdown", "export_markdown", "look", "feel",
+                           "see", "recaption", "shrink_memory"})
+READ_TOOLS = frozenset({"recall_memory", "recall_timeline", "show_memory",
+                        "list_memories", "recent_writes", "memory_usage",
+                        "memory_value", "startup_context"})
+ADMIN_TOOLS = frozenset({"dream"})
+# Everything else (remember, supersede, forget_memory, …) needs memory.write.
+
+
+def required_scope(tool: str) -> str | None:
+    """The scope a tool needs remotely; None = not available remotely."""
+    if tool in REMOTE_DENIED:
+        return None
+    if tool in READ_TOOLS:
+        return "memory.read"
+    if tool in ADMIN_TOOLS:
+        return "owner-admin"
+    return "memory.write"
+
+
+DEFAULT_LIMITS = {
+    # bucket: (refill per second, burst)
+    "mcp": (10.0, 40),            # per client
+    "authorize": (5 / 60, 5),     # per IP: login attempts
+    "token": (30 / 60, 10),       # per IP
+    "register": (10 / 3600, 5),   # per IP
+    "unauth": (2.0, 20),          # per IP: requests that fail authentication
+}
+
+
+class _CappedIO:
+    """A text sink that keeps at most `cap` characters (a runaway command can't
+    balloon the reply)."""
+    def __init__(self, cap: int = 1 << 20):
+        self.cap, self.parts, self.n = cap, [], 0
+
+    def write(self, s: str) -> int:
+        if self.n < self.cap:
+            self.parts.append(s[:self.cap - self.n])
+            self.n += min(len(s), self.cap - self.n)
+        return len(s)
+
+    def flush(self) -> None:
+        pass
+
+    def getvalue(self) -> str:
+        return "".join(self.parts)
+
+
+class RateLimiter:
+    def __init__(self, limits: dict):
+        self.limits = limits
+        self._b: dict = {}
+        self._lock = threading.Lock()
+
+    MAX_KEYS = 50_000
+
+    def take(self, bucket: str, key: str) -> float:
+        """0 if allowed, else seconds to wait."""
+        rate, burst = self.limits[bucket]
+        now = time.monotonic()
+        with self._lock:
+            if len(self._b) > self.MAX_KEYS:   # many addresses: drop the refilled ones
+                for k in [k for k, (tok, last) in self._b.items()
+                          if tok + (now - last) * self.limits[k[0]][0] >= self.limits[k[0]][1]]:
+                    del self._b[k]
+            tokens, last = self._b.get((bucket, key), (float(burst), now))
+            tokens = min(float(burst), tokens + (now - last) * rate)
+            if tokens >= 1:
+                self._b[(bucket, key)] = (tokens - 1, now)
+                return 0.0
+            self._b[(bucket, key)] = (tokens, now)
+            return (1 - tokens) / rate if rate else 60.0
+
+
+class Hub:
+    """Server-wide state shared by the request threads."""
+
+    def __init__(self, db_path, auth: AuthStore, *, shared: bool = True,
+                 trust_proxy: bool = False, limits: dict | None = None,
+                 log_path=None, allowed_origins: tuple = ()):
+        self.db_path = db_path
+        self.auth = auth
+        self.shared = shared
+        self.trust_proxy = trust_proxy
+        self.limiter = RateLimiter({**DEFAULT_LIMITS, **(limits or {})})
+        self.log_path = Path(log_path) if log_path else auth.path.with_name("access.jsonl")
+        self._log_lock = threading.Lock()
+        self._mcp: dict = {}
+        self._mcp_lock = threading.Lock()
+        self.sessions: dict = {}           # sid -> [client_id, last_seen]
+        self._sess_lock = threading.Lock()
+        self.import_dir = auth.path.with_name("imports")
+        self._import_lock = threading.Lock()
+        self._cli_lock = threading.Lock()
+        pub = urlsplit(auth.public_url)
+        self.allowed_origins = {f"{pub.scheme}://{pub.netloc}"} | set(allowed_origins)
+        # The server's store is every syncing machine's meeting point: keep its
+        # change journal so each machine can fetch what changed since it last
+        # looked (seeded with every memory the first time).
+        from ..db import connect
+        from ..sync import enable_journal
+        c = connect(db_path)
+        try:
+            enable_journal(c)
+        finally:
+            c.close()
+
+    def sync_info(self) -> dict:
+        from ..db import connect
+        from ..merge import store_uuid
+        c = connect(self.db_path)
+        try:
+            return {"store_uuid": store_uuid(c),
+                    "label": urlsplit(self.auth.public_url).hostname or "server"}
+        finally:
+            c.close()
+
+    def sync_page(self, since: int, limit: int) -> tuple[bytes, dict]:
+        """One page of the server's changes after journal entry `since`, as a
+        store file (bytes), plus {next, more, memories}."""
+        import tempfile
+        from ..db import connect
+        from ..sync import PULL_PAGE, server_page
+        limit = max(1, min(int(limit or PULL_PAGE), PULL_PAGE))
+        c = connect(self.db_path)
+        fd, name = tempfile.mkstemp(prefix="fornixdb-page-", suffix=".db")
+        os.close(fd)
+        dest = Path(name)
+        dest.unlink()
+        try:
+            out = server_page(c, since, dest, limit)
+            return dest.read_bytes(), out
+        finally:
+            c.close()
+            dest.unlink(missing_ok=True)
+
+    def mcp_for(self, p: Principal):
+        from .mcp_server import FornixMCP
+        with self._mcp_lock:
+            m = self._mcp.get(p.client_id)
+            if m is None or m.writer != p.name:
+                m = FornixMCP(self.db_path, shared=self.shared, writer=p.name,
+                              source="mcp-http")
+                self._mcp[p.client_id] = m
+            return m
+
+    def close(self) -> None:
+        """Release every store connection the request threads opened (one set
+        per client). The server calls it on shutdown; on Windows nothing can
+        move or delete the store files while a handle is open."""
+        with self._mcp_lock:
+            mcps, self._mcp = list(self._mcp.values()), {}
+        for m in mcps:
+            for _, st in getattr(m, "stores", []):
+                try:
+                    st.close()
+                except Exception:
+                    pass
+
+    def new_session(self, client_id: str) -> str:
+        sid = secrets.token_urlsafe(24)
+        now = time.time()
+        with self._sess_lock:
+            if len(self.sessions) >= MAX_SESSIONS:
+                for k in sorted(self.sessions, key=lambda k: self.sessions[k][1])[
+                        :len(self.sessions) - MAX_SESSIONS + 1]:
+                    del self.sessions[k]
+            self.sessions[sid] = [client_id, now]
+        return sid
+
+    def touch_session(self, sid: str, client_id: str) -> bool:
+        now = time.time()
+        with self._sess_lock:
+            s = self.sessions.get(sid)
+            if not s or s[0] != client_id or now - s[1] > SESSION_IDLE:
+                self.sessions.pop(sid, None)
+                return False
+            s[1] = now
+            return True
+
+    def end_session(self, sid: str, client_id: str) -> bool:
+        with self._sess_lock:
+            s = self.sessions.get(sid)
+            if s and s[0] == client_id:
+                del self.sessions[sid]
+                return True
+        return False
+
+    # ---- store import (`fornixdb push`)
+    def _import_paths(self, uid: str):
+        return self.import_dir / f"{uid}.part", self.import_dir / f"{uid}.json"
+
+    def import_start(self, client_id: str, size: int, sha256: str) -> dict:
+        """Begin an upload, or resume the same client's upload of the same
+        bytes. The id is derived, so a re-run after a dropped connection picks
+        up where it stopped instead of starting over."""
+        import hashlib
+        if not (0 < size <= MAX_IMPORT):
+            raise ValueError(f"size must be 1..{MAX_IMPORT} bytes")
+        if len(sha256) != 64 or any(c not in "0123456789abcdef" for c in sha256):
+            raise ValueError("sha256 must be 64 lowercase hex digits")
+        uid = hashlib.sha256(f"{client_id}\x1f{sha256}".encode()).hexdigest()[:32]
+        with self._import_lock:
+            self._sweep_imports()
+            if not self.import_dir.exists():
+                self.import_dir.mkdir(mode=0o700)
+                from ..db import _restrict_to_owner_path
+                _restrict_to_owner_path(self.import_dir, is_dir=True)
+            part, meta = self._import_paths(uid)
+            if not meta.exists():
+                part.touch(mode=0o600)
+                meta.write_text(json.dumps({"client": client_id, "size": size,
+                                            "sha256": sha256, "created": time.time()}))
+            return {"id": uid, "received": part.stat().st_size,
+                    "chunk_max": MAX_BODY}
+
+    def _import_meta(self, uid: str, client_id: str):
+        if len(uid) != 32 or any(c not in "0123456789abcdef" for c in uid):
+            return None
+        part, meta = self._import_paths(uid)
+        try:
+            m = json.loads(meta.read_text())
+        except (OSError, ValueError):
+            return None
+        return (part, m) if m.get("client") == client_id else None
+
+    def import_chunk(self, uid: str, client_id: str, offset: int, data: bytes):
+        """Append at `offset`. A repeated chunk (a retry whose reply was lost)
+        is accepted without writing; a gap is refused with the true offset."""
+        with self._import_lock:
+            found = self._import_meta(uid, client_id)
+            if not found:
+                return 404, {"error": "no such upload"}
+            part, m = found
+            have = part.stat().st_size
+            if offset + len(data) <= have:
+                return 200, {"received": have}
+            if offset != have:
+                return 409, {"error": "offset mismatch", "received": have}
+            if have + len(data) > m["size"]:
+                return 400, {"error": "more bytes than announced", "received": have}
+            with open(part, "ab") as f:
+                f.write(data)
+            return 200, {"received": have + len(data)}
+
+    def import_commit(self, uid: str, client_id: str, label: str, dry_run: bool,
+                      sync: bool = False):
+        """Verify the upload, then merge it into this server's store."""
+        import hashlib
+        import sqlite3
+        from ..db import connect
+        from ..merge import merge_stores
+        with self._import_lock:
+            found = self._import_meta(uid, client_id)
+            if not found:
+                return 404, {"error": "no such upload"}
+            part, m = found
+            if part.stat().st_size != m["size"]:
+                return 409, {"error": "upload incomplete",
+                             "received": part.stat().st_size}
+            h = hashlib.sha256()
+            with open(part, "rb") as f:
+                for blk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(blk)
+            if h.hexdigest() != m["sha256"]:
+                part.unlink(missing_ok=True)
+                self._import_paths(uid)[1].unlink(missing_ok=True)
+                return 400, {"error": "checksum mismatch: upload discarded, push again"}
+            with open(part, "rb") as f:
+                if f.read(16) != b"SQLite format 3\x00":
+                    return 400, {"error": "not a SQLite database"}
+            target = connect(self.db_path)
+            try:
+                rep = merge_stores(part, target, label=label, dry_run=dry_run, sync=sync,
+                                   target_name="this server")
+            except (sqlite3.DatabaseError, KeyError, IndexError) as e:
+                return 400, {"error": f"not a FornixDB store ({type(e).__name__})"}
+            except ValueError as e:              # merging a store into itself
+                return 400, {"error": str(e)}
+            except RuntimeError as e:            # FrozenStoreError: server store read-only
+                return 409, {"error": str(e)}
+            finally:
+                target.close()
+            if not dry_run:
+                for p in self._import_paths(uid):
+                    p.unlink(missing_ok=True)
+            from dataclasses import asdict
+            counts = asdict(rep)
+            counts.pop("source", None)           # a server temp path, not theirs
+            return 200, {"report": [ln.replace(str(part), "upload")
+                                    for ln in rep.lines()], "counts": counts}
+
+    def _sweep_imports(self) -> None:
+        if not self.import_dir.exists():
+            return
+        cutoff = time.time() - IMPORT_TTL
+        for meta in self.import_dir.glob("*.json"):
+            try:
+                old = json.loads(meta.read_text()).get("created", 0) < cutoff
+            except (OSError, ValueError):
+                old = True
+            if old:
+                meta.with_suffix(".part").unlink(missing_ok=True)
+                meta.unlink(missing_ok=True)
+
+    def log(self, rec: dict) -> None:
+        """One line per request: who, what, outcome. Never arguments or
+        results: those are the owner's private memory."""
+        line = json.dumps(rec, ensure_ascii=False)
+        with self._log_lock:
+            try:
+                new = not self.log_path.exists()
+                with open(self.log_path, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+                if new:
+                    from ..db import _restrict_to_owner
+                    _restrict_to_owner(self.log_path)
+            except OSError:
+                pass
+
+
+# ------------------------------------------------------------------ pages
+
+_PAGE = """<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FornixDB — {title}</title>
+<style>
+body{{font:16px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;margin:0;
+background:#f6f6f4;color:#1d1d1b}}
+main{{max-width:30rem;margin:8vh auto;background:#fff;border:1px solid #ddd;
+border-radius:10px;padding:1.6rem 1.8rem}}
+h1{{font-size:1.25rem;margin:0 0 .8rem}} label{{display:block;margin:.9rem 0 .25rem;
+font-weight:600}} input{{width:100%;box-sizing:border-box;font:inherit;padding:.5rem .6rem;
+border:1px solid #bbb;border-radius:6px}} button{{margin-top:1.2rem;font:inherit;
+padding:.55rem 1.1rem;border:0;border-radius:6px;background:#1d1d1b;color:#fff}}
+.note{{color:#555;font-size:.92rem}} .err{{background:#fdecea;border:1px solid #f5c2bd;
+padding:.6rem .8rem;border-radius:6px;margin-bottom:.6rem}} code{{font-size:.9em}}
+@media (prefers-color-scheme:dark){{body{{background:#161615;color:#eee}}
+main{{background:#222;border-color:#333}} input{{background:#1a1a1a;color:#eee;
+border-color:#444}} button{{background:#eee;color:#111}} .note{{color:#aaa}}
+.err{{background:#3a1d1a;border-color:#6b2c26}}}}
+</style></head><body><main>{body}</main></body></html>"""
+
+
+def _consent_body(client, q: dict, scope: str, error: str = "") -> str:
+    e = html.escape
+    host = urlsplit(q.get("redirect_uri", "")).netloc or "?"
+    hidden = "".join(
+        f'<input type="hidden" name="{e(k)}" value="{e(v)}">'
+        for k, v in q.items()
+        if k in ("response_type", "client_id", "redirect_uri", "code_challenge",
+                 "code_challenge_method", "state", "scope", "resource"))
+    name = client["display_name"] or client["client_name"] or ""
+    rights = {"memory.read": "read your memories", "memory.write": "add and change memories",
+              "owner-admin": "run owner maintenance (dream) and IMPORT WHOLE STORES "
+                                     "into this server"}
+    can = ", ".join(rights[s] for s in scope.split() if s in rights)
+    err = f'<div class="err">{e(error)}</div>' if error else ""
+    return (f"<h1>Allow access to your memory?</h1>{err}"
+            f'<p><b>{e(client["client_name"] or "A client")}</b> wants to '
+            f"{e(can)}. After you approve, it returns to <code>{e(host)}</code>.</p>"
+            f'<form method="post" action="/oauth/authorize">{hidden}'
+            f'<label for="n">Name this client</label>'
+            f'<input id="n" name="client_display_name" value="{e(name)}" maxlength="60" required>'
+            f'<div class="note">Shown on everything it writes, e.g. “Laptop CC”.</div>'
+            f'<label for="p">Owner password</label>'
+            f'<input id="p" name="password" type="password" autocomplete="current-password" required>'
+            f'<label for="t">Authenticator code</label>'
+            f'<input id="t" name="totp" inputmode="numeric" autocomplete="one-time-code" '
+            f'pattern="[0-9 ]{{6,7}}" required>'
+            f"<button>Allow</button></form>")
+
+
+# ---------------------------------------------------------------- handler
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "FornixDB"
+    sys_version = ""
+    timeout = 30                          # per-socket: a silent or trickling peer is dropped
+    hub: Hub = None                       # set by make_server
+
+    def log_message(self, fmt, *args):   # the access log replaces stderr noise
+        pass
+
+    # ---- plumbing
+    def _ip(self) -> str:
+        ip = self.client_address[0]
+        if self.hub.trust_proxy and ipaddress.ip_address(ip).is_loopback:
+            fwd = self.headers.get("X-Forwarded-For", "")
+            if fwd:
+                ip = fwd.split(",")[-1].strip() or ip
+        return ip
+
+    def _cookie(self, name: str) -> str | None:
+        from http.cookies import CookieError, SimpleCookie
+        c = SimpleCookie()
+        try:
+            c.load(self.headers.get("Cookie", "") or "")
+        except CookieError:
+            return None
+        m = c.get(name)
+        return m.value if m else None
+
+    def _send(self, status: int, body: bytes = b"", ctype: str | None = None,
+              headers: dict | None = None) -> None:
+        self.send_response(status)
+        if ctype:
+            self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if body and self.command != "HEAD":
+            self.wfile.write(body)
+        self._status = status
+
+    def _json(self, status: int, obj, headers: dict | None = None) -> None:
+        self._send(status, json.dumps(obj).encode(), "application/json", headers)
+
+    def _page(self, status: int, title: str, body: str) -> None:
+        self._send(status, _PAGE.format(title=html.escape(title), body=body).encode(),
+                   "text/html; charset=utf-8",
+                   # same-origin, NOT no-referrer: under no-referrer a browser
+                   # posts the page's own form with `Origin: null`, which the
+                   # origin check refuses, so no one could ever sign in. Nothing
+                   # leaks across sites either way.
+                   {"X-Frame-Options": "DENY", "Referrer-Policy": "same-origin",
+                    "Content-Security-Policy":
+                        "default-src 'none'; style-src 'unsafe-inline'; "
+                        "frame-ancestors 'none'; base-uri 'none'"})
+
+    def _body(self) -> bytes | None:
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            n = -1
+        if n < 0 or n > MAX_BODY:
+            self._send(413 if n > MAX_BODY else 400)
+            return None
+        data = self.rfile.read(n) if n else b""
+        if len(data) != n:                     # peer hung up mid-body
+            self.close_connection = True
+            self._send(400)
+            return None
+        self._body_read = True
+        return data
+
+    def _form(self) -> dict | None:
+        raw = self._body()
+        if raw is None:
+            return None
+        ctype = self.headers.get("Content-Type", "")
+        if ctype.startswith("application/json"):
+            try:
+                d = json.loads(raw or b"{}")
+                return {k: str(v) for k, v in d.items()} if isinstance(d, dict) else {}
+            except ValueError:
+                return {}
+        return {k: v[0] for k, v in parse_qs(raw.decode("utf-8", "replace")).items()}
+
+    def _limited(self, bucket: str, key: str) -> bool:
+        wait = self.hub.limiter.take(bucket, key)
+        if wait:
+            self._json(429, {"error": "rate_limited"},
+                       {"Retry-After": str(max(1, int(wait + 0.999)))})
+            return True
+        return False
+
+    def _www_auth(self, error: str | None = None, desc: str = "",
+                  scope: str | None = None) -> dict:
+        v = (f'Bearer resource_metadata="{self.hub.auth.public_url}'
+             f'/.well-known/oauth-protected-resource"')
+        if error:
+            v += f', error="{error}"'
+        if desc:
+            v += f', error_description="{desc}"'
+        if scope:
+            v += f', scope="{scope}"'
+        return {"WWW-Authenticate": v}
+
+    def _principal(self) -> Principal | None:
+        h = self.headers.get("Authorization", "")
+        if not h.lower().startswith("bearer "):
+            if not self._limited("unauth", self._ip()):
+                self._json(401, {"error": "unauthorized"}, self._www_auth())
+            return None
+        try:
+            return self.hub.auth.authenticate(h[7:].strip(), self._ip())
+        except AuthError as e:
+            if not self._limited("unauth", self._ip()):
+                self._json(401, {"error": e.code},
+                           self._www_auth(e.code, e.description))
+            return None
+
+    def _origin_ok(self) -> bool:
+        o = self.headers.get("Origin")
+        if not o:
+            return True
+        try:
+            host = urlsplit(o).hostname or ""
+        except ValueError:
+            return False
+        if o in self.hub.allowed_origins:
+            return True
+        try:
+            return ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            return host == "localhost"
+
+    def _route(self, method: str) -> None:
+        t0 = time.monotonic()
+        self._status, self._rec, self._body_read = 0, {}, False
+        path = urlsplit(self.path).path.rstrip("/") or "/"
+        if path == "/":
+            # The bare server address is the MCP endpoint too: a connector
+            # set up without "/mcp" would otherwise sign in, get 404 on every
+            # call, and ask the owner to sign in again forever.
+            path = "/mcp"
+        try:
+            if self.headers.get("Transfer-Encoding"):
+                # Not supported, and a body we can't frame must never be read
+                # as the next request on this connection.
+                self.close_connection = True
+                return self._send(411)
+            fn = self.ROUTES.get((method, path))
+            if fn is None:
+                if path == "/mcp":
+                    self._send(405, headers={"Allow": "POST, DELETE"})
+                else:
+                    self._send(404)
+            else:
+                fn(self)
+        except Exception as e:                       # never leak a traceback
+            from .. import errlog
+            errlog.record(self.hub.db_path, f"http {method} {path}", e)
+            if not self._status:
+                self._send(500)
+        finally:
+            if not self._body_read and self.headers.get("Content-Length", "0") not in ("", "0"):
+                # A body we answered without reading (refused early) must not be
+                # parsed as the next request on a kept-alive connection.
+                self.close_connection = True
+            self.hub.log({"t": time.strftime("%Y-%m-%dT%H:%M:%S"), "ip": self._ip(),
+                          "m": method, "path": path, "status": self._status,
+                          "ms": int((time.monotonic() - t0) * 1000), **self._rec})
+
+    def do_GET(self):
+        self._route("GET")
+
+    def do_POST(self):
+        self._route("POST")
+
+    def do_DELETE(self):
+        self._route("DELETE")
+
+    # ---- discovery
+    def h_health(self):
+        self._send(200, b"ok", "text/plain")
+
+    def h_prm(self):
+        base = self.hub.auth.public_url
+        self._json(200, {"resource": base + "/mcp", "authorization_servers": [base],
+                         "scopes_supported": list(SCOPES),
+                         "bearer_methods_supported": ["header"],
+                         "resource_name": "FornixDB memory"})
+
+    def h_asm(self):
+        base = self.hub.auth.public_url
+        self._json(200, {
+            "issuer": base,
+            "authorization_endpoint": base + "/oauth/authorize",
+            "token_endpoint": base + "/oauth/token",
+            "registration_endpoint": base + "/oauth/register",
+            "revocation_endpoint": base + "/oauth/revoke",
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": ["none"],
+            "revocation_endpoint_auth_methods_supported": ["none"],
+            "scopes_supported": list(SCOPES),
+            "authorization_response_iss_parameter_supported": True})
+
+    # ---- OAuth
+    def h_register(self):
+        if self._limited("register", self._ip()):
+            return
+        raw = self._body()
+        if raw is None:
+            return
+        try:
+            meta = json.loads(raw or b"{}")
+            if not isinstance(meta, dict):
+                raise ValueError
+        except ValueError:
+            return self._json(400, {"error": "invalid_client_metadata"})
+        try:
+            out = self.hub.auth.register(meta)
+        except AuthError as e:
+            # e.g. which redirect URI a new client asked for: the owner needs
+            # it to allow that client (`server redirects --add`)
+            self._rec["refused"] = f"{e.code}: {e.description}"[:300]
+            return self._json(400, {"error": e.code, "error_description": e.description})
+        self._rec["client"] = out["client_id"]
+        self._json(201, out)
+
+    def _authorize_query(self, q: dict):
+        """Validate; on a client/redirect problem show a page (never redirect)."""
+        try:
+            return self.hub.auth.validate_authorize(q)
+        except AuthError as e:
+            self._page(400, "Cannot authorize",
+                       f"<h1>This request can't be authorized</h1>"
+                       f"<p>{html.escape(e.description or e.code)}</p>")
+            return None
+
+    def _redirect_error(self, q: dict, e: AuthError):
+        sep = "&" if "?" in q["redirect_uri"] else "?"
+        params = {"error": e.code, "iss": self.hub.auth.public_url}
+        if e.description:
+            params["error_description"] = e.description
+        if q.get("state"):
+            params["state"] = q["state"]
+        self._send(302, headers={"Location": q["redirect_uri"] + sep + urlencode(params)})
+
+    def h_authorize_get(self):
+        q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        client = self._authorize_query(q)
+        if client is None:
+            return
+        try:
+            scope = self.hub.auth.check_authorize_params(q)
+        except AuthError as e:
+            return self._redirect_error(q, e)
+        self._page(200, "Allow access", _consent_body(client, q, scope))
+
+    def h_authorize_post(self):
+        if self._limited("authorize", self._ip()):
+            return
+        q = self._form()
+        if q is None:
+            return
+        if not self._origin_ok():
+            return self._send(403)
+        client = self._authorize_query(q)
+        if client is None:
+            return
+        try:
+            scope = self.hub.auth.check_authorize_params(q)
+        except AuthError as e:
+            return self._redirect_error(q, e)
+        auth = self.hub.auth
+        try:
+            dev = auth.check_owner(q.get("password", ""), q.get("totp", ""),
+                                   ip=self._ip(), device=self._cookie(DEVICE_COOKIE))
+            code = auth.approve(client["client_id"],
+                                q.get("client_display_name", ""), q, scope)
+        except AuthError as e:
+            self._rec["login"] = "fail"
+            if e.reason:
+                self._rec["reason"] = e.reason
+            return self._page(401, "Allow access",
+                              _consent_body(client, q, scope, e.description or e.code))
+        self._rec.update(login="ok", client=client["client_id"],
+                         device="known" if dev else "new")
+        headers = {}
+        if not dev:
+            # This browser is now a known device: its next login passes any
+            # hold a stranger's guessing put on this address (still needs the
+            # password and code). Sent only to this path, never to scripts.
+            secure = "; Secure" if auth.public_url.startswith("https://") else ""
+            headers["Set-Cookie"] = (
+                f"{DEVICE_COOKIE}={auth.issue_device(self._ip())}; Path=/oauth/authorize; "
+                f"Max-Age={DEVICE_TTL}; HttpOnly; SameSite=Strict{secure}")
+        sep = "&" if "?" in q["redirect_uri"] else "?"
+        params = {"code": code, "iss": auth.public_url}
+        if q.get("state"):
+            params["state"] = q["state"]
+        headers["Location"] = q["redirect_uri"] + sep + urlencode(params)
+        self._send(302, headers=headers)
+
+    def h_token(self):
+        if self._limited("token", self._ip()):
+            return
+        f = self._form()
+        if f is None:
+            return
+        gt = f.get("grant_type")
+        try:
+            if gt == "authorization_code":
+                out = self.hub.auth.exchange_code(f)
+            elif gt == "refresh_token":
+                out = self.hub.auth.refresh(f)
+            else:
+                raise AuthError("unsupported_grant_type")
+        except AuthError as e:
+            self._rec["grant"] = f"{gt}:{e.code}"
+            return self._json(401 if e.code == "invalid_client" else 400,
+                              {"error": e.code, "error_description": e.description})
+        self._rec["grant"] = gt
+        self._json(200, out, {"Pragma": "no-cache"})
+
+    def h_revoke(self):
+        if self._limited("token", self._ip()):
+            return
+        f = self._form()
+        if f is None:
+            return
+        self.hub.auth.revoke_token(f.get("token", ""))
+        self._send(200)
+
+    # ---- MCP
+    def h_mcp_post(self):
+        if not self._origin_ok():
+            return self._send(403)
+        p = self._principal()
+        if p is None:
+            return
+        self._rec["client"] = p.name
+        if self._limited("mcp", p.client_id):
+            return
+        pv = self.headers.get("MCP-Protocol-Version")
+        if pv and pv not in SUPPORTED_VERSIONS:
+            return self._json(400, {"error": f"unsupported MCP-Protocol-Version {pv}"})
+        sid = self.headers.get("Mcp-Session-Id")
+        if sid and not self.hub.touch_session(sid, p.client_id):
+            return self._send(404)
+        raw = self._body()
+        if raw is None:
+            return
+        try:
+            msg = json.loads(raw)
+        except ValueError:
+            return self._json(400, {"jsonrpc": "2.0", "id": None,
+                                    "error": {"code": -32700, "message": "parse error"}})
+        batch = isinstance(msg, list)
+        out, headers = [], {}
+        for m in (msg if batch else [msg]):
+            if not isinstance(m, dict):
+                out.append({"jsonrpc": "2.0", "id": None,
+                            "error": {"code": -32600, "message": "invalid request"}})
+                continue
+            r = self._rpc(p, m, headers)
+            if r is not None:
+                out.append(r)
+        if not out:
+            return self._send(202, headers=headers)
+        self._json(200, out if batch else out[0], headers)
+
+    def _rpc(self, p: Principal, m: dict, headers: dict) -> dict | None:
+        method, mid = m.get("method", ""), m.get("id")
+        self._rec["rpc"] = method
+        mcp = self.hub.mcp_for(p)
+        if method == "initialize":
+            r = mcp.handle(m)
+            want = (m.get("params") or {}).get("protocolVersion")
+            r["result"]["protocolVersion"] = (want if want in SUPPORTED_VERSIONS
+                                              else LATEST_VERSION)
+            headers["Mcp-Session-Id"] = self.hub.new_session(p.client_id)
+            return r
+        if method == "tools/list":
+            from .mcp_server import active_tools
+            tools = [t for t in active_tools(mcp.store)
+                     if (required_scope(t["name"]) or "-") in p.scope]
+            return {"jsonrpc": "2.0", "id": mid, "result": {"tools": tools}}
+        if method == "tools/call":
+            name = (m.get("params") or {}).get("name", "")
+            self._rec["tool"] = name
+            need = required_scope(name)
+            if need is None:
+                return {"jsonrpc": "2.0", "id": mid, "error":
+                        {"code": -32602, "message": f"unknown tool: {name}"}}
+            if need not in p.scope:
+                return {"jsonrpc": "2.0", "id": mid, "result": {
+                    "content": [{"type": "text", "text":
+                                 f"refused: {name} needs the {need} scope, which "
+                                 f"this client was not granted"}],
+                    "isError": True}}
+        return mcp.handle(m)
+
+    def h_mcp_delete(self):
+        p = self._principal()
+        if p is None:
+            return
+        sid = self.headers.get("Mcp-Session-Id", "")
+        self._send(204 if self.hub.end_session(sid, p.client_id) else 404)
+
+    # ---- Claude Code hooks of machines whose memory lives here
+    def _hook_call(self, fn):
+        if not self._origin_ok():
+            return self._send(403)
+        p = self._principal()
+        if p is None:
+            return
+        self._rec["client"] = p.name
+        if "memory.write" not in p.scope:
+            return self._json(403, {"error": "insufficient_scope"},
+                              self._www_auth("insufficient_scope",
+                                             "hooks need memory.write", "memory.write"))
+        if self._limited("mcp", p.client_id):
+            return
+        d = self._json_body()
+        if d is None:
+            return
+        store = self.hub.mcp_for(p).store
+        from ..proactive import WRITE_CMD
+        cmd = d.get("write_cmd")
+        tok = WRITE_CMD.set(cmd[:300] if isinstance(cmd, str) and cmd.strip() else None)
+        try:
+            out = fn(store, p, d)
+        except (KeyError, TypeError, ValueError) as e:
+            return self._json(400, {"error": f"bad hook payload ({type(e).__name__})"})
+        except RuntimeError as e:            # FrozenStoreError and kin
+            return self._json(409, {"error": str(e)})
+        finally:
+            WRITE_CMD.reset(tok)
+        self._json(200, out)
+
+    # ---- a remote machine's `fornixdb <verb>`, run here against this store
+    def h_cli(self):
+        from .. import cli
+        if not self._origin_ok():
+            return self._send(403)
+        p = self._principal()
+        if p is None:
+            return
+        self._rec["client"] = p.name
+        if self._limited("mcp", p.client_id):
+            return
+        d = self._json_body()
+        if d is None:
+            return
+        argv = d.get("argv")
+        if (not isinstance(argv, list) or not argv or len(argv) > 200
+                or not all(isinstance(a, str) and len(a) <= 100_000 for a in argv)):
+            return self._json(400, {"error": "argv must be a list of strings"})
+        lead = []
+        while argv and argv[0].startswith("-"):   # only --json may precede the verb
+            if argv[0] != "--json":
+                return self._json(400, {"error": f"option not allowed remotely: {argv[0]}"})
+            lead.append(argv.pop(0))
+        if not argv:
+            return self._json(400, {"error": "no command"})
+        verb = argv[0]
+        self._rec["cli"] = verb
+        if verb in cli.REMOTE_READ_VERBS and not (verb == "projects" and "--apply" in argv):
+            need = "memory.read"
+        elif verb in cli.REMOTE_WRITE_VERBS or verb == "projects":
+            need = "memory.write"
+        else:
+            return self._json(400, {"error": f"`{verb}` is not available remotely: it "
+                                             "touches the server's own files or settings"})
+        if need not in p.scope:
+            return self._json(403, {"error": f"`{verb}` needs the {need} scope"})
+        full = ["--db", str(self.hub.db_path)]
+        if not self.hub.shared:
+            full.append("--no-shared")
+        out, err = _CappedIO(), _CappedIO()
+        import contextlib
+        with self.hub._cli_lock:              # stdout redirection is process-wide
+            wtok = cli.REMOTE_WRITER.set(p.name)
+            cwd = d.get("cwd")
+            ctok = cli.REMOTE_CWD.set(cwd[:4096] if isinstance(cwd, str) and cwd else "/")
+            try:
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    try:
+                        rc = cli.main(full + lead + argv)
+                    except SystemExit as e:   # argparse: --help, bad arguments
+                        rc = e.code if isinstance(e.code, int) else (0 if e.code is None else 2)
+                    except Exception as e:     # already journaled by cli.main
+                        print(f"error: {type(e).__name__}: {e}", file=sys.stderr)
+                        rc = 1
+            finally:
+                cli.REMOTE_WRITER.reset(wtok)
+                cli.REMOTE_CWD.reset(ctok)
+        self._rec["rc"] = rc
+        self._json(200, {"rc": rc or 0, "stdout": out.getvalue(),
+                         "stderr": err.getvalue()})
+
+    @staticmethod
+    def _opt(d: dict, k: str) -> str | None:
+        v = d.get(k)
+        if v is not None and not isinstance(v, str):
+            raise TypeError(k)
+        return v or None
+
+    def h_hook_recall(self):
+        from .claude_code_recall import recall_block
+        self._rec["hook"] = "recall"
+
+        def run(store, p, d):
+            prompt = d["prompt"]
+            if not isinstance(prompt, str):
+                raise TypeError("prompt")
+            return {"block": recall_block(store, prompt[:20000],
+                                          self._opt(d, "session_id"),
+                                          self._opt(d, "project"))}
+        self._hook_call(run)
+
+    def h_hook_pulse(self):
+        from .claude_code_cadence import THOUGHT_CHARS, pulse_block
+        self._rec["hook"] = "pulse"
+
+        def run(store, p, d):
+            thought = d["thought"]
+            if not isinstance(thought, str):
+                raise TypeError("thought")
+            return {"block": pulse_block(store, thought[:THOUGHT_CHARS * 4],
+                                         self._opt(d, "session_id"),
+                                         self._opt(d, "project")) or ""}
+        self._hook_call(run)
+
+    def h_hook_ping(self):
+        self._rec["hook"] = "ping"
+        self._hook_call(lambda store, p, d: {"client": p.name,
+                                             "scope": sorted(p.scope)})
+
+    def h_hook_session(self):
+        from .claude_code_session_end import record_capture
+        self._rec["hook"] = "session"
+
+        def run(store, p, d):
+            cap = {k: d[k] for k in ("session_id", "project", "gist", "detail",
+                                     "started", "ended", "source_ref")}
+            for k, v in cap.items():
+                if v is not None and not isinstance(v, str):
+                    raise TypeError(k)
+            if not cap["session_id"] or not cap["gist"]:
+                raise ValueError("session_id and gist are required")
+            cap["user_turns"] = int(d.get("user_turns") or 0)
+            return {"status": record_capture(store, cap, writer=p.name)}
+        self._hook_call(run)
+
+    # ---- store import (owner-admin only)
+    def _admin(self) -> Principal | None:
+        if not self._origin_ok():
+            self._send(403)
+            return None
+        p = self._principal()
+        if p is None:
+            return None
+        self._rec["client"] = p.name
+        if "owner-admin" not in p.scope:
+            self._json(403, {"error": "insufficient_scope"},
+                       self._www_auth("insufficient_scope",
+                                      "store import needs owner-admin", "owner-admin"))
+            return None
+        if self._limited("mcp", p.client_id):
+            return None
+        return p
+
+    def _json_body(self) -> dict | None:
+        raw = self._body()
+        if raw is None:
+            return None
+        try:
+            d = json.loads(raw or b"{}")
+        except ValueError:
+            d = None
+        if not isinstance(d, dict):
+            self._json(400, {"error": "expected a JSON object"})
+            return None
+        return d
+
+    def _scoped(self, *need: str) -> Principal | None:
+        """The caller, if its token carries every scope in `need`."""
+        if not self._origin_ok():
+            self._send(403)
+            return None
+        p = self._principal()
+        if p is None:
+            return None
+        self._rec["client"] = p.name
+        if not set(need) <= p.scope:
+            self._json(403, {"error": "insufficient_scope"},
+                       self._www_auth("insufficient_scope", "sync needs " + " ".join(need),
+                                      " ".join(need)))
+            return None
+        return p
+
+    # ---- local-first sync (sync.py): machines keep their own stores
+    def h_sync_info(self):
+        if self._scoped("memory.read") is None:
+            return
+        self._body()
+        self._json(200, self.hub.sync_info())
+
+    def h_sync_pull(self):
+        p = self._scoped("memory.read")
+        if p is None:
+            return
+        if self._limited("mcp", p.client_id):
+            return
+        d = self._json_body()
+        if d is None:
+            return
+        try:
+            since, limit = int(d.get("since", 0)), int(d.get("limit", 0))
+        except (TypeError, ValueError):
+            return self._json(400, {"error": "since and limit must be integers"})
+        data, out = self.hub.sync_page(since, limit)
+        self._rec.update(sync="pull", rows=out["memories"])
+        self._send(200, data, "application/octet-stream",
+                   {"X-Sync-Next": str(out["next"]), "X-Sync-More": "1" if out["more"] else "0"})
+
+    def h_sync_push_start(self):
+        p = self._scoped("memory.read", "memory.write")
+        if p is None:
+            return
+        d = self._json_body()
+        if d is None:
+            return
+        try:
+            out = self.hub.import_start(p.client_id, int(d.get("size", 0)),
+                                        str(d.get("sha256", "")))
+        except (TypeError, ValueError) as e:
+            return self._json(400, {"error": str(e)})
+        self._rec["sync"] = "push-start"
+        self._json(200, out)
+
+    def h_sync_push_chunk(self):
+        p = self._scoped("memory.read", "memory.write")
+        if p is None:
+            return
+        q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        try:
+            offset = int(q.get("offset", ""))
+        except ValueError:
+            return self._json(400, {"error": "offset required"})
+        data = self._body()
+        if data is None:
+            return
+        status, out = self.hub.import_chunk(q.get("id", ""), p.client_id, offset, data)
+        self._rec["sync"] = "push-chunk"
+        self._json(status, out)
+
+    def h_sync_push_commit(self):
+        p = self._scoped("memory.read", "memory.write")
+        if p is None:
+            return
+        d = self._json_body()
+        if d is None:
+            return
+        # rows that carry no writer are stamped with the token's client name
+        status, out = self.hub.import_commit(str(d.get("id", "")), p.client_id,
+                                             p.name, False, sync=True)
+        self._rec["sync"] = "push"
+        self._json(status, out)
+
+    def h_import_start(self):
+        p = self._admin()
+        if p is None:
+            return
+        d = self._json_body()
+        if d is None:
+            return
+        try:
+            out = self.hub.import_start(p.client_id, int(d.get("size", 0)),
+                                        str(d.get("sha256", "")))
+        except (TypeError, ValueError) as e:
+            return self._json(400, {"error": str(e)})
+        self._rec["import"] = "start"
+        self._json(200, out)
+
+    def h_import_chunk(self):
+        p = self._admin()
+        if p is None:
+            return
+        q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+        try:
+            offset = int(q.get("offset", ""))
+        except ValueError:
+            return self._json(400, {"error": "offset required"})
+        data = self._body()
+        if data is None:
+            return
+        status, out = self.hub.import_chunk(q.get("id", ""), p.client_id, offset, data)
+        self._rec["import"] = "chunk"
+        self._json(status, out)
+
+    def h_import_commit(self):
+        p = self._admin()
+        if p is None:
+            return
+        d = self._json_body()
+        if d is None:
+            return
+        label = str(d.get("label") or p.name)[:100]
+        status, out = self.hub.import_commit(str(d.get("id", "")), p.client_id,
+                                             label, bool(d.get("dry_run")))
+        self._rec["import"] = "dry-run" if d.get("dry_run") else "commit"
+        self._json(status, out)
+
+    ROUTES = {
+        ("GET", "/healthz"): h_health,
+        ("GET", "/.well-known/oauth-protected-resource"): h_prm,
+        ("GET", "/.well-known/oauth-protected-resource/mcp"): h_prm,
+        ("GET", "/.well-known/oauth-authorization-server"): h_asm,
+        ("POST", "/oauth/register"): h_register,
+        ("GET", "/oauth/authorize"): h_authorize_get,
+        ("POST", "/oauth/authorize"): h_authorize_post,
+        ("POST", "/oauth/token"): h_token,
+        ("POST", "/oauth/revoke"): h_revoke,
+        ("POST", "/mcp"): h_mcp_post,
+        ("DELETE", "/mcp"): h_mcp_delete,
+        ("POST", "/admin/import/start"): h_import_start,
+        ("POST", "/admin/import/chunk"): h_import_chunk,
+        ("POST", "/admin/import/commit"): h_import_commit,
+        ("POST", "/sync/info"): h_sync_info,
+        ("POST", "/sync/pull"): h_sync_pull,
+        ("POST", "/sync/push/start"): h_sync_push_start,
+        ("POST", "/sync/push/chunk"): h_sync_push_chunk,
+        ("POST", "/sync/push/commit"): h_sync_push_commit,
+        ("POST", "/hook/recall"): h_hook_recall,
+        ("POST", "/hook/pulse"): h_hook_pulse,
+        ("POST", "/hook/session"): h_hook_session,
+        ("POST", "/hook/ping"): h_hook_ping,
+        ("POST", "/cli"): h_cli,
+    }
+
+
+# ------------------------------------------------------------------ serve
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+HANDSHAKE_TIMEOUT = 10        # seconds a new TLS connection gets to finish its handshake
+MAX_CONNECTIONS = 64          # open connections served at once; the rest are closed at accept
+
+
+class _Server(ThreadingHTTPServer):
+    """ThreadingHTTPServer with two guards. TLS is negotiated per connection in
+    its worker thread (wrapping the listening socket would run every handshake
+    on the one accept thread, so a client that connects and never speaks would
+    stall everyone). And the number of connections served at once is capped,
+    so idle sockets cannot use up threads without bound."""
+    daemon_threads = True
+    ssl_ctx: ssl.SSLContext | None = None
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self._slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+    def finish_request(self, request, client_address):
+        if self.ssl_ctx is None:
+            return super().finish_request(request, client_address)
+        try:
+            request.settimeout(HANDSHAKE_TIMEOUT)
+            tls = self.ssl_ctx.wrap_socket(request, server_side=True)
+        except (ssl.SSLError, OSError):
+            return                      # the raw socket is closed by shutdown_request
+        try:
+            super().finish_request(tls, client_address)
+        finally:
+            try:
+                tls.close()
+            except OSError:
+                pass
+
+
+def make_server(hub: Hub, host: str = "127.0.0.1", port: int = 8765, *,
+                tls_cert: str | None = None, tls_key: str | None = None,
+                insecure_lan: bool = False) -> "_Server":
+    """Build (not start) the server, enforcing the bind policy."""
+    if not hub.auth.initialized():
+        raise SystemExit("server not set up: run `fornixdb server init` first")
+    tls = bool(tls_cert)
+    if tls_cert and not tls_key:
+        raise SystemExit("--tls-cert needs --tls-key")
+    if not _is_loopback(host) and not tls and not insecure_lan:
+        raise SystemExit(
+            f"refusing to serve plain http on {host}: anyone on that network could "
+            "read your memories and tokens in transit. Use --tls-cert/--tls-key, "
+            "bind 127.0.0.1 behind a TLS reverse proxy, or pass --insecure-lan "
+            "if you accept that risk on a network you trust.")
+    handler = type("BoundHandler", (Handler,), {"hub": hub})
+    if tls:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(tls_cert, tls_key)      # fail at start, not at first client
+    srv = _Server((host, port), handler)
+    if tls:
+        srv.ssl_ctx = ctx
+    return srv
+
+
+def serve(db_path, auth_path, host="127.0.0.1", port=8765, *, tls_cert=None,
+          tls_key=None, insecure_lan=False, trust_proxy=False, shared=True) -> int:
+    auth = AuthStore(auth_path)
+    hub = Hub(db_path, auth, shared=shared, trust_proxy=trust_proxy)
+    srv = make_server(hub, host, port, tls_cert=tls_cert, tls_key=tls_key,
+                      insecure_lan=insecure_lan)
+    scheme = "https" if tls_cert else "http"
+    print(f"FornixDB serving MCP at {scheme}://{host}:{srv.server_address[1]}/mcp "
+          f"(public URL {auth.public_url}/mcp)", file=sys.stderr)
+    if insecure_lan and not tls_cert and not _is_loopback(host):
+        print("WARNING: plain http on a network interface (--insecure-lan). "
+              "Memories and tokens cross the network unencrypted.", file=sys.stderr)
+    if auth.locked():
+        print("NOTE: the server is LOCKED — every token is refused until "
+              "`fornixdb server unlock`.", file=sys.stderr)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+        hub.close()
+    return 0

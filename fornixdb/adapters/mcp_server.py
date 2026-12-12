@@ -363,7 +363,7 @@ def set_tool_enabled(store, name: str, enabled: bool) -> str:
     return f"{name} {'enabled' if enabled else 'disabled'}"
 
 
-def _line(m: dict) -> str:
+def _line(m: dict, reader: str | None = None) -> str:
     sid = f"{m['_store']}:{m['id']}" if m.get("_store") else str(m["id"])
     flag = " [superseded]" if m.get("superseded_time") else ""
     if m.get("stale_days"):
@@ -372,7 +372,7 @@ def _line(m: dict) -> str:
         flag += " [downweighted by earlier feedback]"
     if m.get("source") in AUTO_CAPTURE_SOURCES:
         flag += " [auto-captured]"
-    if m.get("writer"):
+    if m.get("writer") and m["writer"] != reader:
         flag += f" [by {m['writer']}]"
     if m.get("also_in"):
         flag += " (same fact also stored at " + ", ".join(
@@ -384,8 +384,17 @@ def _line(m: dict) -> str:
 
 
 class FornixMCP:
-    def __init__(self, db_path=None, shared=True):
+    writer: str | None = None     # class defaults: some callers build the
+    source: str = "mcp"           # object without __init__ (token accounting)
+
+    def __init__(self, db_path=None, shared=True, *, writer: str | None = None,
+                 source: str = "mcp"):
         self.store = MemoryStore(db_path=db_path)
+        # Who is on the other end. Over stdio this is the local host (no stamp);
+        # over HTTP it is the authorized client's name, stamped on every write
+        # and used to leave its OWN rows unmarked when it reads them back.
+        self.writer = writer
+        self.source = source
         self._db_path = db_path      # where the failure journal goes (errlog)
         self.stores = open_stores(self.store, shared=shared)
         # Ids written during this connection — the natural "this session"
@@ -394,10 +403,9 @@ class FornixMCP:
 
     # ------------------------------------------------------------- tools
 
-    @staticmethod
-    def _fit(rows: list[dict], max_chars, empty: str) -> str:
+    def _fit(self, rows: list[dict], max_chars, empty: str) -> str:
         from ..cli import fit_chars
-        blocks, omitted = fit_chars([_line(r) for r in rows],
+        blocks, omitted = fit_chars([_line(r, self.writer) for r in rows],
                                     int(max_chars) if max_chars else None)
         if not blocks:
             return empty
@@ -448,7 +456,7 @@ class FornixMCP:
         mem = target.show(inner)
         if mem is None:
             return f"no memory: {ref}"
-        out = [_line(mem)]
+        out = [_line(mem, self.writer)]
         if mem.get("name"):
             out.append(f"name: {mem['name']}")
         out += [f"topics: {', '.join(mem['topics'])}" if mem.get("topics") else "",
@@ -461,7 +469,7 @@ class FornixMCP:
         rows = self.store.conn.execute(
             "SELECT * FROM memory WHERE kind != 'episodic' "
             "AND superseded_time IS NULL ORDER BY salience DESC LIMIT 50")
-        return "\n".join(_line(dict(r)) for r in rows) or "(no standing memories)"
+        return "\n".join(_line(dict(r), self.writer) for r in rows) or "(no standing memories)"
 
     def _remember_one(self, title: str, content: str, kind: str = "semantic",
                       project: str | None = None,
@@ -476,7 +484,8 @@ class FornixMCP:
         new_id = self.store.store(content[:120], content, kind=kind,
                                   name=None if old else title or None,
                                   topics=[str(t) for t in (topics or []) if str(t).strip()],
-                                  project=eff_project, source="mcp")
+                                  project=eff_project, source=self.source,
+                                  writer=self.writer)
         self._session_writes.append(new_id)
         if old:
             self.store.supersede(old["id"], new_id)
@@ -516,7 +525,7 @@ class FornixMCP:
         from ..prospective import remind
         try:
             r = remind(self.store, what, when, urgent=urgent, project=project,
-                       source="mcp")
+                       source=self.source, writer=self.writer)
         except ValueError as e:
             return f"not set: {e}"
         extra = (" — and I'll repeat it every few minutes until they respond"
@@ -688,7 +697,7 @@ class FornixMCP:
     def startup_context(self) -> str:
         mode = capture_mode(self.store)
         b = self.store.brief()
-        salient = "\n".join(_line(m) for m in b["salient"][:8])
+        salient = "\n".join(_line(m, self.writer) for m in b["salient"][:8])
         out = (f"capture mode: {mode}\n"
                f"most salient standing knowledge:\n{salient}")
         # usefulness rollup: what has actually proven worth surfacing (explicit
