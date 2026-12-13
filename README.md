@@ -26,6 +26,8 @@ It is a **memory, not a mind**: it stores, indexes, ranks, and retrieves. It nev
 
 **Connect it in one line.** `claude mcp add fornixdb -- fornixdb-mcp` wires it into Claude Code or any [MCP](https://modelcontextprotocol.io) client; a local Llama/Qwen reaches the same tools through the shim or a shell call. Details in [Connecting an AI](#connecting-an-ai).
 
+**Using Claude Code?** The [FornixDB plugin](https://github.com/itdtllc/fornixdb-claude) teaches Claude to set this up with you and use it well: `/plugin install fornixdb --marketplace itdtllc/fornixdb-claude`
+
 ## What it does
 
 - **Recall by time.** Natural phrases — *"what did we do last Thursday?"*, *"this morning"* — return everything from that window. Sessions are captured automatically (owner-toggleable), so the answer exists without anyone deciding to save it.
