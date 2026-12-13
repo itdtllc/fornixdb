@@ -9,6 +9,26 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.15.0] - 2026-12-12
+
+*Notes for one machine, with nothing to set up.* The inbox in 1.14.0 asked for a
+topic on every machine and the exact name of whoever wrote the notes. The server
+already knows both, so now connecting a machine is all it takes.
+
+### Changed
+- **Every push-only machine has an inbox.** The server names its topic after the
+  machine's token (`laptop` gets `for-laptop`) and delivers the notes a
+  connected client writes on the server with that topic. The client's name no
+  longer matters, so renaming or reconnecting one changes nothing. What another
+  machine synced up is never delivered. Nothing arrives that isn't addressed to
+  the machine. `sync set --no-inbox` turns it off. Server and machine both need
+  this version.
+- **`sync set --inbox` needs no topic.** It turns the inbox back on, or switches
+  one set by hand in 1.14.0 to the automatic one. An inbox set by hand keeps
+  working as it was.
+- **`sync status` always shows the inbox** of a push-only machine: its topic, or
+  that it is off.
+
 ## [1.14.0] - 2026-12-12
 
 *Notes for one machine.* Push-only sync kept each machine's recall about its own

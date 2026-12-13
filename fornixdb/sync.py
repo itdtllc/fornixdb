@@ -14,10 +14,10 @@ Two modes, chosen per store:
     this store holds was superseded on the server (or its reminder delivered
     elsewhere). The replacement comes with it, because "that is outdated"
     without the new fact would leave the machine knowing less.
-    An INBOX (`sync set --inbox for-laptop --inbox-from "Web Assistant"`) adds
-    one more: new memories that carry one of the inbox topics, optionally only
-    from the named writers. That is how another client leaves this machine a
-    note. Everything else stays on the server.
+    The INBOX adds one more, with nothing to set up: notes an assistant
+    connected to the server left for this machine. The server names the topic
+    after the machine's token (`laptop` gets `for-laptop`). Everything else
+    stays on the server, and `sync set --no-inbox` turns the inbox off.
   * BOTH (`sync set --two-way`): everything on the server is fetched too, so
     every machine holds every memory. A store set up before modes existed has
     none recorded and keeps syncing both ways.
@@ -59,7 +59,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import socket
 import sqlite3
 import subprocess
 import sys
@@ -78,6 +77,7 @@ PULL_PAGE = 2000               # journal entries per fetched page
 HELD_MAX = 50_000              # fetched rows whose corrections are asked for
 MODES = ("push", "both")
 INBOX_MAX = 20                 # topics, and writers, one inbox may name
+DIRECT_SOURCE = "mcp-http"     # memory.source of what a client wrote on the server itself
 LOCK_STALE = 15 * 60           # a sync lock older than this is abandoned
 
 # ------------------------------------------------------------------ journal
@@ -306,7 +306,8 @@ def server_page(conn: sqlite3.Connection, since: int, dest: Path,
 
 def clean_inbox(raw) -> dict | None:
     """An inbox setting in its one canonical form, or None when it names no
-    topic. Raises ValueError on anything that isn't {topics: [str], from: [str]}."""
+    topic. Raises ValueError on anything that isn't {topics: [str], from: [str]},
+    plus `direct: true` for one that takes only notes written on the server."""
     if not raw:
         return None
     if not isinstance(raw, dict):
@@ -322,17 +323,25 @@ def clean_inbox(raw) -> dict | None:
         if out["from"]:
             raise ValueError("inbox needs at least one topic")
         return None
+    if raw.get("direct") is True:
+        out["direct"] = True
     return out
 
 
-def default_inbox() -> str:
-    """`--inbox` with no topic: "for-" and this computer's name."""
+def auto_topic(name: str | None) -> str | None:
+    """The inbox topic of the client the owner named `name`: "Studio PC" gets
+    for-studio-pc. None when the name has nothing to make one from."""
     import re
-    return "for-" + (re.sub(r"[^a-z0-9]+", "-", hostname().lower()).strip("-") or "computer")
+    slug = re.sub(r"[\W_]+", "-", (name or "").lower()).strip("-")
+    return f"for-{slug}" if slug else None
 
 
 def _addressed(conn: sqlite3.Connection, inbox: dict | None) -> set:
-    """Live memories that carry an inbox topic, from a writer it accepts."""
+    """Live memories that carry an inbox topic, from a writer it accepts. A
+    `direct` inbox takes what a client wrote on the server itself, whatever that
+    client is called, and never what another machine synced up. The mark is the
+    row's source, not merge_origin: a machine that sends a delivered note back
+    up gives it an origin too."""
     if not inbox:
         return set()
     # names are compared here, not in SQL: SQLite's lower() is ASCII-only
@@ -340,10 +349,12 @@ def _addressed(conn: sqlite3.Connection, inbox: dict | None) -> set:
             if r[1].strip().lower() in inbox["topics"]]
     out = set()
     for chunk in _chunks(tids):
-        for mid, writer in conn.execute(
-                f"SELECT m.id, m.writer FROM memory m JOIN memory_topic mt "
+        for mid, writer, source in conn.execute(
+                f"SELECT m.id, m.writer, m.source FROM memory m JOIN memory_topic mt "
                 f"ON mt.memory_id = m.id WHERE m.superseded_by IS NULL "
                 f"AND mt.topic_id IN ({_q(chunk)})", chunk):
+            if inbox.get("direct") and source != DIRECT_SOURCE:
+                continue
             if not inbox["from"] or (writer or "").strip().lower() in inbox["from"]:
                 out.add(mid)
     return out
@@ -502,14 +513,33 @@ def mode(cfg: dict | None) -> str:
 
 
 def inbox(cfg: dict | None) -> dict | None:
-    """This store's inbox ({topics, from}), or None. Only push mode has one:
-    two-way already fetches everything."""
+    """The inbox set by hand for this store ({topics, from}), or None. Without
+    one the automatic inbox applies (see `auto_inbox`). Only push mode has
+    either: two-way already fetches everything."""
     if mode(cfg) != "push":
         return None
     try:
         return clean_inbox((cfg or {}).get("inbox"))
     except ValueError:
         return None
+
+
+def auto_inbox(cfg: dict | None) -> bool:
+    """True when this store takes the inbox the server names for it: push mode,
+    no topic set by hand, and not turned off."""
+    return (bool(cfg) and mode(cfg) == "push" and cfg.get("inbox") is not False
+            and inbox(cfg) is None)
+
+
+def current_inbox(conn: sqlite3.Connection, cfg: dict | None) -> dict | None:
+    """The inbox in use. The automatic one is known once the store has synced."""
+    if not auto_inbox(cfg):
+        return inbox(cfg)
+    try:
+        box = clean_inbox(json.loads(_meta(conn, "sync_inbox") or "null"))
+    except ValueError:
+        return None
+    return box if box and box.get("direct") else None     # else left from one set by hand
 
 
 def set_mode(db_path, conn: sqlite3.Connection, new: str) -> bool:
@@ -527,9 +557,9 @@ def set_mode(db_path, conn: sqlite3.Connection, new: str) -> bool:
 
 def save(db_path, url: str, token: str, *, ca_file: str | None = None,
          insecure_lan: bool = False, mode: str = "push",
-         inbox: dict | None = None) -> Path:
-    """Save this store's sync settings. `inbox` None keeps the one it has; an
-    empty dict removes it."""
+         inbox: dict | str | None = None) -> Path:
+    """Save this store's sync settings. `inbox` None keeps what it has, "auto"
+    goes back to the automatic one, and an empty dict turns it off."""
     from .remote import _owner_only_write
     if mode not in MODES:
         raise ValueError(f"sync mode must be one of {MODES}")
@@ -541,10 +571,10 @@ def save(db_path, url: str, token: str, *, ca_file: str | None = None,
         d["ca_file"] = str(Path(ca_file).expanduser().resolve())
     if insecure_lan:
         d["insecure_lan"] = True
-    box = clean_inbox((allc.get(store_key(db_path)) or {}).get("inbox")
-                      if inbox is None else inbox)
-    if box:
-        d["inbox"] = box
+    if inbox is None:
+        inbox = (allc.get(store_key(db_path)) or {}).get("inbox", "auto")
+    if inbox != "auto":
+        d["inbox"] = clean_inbox(inbox) or False        # False: turned off
     allc[store_key(db_path)] = d
     p = config_path()
     _owner_only_write(p, json.dumps(allc, indent=2) + "\n")
@@ -664,6 +694,10 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
     # ---- down: page by page from our cursor
     features = info.get("features") or ()
     box = inbox(cfg)
+    named = info.get("inbox")               # the topic the server gives this machine
+    if (auto_inbox(cfg) and "inbox" in features and isinstance(named, str)
+            and named.startswith("for-")):
+        box = clean_inbox({"topics": [named], "direct": True})
     rep["old_inbox"] = bool(box) and "inbox" not in features
     # The cursor only covers the inbox the server has been asked about so far.
     # A new or changed one (or a server that just learned about inboxes) starts
@@ -757,7 +791,7 @@ def hosted_hint(conn: sqlite3.Connection) -> str | None:
     hint = ("This store holds this machine's memories. Other machines' and web "
             "clients' are on the hosted store: when nothing here answers, or the "
             "work was done elsewhere, run `fornixdb recall --hosted \"...\"`.")
-    box = inbox(cfg)
+    box = current_inbox(conn, cfg)
     if box:
         hint += (" Notes left for this machine arrive here with the topic "
                  + " or ".join(box["topics"]) + ".")
@@ -771,7 +805,8 @@ def status(conn: sqlite3.Connection, db_path) -> dict:
         pending = conn.execute("SELECT COUNT(DISTINCT memory_id) FROM sync_journal"
                                ).fetchone()[0]
     return {"configured": bool(cfg), "url": (cfg or {}).get("url"), "mode": mode(cfg),
-            "inbox": inbox(cfg), "journal": has_journal(conn), "pending": pending,
+            "inbox": current_inbox(conn, cfg), "auto_inbox": auto_inbox(cfg),
+            "journal": has_journal(conn), "pending": pending,
             "last": _meta(conn, "sync_last"), "last_error": _meta(conn, "sync_last_error"),
             "down_seq": int(_meta(conn, "sync_down_seq", "0") or 0)}
 
@@ -833,10 +868,6 @@ def spawn_background(db_path, conn: sqlite3.Connection | None = None) -> bool:
     except OSError:
         return False
     return True
-
-
-def hostname() -> str:
-    return socket.gethostname().split(".")[0]
 
 
 def maybe_background(db_path, conn: sqlite3.Connection, *, interval: float = SYNC_INTERVAL,

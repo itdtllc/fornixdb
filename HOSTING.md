@@ -133,26 +133,20 @@ fornixdb sync
   everyone's memories. `timeline`, `show` and `lineage` take `--hosted` too.
   `brief` and the MCP startup context end with one line saying so, so an AI
   knows where to look when the local store has no answer.
-- **An inbox lets another client leave this machine a note.** Off by default:
+- **Your assistants can leave this machine a note.** There is nothing to set up.
+  The topic is `for-` and the name you gave this machine's token: `laptop` gets
+  `for-laptop`. Ask a connected assistant to "leave a note for my laptop". It
+  sees the list of machines in `startup_context`, saves the note with that
+  topic, and `remember` answers with where the note will go. The note arrives at
+  the machine's next sync, and updating it under the same title updates it there
+  too. For several machines, use each one's topic.
 
-  ```bash
-  fornixdb sync set --inbox for-laptop --inbox-from "Web Assistant"
-  ```
-
-  The next sync also fetches memories on the server that carry the topic
-  `for-laptop` and were written by that client, including ones left before the
-  inbox was set. The writer is the name shown as `[by ...]` in recall; without
-  `--inbox-from`, any client that can write to the server can leave a note.
-  Both options repeat. To address several machines, give the note each one's
-  topic. `--inbox` with no topic uses `for-` and the computer's name. A memory's
-  other topics and its project play no part. Replacing a
-  note under the same title updates it on every machine that got it.
-  `--no-inbox` turns it off. The server must support inboxes too.
-
-  A connected client finds the inboxes by itself: once a machine has synced,
-  `startup_context` on the server lists each inbox topic, its machine and when
-  that machine last synced. `remember` answers with where the note will go, and
-  warns when no inbox has that topic or the inbox doesn't accept that client.
+  Only notes a client writes on the server itself are delivered. What another
+  machine synced up never is, whatever its topics. `fornixdb sync status` shows
+  this machine's topic, and `fornixdb sync set --no-inbox` turns the inbox off
+  (`--inbox` turns it back on). Server and machine both need 1.15.0.
+  An inbox set by hand in 1.14.0 (`--inbox TOPIC`, `--inbox-from NAME`) keeps
+  working as it was; `sync set --inbox` switches it to the automatic one.
 - **The other direction needs no setup.** What a machine stores already goes up.
   To let a client see what your sessions are doing, have each session keep one
   status note under a fixed name and an agreed topic:

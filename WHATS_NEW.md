@@ -3,6 +3,15 @@
 The short version, newest first. The latest is on the [main page](README.md#whats-new),
 and [CHANGELOG.md](CHANGELOG.md) has every change in detail.
 
+## 1.14.0: notes for one computer (December 2026)
+
+An AI connected to your FornixDB server can leave a note that reaches one computer and no
+other. In this version each computer's inbox had to be set up by hand; 1.15.0 made it
+automatic.
+
+*For example:* a decision settled in a web chat reaches the laptop where the work will
+be done, and not the desktop.
+
 ## 1.13.0: each computer remembers its own work (December 2026)
 
 When several computers share a FornixDB server, each one now sends its memories up without

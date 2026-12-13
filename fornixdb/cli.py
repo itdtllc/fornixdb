@@ -710,17 +710,14 @@ def main(argv: list[str] | None = None) -> int:
                      help="with set: also copy every memory on the server into this "
                           "store")
     syp.add_argument("--inbox", metavar="TOPIC", action="append", nargs="?", const="",
-                     help="with set, push-only: also fetch new memories on the server "
-                          "that carry this topic, e.g. for-laptop (default: for- and "
-                          "this computer's name; repeatable; replaces the topics set "
-                          "before)")
+                     help="with set: turn the inbox back on after --no-inbox. It is on "
+                          "by default and needs no TOPIC: the server names it after "
+                          "this computer's token")
     syp.add_argument("--inbox-from", metavar="WRITER", action="append",
-                     help="with set: accept inbox memories only from this writer, as "
-                          "recall shows it in [by ...] (repeatable; default: anyone "
-                          "who can write to the server)")
+                     help=argparse.SUPPRESS)          # for a TOPIC set by hand
     syp.add_argument("--no-inbox", action="store_true",
-                     help="with set: stop fetching inbox memories (keeps those "
-                          "already here)")
+                     help="with set: don't fetch the notes assistants leave for this "
+                          "computer (keeps those already here)")
     syp.add_argument("action", nargs="?", default="now",
                      choices=("now", "set", "status", "off"),
                      help="now (default): sync once. set: start syncing this store "
@@ -1237,7 +1234,13 @@ _SYNC_MODE_TEXT = {
 }
 
 
-def _inbox_text(box: dict) -> str:
+def _inbox_text(box: dict | None, auto: bool) -> str:
+    if box is None:
+        return ("inbox: on, its topic shows here after the first sync" if auto
+                else "inbox: off")
+    if box.get("direct"):
+        return (f"inbox: notes your connected assistants leave for this computer "
+                f"({' or '.join(box['topics'])}) come here too")
     return ("inbox: new memories with topic " + " or ".join(box["topics"])
             + (" from " + " or ".join(box["from"]) if box["from"] else " from anyone")
             + " come here too")
@@ -1278,8 +1281,7 @@ def _sync_cmd(args, store) -> int:
     if boxed and args.action != "set":
         print("--inbox, --inbox-from and --no-inbox go with `sync set`", file=sys.stderr)
         return 2
-    if args.inbox:
-        args.inbox = [t.strip() or sy.default_inbox() for t in args.inbox]
+    auto = bool(args.inbox) and not any(t.strip() for t in args.inbox)
     if args.action == "set":
         have = sy.load(path)
         want = "both" if args.two_way else "push" if args.push_only else None
@@ -1294,15 +1296,17 @@ def _sync_cmd(args, store) -> int:
                 print("sync set: an inbox needs push-only sync; two-way already "
                       "fetches everything (add --push-only to switch)", file=sys.stderr)
                 return 2
-            old = sy.inbox(have) or {}
+            old = {} if auto else sy.inbox(have) or {}
             try:
                 box = sy.clean_inbox({"topics": args.inbox or old.get("topics"),
                                       "from": args.inbox_from or old.get("from")})
+                if auto and not box:
+                    box = "auto"
             except ValueError as e:
                 print(f"sync set: {e}", file=sys.stderr)
                 return 2
             if not box:
-                print("sync set: --inbox needs a topic", file=sys.stderr)
+                print("sync set: --inbox-from needs --inbox TOPIC", file=sys.stderr)
                 return 2
         if not args.to:
             if have and boxed:
@@ -1311,8 +1315,9 @@ def _sync_cmd(args, store) -> int:
                 sy.save(path, have["url"], have["token"], ca_file=have.get("ca_file"),
                         insecure_lan=bool(have.get("insecure_lan")), mode=m, inbox=box)
                 print(f"{path}: {_SYNC_MODE_TEXT[m]}")
-                now = sy.inbox(sy.load(path))
-                print(f"  {_inbox_text(now) if now else 'no inbox'}")
+                now = sy.load(path)
+                if m == "push":
+                    print(f"  {_inbox_text(sy.inbox(now), sy.auto_inbox(now))}")
                 return 0
             if not (have and want):
                 print("sync set: --to URL is required" + (
@@ -1336,9 +1341,9 @@ def _sync_cmd(args, store) -> int:
         n = sy.enable_journal(conn)
         print(f"{path} now syncs with {sy.base_url(args.to)}")
         print(f"  {_SYNC_MODE_TEXT[m]}")
-        now = sy.inbox(sy.load(path))
-        if now:
-            print(f"  {_inbox_text(now)}")
+        now = sy.load(path)
+        if m == "push":
+            print(f"  {_inbox_text(sy.inbox(now), sy.auto_inbox(now))}")
         if n:
             print(f"  {n} existing memories are queued: the first sync sends them all")
         print("  run `fornixdb sync` now, or let the next session end do it")
@@ -1355,8 +1360,8 @@ def _sync_cmd(args, store) -> int:
             return 0
         print(f"{path} syncs with {st['url']}")
         print(f"  {_SYNC_MODE_TEXT[st['mode']]}")
-        if st["inbox"]:
-            print(f"  {_inbox_text(st['inbox'])}")
+        if st["mode"] == "push":
+            print(f"  {_inbox_text(st['inbox'], st['auto_inbox'])}")
         print(f"  last sync:  {st['last'] or 'never'}")
         print(f"  waiting to send: {st['pending']} memor{'y' if st['pending'] == 1 else 'ies'}")
         if st["last_error"]:
@@ -1387,7 +1392,7 @@ def _sync_cmd(args, store) -> int:
         back = (f"fetched {rep['fetched']} ({rep['inserted']} new here)"
                 if rep["mode"] == "both" else f"{rep['corrected']} corrected here")
         if rep["delivered"]:
-            back += f", {rep['delivered']} new for this machine's inbox"
+            back += f", {rep['delivered']} new in this computer's inbox"
         print(f"synced with {rep['server']}: sent {rep['sent']}, {back}")
         if rep["old_server"]:
             print("  note: this server is older than push-only sync, so corrections "

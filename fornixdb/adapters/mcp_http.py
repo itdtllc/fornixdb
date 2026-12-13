@@ -219,12 +219,13 @@ class Hub:
             dest.unlink(missing_ok=True)
 
     def mcp_for(self, p: Principal):
+        from ..sync import DIRECT_SOURCE
         from .mcp_server import FornixMCP
         with self._mcp_lock:
             m = self._mcp.get(p.client_id)
             if m is None or m.writer != p.name:
                 m = FornixMCP(self.db_path, shared=self.shared, writer=p.name,
-                              source="mcp-http")
+                              source=DIRECT_SOURCE)
                 m.inboxes = self.auth.inboxes
                 self._mcp[p.client_id] = m
             return m
@@ -1067,10 +1068,12 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- local-first sync (sync.py): machines keep their own stores
     def h_sync_info(self):
-        if self._scoped("memory.read") is None:
+        p = self._scoped("memory.read")
+        if p is None:
             return
         self._body()
-        self._json(200, self.hub.sync_info())
+        from ..sync import auto_topic
+        self._json(200, {**self.hub.sync_info(), "inbox": auto_topic(p.name)})
 
     def h_sync_corrections(self):
         self.h_sync_pull(corrections=True)

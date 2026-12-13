@@ -544,17 +544,15 @@ class TestInbox(SyncCase):
         self.auth.revoke_client(self.auth.find_client("laptop")["client_id"])
         self.assertEqual(self.auth.inboxes(), [])
 
-    def test_the_default_topic_is_the_computers_name(self):
-        real = sy.hostname
-        sy.hostname = lambda: "My Laptop_2"
-        try:
-            self.assertEqual(sy.default_inbox(), "for-my-laptop-2")
-            a = self.machine("laptop")
-            with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(cli_main(["--db", a._db_path, "sync", "set", "--inbox"]), 0)
-        finally:
-            sy.hostname = real
-        self.assertEqual(sy.inbox(sy.load(a._db_path))["topics"], ["for-my-laptop-2"])
+    def test_a_setting_from_1_14_is_kept_as_it_was(self):
+        a = self.machine("laptop")
+        self.inbox("laptop", ["for-mine"], ["Web Assistant"])
+        self.assertEqual(sy.inbox(sy.load(a._db_path)),
+                         {"topics": ["for-mine"], "from": ["web assistant"]})
+        self.note("by hand", ["for-mine"])
+        self.note("automatic", ["for-laptop"], source=sy.DIRECT_SOURCE)
+        self.sync("laptop")
+        self.assertEqual(gists(a), ["by hand"])
 
     def test_cli(self):
         a = self.machine("laptop")
@@ -564,18 +562,128 @@ class TestInbox(SyncCase):
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 rc = cli_main(["--db", a._db_path, "sync", *argv])
             return rc, out.getvalue() + err.getvalue()
-        self.assertNotIn("inbox", cli("status")[1])
+        self.assertIn("inbox: on", cli("status")[1])
         self.assertEqual(cli("set", "--inbox-from", "Web Assistant")[0], 2)   # no topic
+        self.assertEqual(cli("set", "--inbox", "--inbox-from", "x")[0], 2)
         self.assertEqual(cli("set", "--two-way", "--inbox", "x")[0], 2)
         self.assertEqual(cli("--inbox", "x")[0], 2)
         self.assertEqual(cli("set", "--inbox", "for-laptop")[0], 0)
         self.assertEqual(cli("set", "--inbox-from", "Web Assistant")[0], 0)
         self.assertIn("topic for-laptop from web assistant", cli("status")[1])
         self.note("hello", ["for-laptop"])
-        self.assertIn("1 new for this machine's inbox", cli("now")[1])
+        self.assertIn("1 new in this computer's inbox", cli("now")[1])
         self.assertEqual(cli("set", "--no-inbox")[0], 0)
-        self.assertNotIn("inbox", cli("status")[1])
+        self.assertIn("inbox: off", cli("status")[1])
         self.assertEqual(gists(a), ["hello"])
+        cli("set", "--inbox", "for-mine")
+        cli("now")
+        self.assertIn("inbox: on", cli("set", "--inbox")[1])
+        self.assertNotIn("for-mine", cli("status")[1])
+        self.assertTrue(sy.auto_inbox(sy.load(a._db_path)))
+        cli("now")
+        self.assertIn("leave for this computer (for-laptop)", cli("status")[1])
+        self.assertNotIn("inbox", cli("set", "--two-way")[1])
+        self.assertNotIn("inbox", cli("status")[1])
+
+
+class TestAutomaticInbox(SyncCase):
+    """Connect a computer and its inbox works: no topic, name or option."""
+    MODE = "push"
+
+    def assistant(self, name="Any Name"):
+        cid, _ = self.auth.create_static(name)
+        return self.hub.mcp_for(Principal(
+            cid, name, frozenset({"memory.read", "memory.write"}), "oauth"))
+
+    def test_a_note_reaches_only_its_computer_with_nothing_set_up(self):
+        a, b = self.machine("laptop"), self.machine("Studio PC")
+        web = self.assistant()
+        web.remember("early", "left before the first sync", topics=["for-laptop"])
+        self.sync("laptop")
+        self.sync("Studio PC")
+        self.assertIn("for-studio-pc -> Studio PC", web.startup_context())
+        self.assertIn("delivers this to Studio PC",
+                      web.remember("g", "for the PC", topics=["for-studio-pc"]))
+        web.remember("n", "for nobody", topics=["laptop"])
+        web.remember("both", "for both", topics=["for-laptop", "for-studio-pc"])
+        self.assertEqual(self.sync("laptop")["delivered"], 1)
+        self.assertEqual(self.sync("Studio PC")["delivered"], 2)
+        self.assertEqual(gists(a), ["for both", "left before the first sync"])
+        self.assertEqual(gists(b), ["for both", "for the PC"])
+        self.assertIn("for-laptop", sy.hosted_hint(a.conn))
+
+    def test_renaming_the_assistant_changes_nothing(self):
+        a = self.machine("laptop")
+        for n in ("Web One", "Web Two"):
+            self.assistant(n).remember(n, f"from {n}", topics=["for-laptop"])
+        self.sync("laptop")
+        self.assertEqual(gists(a), ["from Web One", "from Web Two"])
+
+    def test_another_computers_memories_stay_out(self):
+        a, b = self.machine("laptop"), self.machine("desktop")
+        b.store("desktop's own, tagged", topics=["for-laptop"], writer="Any Name")
+        self.sync("desktop")
+        self.sync("laptop")
+        self.assertEqual(gists(a), [])
+
+    def test_a_note_one_computer_sent_back_still_reaches_the_other(self):
+        a, b = self.machine("laptop"), self.machine("desktop")
+        self.assistant().remember("both", "for both", topics=["for-laptop", "for-desktop"])
+        self.sync("laptop")
+        a.tag(a.show("both")["id"], "seen")
+        self.assertEqual(self.sync("laptop")["sent"], 1)
+        self.sync("desktop")
+        self.assertEqual(gists(b), ["for both"])
+
+    def test_an_update_replaces_the_note(self):
+        a = self.machine("laptop")
+        web = self.assistant()
+        web.remember("plan", "v1", topics=["for-laptop"])
+        self.sync("laptop")
+        web.remember("plan", "v2", topics=["for-laptop"])
+        self.sync("laptop")
+        self.assertEqual(gists(a, live_only=True), ["v2"])
+
+    def test_the_computer_checks_what_the_server_sends(self):
+        a = self.machine("laptop")
+        self.assistant().remember("w", "wanted", topics=["for-laptop"])
+        from fornixdb.merge import store_uuid
+        with self.server() as s:
+            s.store("synced up by another", topics=["for-laptop"])
+            page = self.d / "page.db"
+            sy.build_delta(s.conn, [1, 2], page)
+            uid = store_uuid(s.conn)
+        sy.apply_corrections(a.conn, page, uid, label="server", inbox=sy.clean_inbox(
+            {"topics": ["for-laptop"], "direct": True}))
+        self.assertEqual(gists(a), ["wanted"])
+
+    def test_off_stays_off(self):
+        a = self.machine("laptop")
+        self.assistant().remember("n", "hello", topics=["for-laptop"])
+        sy.save(a._db_path, self.url, sy.load(a._db_path)["token"], inbox={})
+        sy.set_mode(a._db_path, a.conn, "both")
+        sy.set_mode(a._db_path, a.conn, "push")
+        self.assertFalse(sy.auto_inbox(sy.load(a._db_path)))
+        self.sync("laptop")
+        self.assertEqual(gists(a), [])
+        self.assertEqual(self.auth.inboxes(), [])
+
+    def test_a_1_14_server_then_an_upgrade_loses_no_note(self):
+        a = self.machine("laptop")
+        self.assistant().remember("n", "hello", topics=["for-laptop"])
+        real, sy.auto_topic = sy.auto_topic, lambda name: None
+        try:
+            self.assertFalse(self.sync("laptop")["old_inbox"])
+        finally:
+            sy.auto_topic = real
+        self.assertEqual(gists(a), [])
+        self.sync("laptop")
+        self.assertEqual(gists(a), ["hello"])
+
+    def test_the_topic_comes_from_the_name(self):
+        for name, want in (("studio-pc", "for-studio-pc"), ("My Laptop_2", "for-my-laptop-2"),
+                           ("Élan", "for-élan"), ("!!!", None), (None, None)):
+            self.assertEqual(sy.auto_topic(name), want)
 
 
 class TestHostedRecall(SyncCase):

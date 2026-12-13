@@ -8,9 +8,9 @@
 
 ## What's new
 
-**Your AIs can leave each other notes (1.14.0).** If you use more than one AI, or the same AI on several computers, they can now pass information through FornixDB instead of through you. Give a computer an inbox, and any AI connected to your FornixDB server can leave a note that reaches that computer and no other. Nothing else is copied to it, so its memory stays about its own work.
+**Your AIs can leave each other notes, with nothing to set up (1.15.0).** If you use more than one AI, or the same AI on several computers, they can now pass information through FornixDB instead of through you. Every computer you connect to your FornixDB server has an inbox, and any AI chat you connect to the server can leave a note that reaches that computer and no other. Nothing else is copied to it, so its memory stays about its own work.
 
-*For example:* you plan your week in a Claude Duet chat and settle how a feature should work. Duet saves the decision with the topic `for-laptop`. The laptop picks it up at its next sync, and the Claude Code session working there can recall it, with nothing for you to copy and paste. Going the other way, each session can keep a short status note there, so Duet can check what it is doing, or waiting on, before asking you.
+*For example:* you plan your week in a Claude Duet chat and settle how a feature should work. You say "leave a note for my laptop", and Duet, which can see which computers are connected, saves it there. The laptop picks it up at its next sync, and the Claude Code session working there can recall it, with nothing for you to copy and paste. Going the other way, each session can keep a short status note there, so Duet can check what it is doing, or waiting on, before asking you.
 
 This uses the optional server you run yourself: [how to set it up](HOSTING.md#4-connect-a-machine-sync). On one computer, nothing changes.
 
@@ -74,7 +74,7 @@ active development branch and can change through the day; for a stable checkout,
 install a tagged release instead:
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.14.0"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.15.0"
 ```
 
 Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
@@ -89,11 +89,11 @@ Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
 
    ```bash
    # installed from GitHub
-   pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.14.0"
+   pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.15.0"
 
    # installed from a clone (run inside it, with its environment active)
    git fetch --tags --force
-   git checkout v1.14.0
+   git checkout v1.15.0
    pip install -e .
    ```
 
@@ -254,7 +254,7 @@ fornixdb sync          # or let the Claude Code hooks do it in the background
 fornixdb recall --hosted "what did we decide about the API"   # ask the server
 ```
 
-Every machine keeps its own store, so writes and recall stay local and a machine that is offline works as usual. By default a sync only **pushes**: what changed here goes up, with its history, links and topics, and nothing is stored twice. Other machines' memories are not copied down, so a machine's recall stays about its own work and its results aren't crowded by every other project. Two things cover the rest. If a memory this machine holds is superseded on the server, the correction comes back with its replacement. And `recall --hosted` (also `timeline`, `show` and `lineage`) asks the server's store, which holds everything. To let another client leave a note for one machine, give that machine an inbox: `fornixdb sync set --inbox for-laptop --inbox-from "Web Assistant"` also fetches new memories with the topic `for-laptop` written by that client, and nothing else ([HOSTING.md](HOSTING.md)). To copy every memory to a machine instead, use `fornixdb sync set --two-way`. A web client with no store of its own connects to the server over MCP (OAuth login on your server). `fornixdb sync status`, `fornixdb doctor` and `fornixdb sync off` cover the rest. A store that never runs `sync set` is untouched.
+Every machine keeps its own store, so writes and recall stay local and a machine that is offline works as usual. By default a sync only **pushes**: what changed here goes up, with its history, links and topics, and nothing is stored twice. Other machines' memories are not copied down, so a machine's recall stays about its own work and its results aren't crowded by every other project. Two things cover the rest. If a memory this machine holds is superseded on the server, the correction comes back with its replacement. And `recall --hosted` (also `timeline`, `show` and `lineage`) asks the server's store, which holds everything. An AI connected to the server can also leave a note for one machine: a memory with the topic `for-laptop` reaches the machine whose token is named `laptop`, with nothing to set up ([HOSTING.md](HOSTING.md)). To copy every memory to a machine instead, use `fornixdb sync set --two-way`. A web client with no store of its own connects to the server over MCP (OAuth login on your server). `fornixdb sync status`, `fornixdb doctor` and `fornixdb sync off` cover the rest. A store that never runs `sync set` is untouched.
 
 **[HOSTING.md](HOSTING.md)** walks through it end to end: installing and running the server behind your own proxy, the owner login and authenticator, tokens for your machines, connecting a web connector, day-to-day admin, and troubleshooting. `fornixdb configure` can turn sync on or off for a store and choose its mode.
 

@@ -541,8 +541,9 @@ class FornixMCP:
         if not boxes:
             return ""
         import time
-        return ("\ninboxes (give a memory the topic to deliver it to that computer at "
-                "its next sync):\n" + "\n".join(
+        return ("\ninboxes (to leave a note for the AI sessions on one of these computers, "
+                "`remember` it with that computer's topic; it arrives at the computer's "
+                "next sync):\n" + "\n".join(
                     f"- {' or '.join(b['topics'])} -> {b['name']}, last synced "
                     + time.strftime("%Y-%m-%d %H:%M", time.localtime(b["seen"]))
                     + ("" if self._accepted(b) else
