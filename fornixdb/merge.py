@@ -185,7 +185,7 @@ def merge_stores(source: str | os.PathLike, target_conn: sqlite3.Connection,
         j0 = journal_max(t) if journaled else 0
         idmap = _merge_memories(src, t, src_id, label, rep)
         if sync:
-            _sync_state(src, t, idmap)
+            _sync_state(src, t, idmap, src_id, rep)
         _merge_side_tables(src, t, idmap, rep, sync=sync)
         _merge_aliases(src, t, rep)
         if journaled and not keep_journal:
@@ -268,9 +268,9 @@ def _merge_memories(src, t, src_id: str, label: str, rep: MergeReport) -> dict:
     return idmap
 
 
-def _sync_state(src, t, idmap: dict) -> None:
-    """Carry what happened to already-shared rows: a supersede, a delivered
-    reminder. Only ever forward (a tombstone is never lifted, a delivered
+def _sync_state(src, t, idmap: dict, src_id: str, rep: MergeReport) -> None:
+    """Carry what happened to already-shared rows: a supersede, a forget, a
+    delivered reminder. Only ever forward (a tombstone is never lifted, a delivered
     reminder never re-armed), so two machines converge whatever the order."""
     retired = []
     for r in src.execute("SELECT id, superseded_by, superseded_time FROM memory "
@@ -284,6 +284,27 @@ def _sync_state(src, t, idmap: dict) -> None:
             retired.append(mid)
     for mid in retired:
         _hand_over_name(t, mid)
+    # A forget is a tombstone with nothing in its place. When several source rows
+    # were mapped onto one row here (same content), forgetting one of them is
+    # tidying up duplicates: the row goes only when every one of them is retired.
+    gone = {r[0]: r[1] for r in src.execute(
+        "SELECT id, superseded_time FROM memory WHERE superseded_time IS NOT NULL")}
+    for r in src.execute("SELECT id FROM memory WHERE superseded_by IS NULL "
+                         "AND superseded_time IS NOT NULL").fetchall():
+        mid = idmap.get(r[0])
+        if mid is None or any(o[0] not in gone for o in t.execute(
+                "SELECT source_row FROM merge_origin WHERE source_store = ? "
+                "AND memory_id = ?", (src_id, mid))):
+            continue
+        t.execute("UPDATE memory SET superseded_time = ? WHERE id = ? "
+                  "AND superseded_time IS NULL", (gone[r[0]], mid))
+    # A forgotten memory hands its name on, as it does in the store it came from
+    for name, filed in rep.renamed:
+        if t.execute("SELECT 1 FROM memory WHERE name = ? AND superseded_time IS NOT NULL",
+                     (name,)).fetchone() and t.execute(
+                     "SELECT 1 FROM memory WHERE name = ?", (filed,)).fetchone():
+            t.execute("UPDATE memory SET name = NULL WHERE name = ?", (name,))
+            t.execute("UPDATE memory SET name = ? WHERE name = ?", (name, filed))
     for r in src.execute("SELECT memory_id, delivered_at, deliveries, last_delivery "
                          "FROM prospective WHERE delivered_at IS NOT NULL"):
         mid = idmap.get(r[0])

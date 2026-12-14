@@ -8,9 +8,11 @@
 
 ## What's new
 
-**Your AIs can leave each other notes, with nothing to set up (1.15.0).** If you use more than one AI, or the same AI on several computers, they can now pass information through FornixDB instead of through you. Every computer you connect to your FornixDB server has an inbox, and any AI chat you connect to the server can leave a note that reaches that computer and no other. Nothing else is copied to it, so its memory stays about its own work.
+**Any AI you use can leave a note for one of your computers (1.17.0).** If you run your own FornixDB server, a web chat could already do this. Now a local model, an agent you wrote or a script can too, with its own token. The server checks who really wrote each note, so what one computer saves doesn't turn up in another's inbox.
 
-*For example:* you plan your week in a Claude Duet chat and settle how a feature should work. You say "leave a note for my laptop", and Duet, which can see which computers are connected, saves it there. The laptop picks it up at its next sync, and the Claude Code session working there can recall it, with nothing for you to copy and paste. Going the other way, each session can keep a short status note there, so Duet can check what it is doing, or waiting on, before asking you.
+*For example:* a model running at home notices the nightly backup failed and leaves a note for your laptop. The next Claude Code session there can recall it, and your desktop never sees it.
+
+Also new: tell one AI to forget something, and every computer that holds a copy forgets it at its next sync.
 
 This uses the optional server you run yourself: [how to set it up](HOSTING.md#4-connect-a-machine-sync). On one computer, nothing changes.
 
@@ -76,7 +78,7 @@ active development branch and can change through the day; for a stable checkout,
 install a tagged release instead:
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.15.0"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.17.0"
 ```
 
 Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
@@ -91,11 +93,11 @@ Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
 
    ```bash
    # installed from GitHub
-   pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.15.0"
+   pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.17.0"
 
    # installed from a clone (run inside it, with its environment active)
    git fetch --tags --force
-   git checkout v1.15.0
+   git checkout v1.17.0
    pip install -e .
    ```
 

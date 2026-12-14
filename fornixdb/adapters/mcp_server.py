@@ -33,6 +33,7 @@ from ..core import (AUTO_CAPTURE_SOURCES, DEFAULT_MAX_CHARS,
 from ..multistore import capture_mode, multi_recall, multi_timeline, open_stores
 from ..proactive import resolve_active_project
 from ..timeparse import parse_when
+from ._icon import ICONS
 
 PROTOCOL_VERSION = "2024-11-05"
 
@@ -368,6 +369,8 @@ def _line(m: dict, reader: str | None = None) -> str:
     flag = " [superseded]" if m.get("superseded_time") else ""
     if m.get("stale_days"):
         flag += f" [stale {m['stale_days']}d - verify before relying on this]"
+    if m.get("newer_on_server"):
+        flag += " [a newer version is on the server: `fornixdb recall --hosted`]"
     if m.get("neg_feedback"):
         flag += " [downweighted by earlier feedback]"
     if m.get("source") in AUTO_CAPTURE_SOURCES:
@@ -385,6 +388,8 @@ def _line(m: dict, reader: str | None = None) -> str:
 
 class FornixMCP:
     inboxes = None                # a server sets this: () -> AuthStore.inboxes()
+    origin: dict | None = None    # ...and this: {via, client_id, client}, who writes
+    introduced_only = None        # ...and this: () -> are only introduced senders delivered
     writer: str | None = None     # class defaults: some callers build the
     source: str = "mcp"           # object without __init__ (token accounting)
 
@@ -486,7 +491,7 @@ class FornixMCP:
                                   name=None if old else title or None,
                                   topics=[str(t) for t in (topics or []) if str(t).strip()],
                                   project=eff_project, source=self.source,
-                                  writer=self.writer)
+                                  writer=self.writer, _in_txn=self._origin_txn(topics))
         self._session_writes.append(new_id)
         if old:
             self.store.supersede(old["id"], new_id)
@@ -515,15 +520,49 @@ class FornixMCP:
                 f"under its title to supersede; if RELATED, link {new_id} {sug['id']}.")
         return out
 
+    def _origin_txn(self, topics):
+        """On a server: writes the memory's origin record in its own transaction."""
+        if not self.origin:
+            return None
+        from ..origin import CALL, record
+        return lambda conn, mid: record(conn, mid, topics=topics, call=CALL.get(),
+                                        **self.origin)
+
+    def _held(self, box: dict) -> str | None:
+        """Why the note being saved does not reach this inbox, or None."""
+        from ..origin import CALL, DELIVERS
+        c = CALL.get() or {}
+        if not self.origin:
+            return None
+        if self.origin["via"] not in DELIVERS:
+            return ("this connection uses a computer's token. An assistant needs its own: "
+                    "`server token create --assistant`, or the sign-in page")
+        hold = c.get("hold")
+        if hold == "claimed" and c.get("claimed_id") != box.get("client_id"):
+            return (f"this was saved by a session on {c['claimed_by']}, and inboxes don't "
+                    "take other computers' notes")
+        if hold == "conflict":
+            return (f"it carries {c['sender']}'s pass but was saved by a session on "
+                    f"{c['claimed_by']}")
+        if hold == "unintroduced":
+            return ("the pass was not recognized (ended, unused too long, or given to "
+                    "another login), so the server's owner has to introduce you again"
+                    if c.get("bad_pass") else
+                    "this server delivers only notes from senders its owner introduced")
+        return None
+
     def _delivery_notes(self, topics) -> list[str]:
         """On a server: which computers' inboxes a new memory's topics reach.
-        A mistyped topic or an unaccepted writer would otherwise fail silently."""
+        A mistyped topic or a note that is held would otherwise fail silently."""
         boxes = self.inboxes() if self.inboxes else []
         out = []
         for t in dict.fromkeys(str(t).strip().lower() for t in (topics or [])):
             mine = [b for b in boxes if t in b["topics"]]
             for b in mine:
-                if self._accepted(b):
+                why = self._held(b)
+                if why:
+                    out.append(f"saved, but NOT delivered to {b['name']}: {why}")
+                elif self._accepted(b):
                     out.append(f"'{t}' delivers this to {b['name']} at its next sync")
                 else:
                     out.append(f"NOT delivered to {b['name']}: its inbox takes '{t}' only "
@@ -549,7 +588,11 @@ class FornixMCP:
                     + ("" if self._accepted(b) else
                        f" (takes notes only from {', '.join(b['from'])}; you are "
                        f"'{self.writer}')")
-                    for b in boxes))
+                    for b in boxes)
+                + ("\nOnly notes from senders this server's owner introduced are delivered; "
+                   "others are saved and stay on the server."
+                   if self.introduced_only and self.introduced_only()
+                   and (self.origin or {}).get("via") != "assistant" else ""))
 
     def remember(self, title: str, content: str, kind: str = "semantic",
                  project: str | None = None, topics: list | None = None) -> str:
@@ -566,6 +609,10 @@ class FornixMCP:
                        source=self.source, writer=self.writer)
         except ValueError as e:
             return f"not set: {e}"
+        note = self._origin_txn(None)
+        if note:
+            with self.store.write_txn() as conn:
+                note(conn, r["id"])
         extra = (" — and I'll repeat it every few minutes until they respond"
                  if urgent else "")
         return f"Reminder #{r['id']} set — I'll surface it at {r['due']}{extra}: {what}"
@@ -973,7 +1020,8 @@ class FornixMCP:
                 "protocolVersion": msg.get("params", {}).get(
                     "protocolVersion", PROTOCOL_VERSION),
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "fornixdb", "version": __version__},
+                "serverInfo": {"name": "fornixdb", "version": __version__,
+                               "icons": ICONS},
                 "instructions": INSTRUCTIONS,
             })
         if method == "ping":

@@ -72,6 +72,8 @@ def _fmt_gist_line(m: dict) -> str:
     flag = " [superseded]" if m.get("superseded_time") else ""
     if m.get("stale_days"):  # old, never reinforced — verify before trusting
         flag += f" [stale {m['stale_days']}d]"
+    if m.get("newer_on_server"):
+        flag += " [a newer version is on the server: recall --hosted]"
     if m.get("neg_feedback"):  # marked irrelevant for a query like this one
         flag += " [downweighted]"
     if m.get("source") in AUTO_CAPTURE_SOURCES:  # machine-ingested, unreviewed
@@ -641,6 +643,10 @@ def main(argv: list[str] | None = None) -> int:
     stc.add_argument("--name", required=True, help="client name, stamped on its writes")
     stc.add_argument("--scope", default="memory.read memory.write",
                      help="space-separated: memory.read memory.write owner-admin")
+    stc.add_argument("--assistant", action="store_true",
+                     help="the token is for an AI assistant (a local model, an agent, a "
+                          "script), not for a computer: its notes reach the computers' "
+                          "inboxes, and it can't sync a store")
     stc.add_argument("--out", metavar="FILE",
                      help="write the token to FILE (owner-only, must not exist) "
                           "and print nothing secret")
@@ -651,6 +657,18 @@ def main(argv: list[str] | None = None) -> int:
     ssub.add_parser("clients", help="list clients: name, kind, last seen, calls")
     sr = ssub.add_parser("revoke", help="cut a client off now (its tokens stop working)")
     sr.add_argument("client", help="client id or name")
+    sin = ssub.add_parser("introduce", help="make a one-time code (10 minutes) that "
+                                            "introduces an assistant, e.g. \"Web Assistant\", as "
+                                            "a sender of notes; give it to that assistant")
+    sin.add_argument("name")
+    ssn = ssub.add_parser("senders", help="who was introduced, and whether only their "
+                                          "notes are delivered")
+    ssn.add_argument("--end", metavar="NAME", help="stop a sender now")
+    sng = ssn.add_mutually_exclusive_group()
+    sng.add_argument("--introduced-only", action="store_true",
+                     help="deliver notes only from assistants you introduced")
+    sng.add_argument("--accept-any", action="store_true",
+                     help="deliver notes from every connected assistant (the default)")
     ssub.add_parser("lock", help="refuse every token until unlock")
     ssub.add_parser("unlock", help="accept tokens again")
     ssub.add_parser("status", help="public URL, lock state, client count, login holds")
@@ -1105,8 +1123,14 @@ def _server_cmd(args) -> int:
             if out is not None and out.exists():
                 print(f"token: {out} already exists; pick a new file", file=sys.stderr)
                 return 1
-            cid, tok = auth.create_static(args.name, args.scope)
-            print(f"client {cid} ({args.name}), scope: {args.scope}")
+            try:
+                cid, tok = auth.create_static(args.name, args.scope,
+                                              assistant=args.assistant)
+            except ValueError as e:
+                print(f"token: {e}", file=sys.stderr)
+                return 1
+            print(f"client {cid} ({args.name}), scope: {args.scope}"
+                  + (", an assistant's token" if args.assistant else ""))
             if out is not None:
                 # created owner-only;
                 # the token is never printed, so it can't reach a transcript
@@ -1143,7 +1167,7 @@ def _server_cmd(args) -> int:
                 state = ("revoked " + when(c["revoked"]) if c["revoked"]
                          else "approved" if c["approved"] else "registered, not approved")
                 print(f"{c['client_id']:<28} {c['display_name'] or c['client_name'] or '-':<20} "
-                      f"{c['kind']:<6} {state:<26} last {when(c['last_seen'])} "
+                      f"{'assistant' if c['assistant'] else c['kind']:<9} {state:<26} last {when(c['last_seen'])} "
                       f"{c['last_ip'] or ''} calls {c['calls']}")
         elif sc == "revoke":
             c = auth.find_client(args.client)
@@ -1153,6 +1177,45 @@ def _server_cmd(args) -> int:
             auth.revoke_client(c["client_id"])
             print(f"revoked {c['client_id']} ({c['display_name'] or c['client_name']}); "
                   "its tokens stop working now")
+        elif sc == "introduce":
+            try:
+                code = auth.introduce(args.name)
+            except ValueError as e:
+                print(f"introduce: {e}", file=sys.stderr)
+                return 1
+            print(f"code for {args.name.strip()}: {code}")
+            print("Works once, for 10 minutes. Send the assistant this, in its own chat:")
+            print(f"  Use the FornixDB introduce tool with the code {code}")
+            if not auth.introduced_only():
+                print("Notes are delivered from every connected assistant. To deliver them only "
+                      "from those you introduced: `server senders --introduced-only`")
+        elif sc == "senders":
+            def when(t):
+                return datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M") if t else "-"
+            if args.end:
+                n = auth.end_sender(args.end)
+                print(f"ended {args.end}" if n else f"no active sender {args.end!r}")
+                return 0 if n else 1
+            if args.accept_any or args.introduced_only:
+                auth.set_introduced_only(args.introduced_only)
+            print("notes are delivered from: " + (
+                "senders you introduced, only" if auth.introduced_only() else
+                "every connected assistant, unless a computer reports the save as its own"))
+            if args.introduced_only and not any(r["state"] == "active" for r in auth.senders()):
+                print("  nobody is introduced yet: `server introduce NAME`")
+            own = [c["display_name"] for c in auth.clients()
+                   if c["assistant"] and not c["revoked"]]
+            if own:
+                print("and from assistants with their own token: " + ", ".join(own)
+                      + "  (`server revoke NAME` stops one)")
+            for r in auth.senders():
+                print(f"{r['name']:<20} {r['state']:<9} introduced {when(r['created'])}  "
+                      f"last used {when(r['last_used'])}  notes {r['notes']}")
+                if r["conflicts"]:
+                    print(f"  WARNING: {r['conflicts']} note(s) held: a computer's session used "
+                          f"this sender's pass, last {when(r['last_conflict'])}. If that wasn't "
+                          f"expected: `server senders --end \"{r['name']}\"` and introduce it "
+                          "again")
         elif sc in ("lock", "unlock"):
             auth.set_locked(sc == "lock")
             print("locked: every token is refused" if sc == "lock" else "unlocked")
@@ -1232,6 +1295,10 @@ _SYNC_MODE_TEXT = {
             "(`recall --hosted` asks the server)",
     "both": "two-way: every memory on the server is copied here too",
 }
+
+
+_OLD_ORIGINS = ("this server is older than checked inboxes: no new notes, and no "
+                "replacements written elsewhere, come here until it is upgraded")
 
 
 def _inbox_text(box: dict | None, auto: bool) -> str:
@@ -1362,6 +1429,8 @@ def _sync_cmd(args, store) -> int:
         print(f"  {_SYNC_MODE_TEXT[st['mode']]}")
         if st["mode"] == "push":
             print(f"  {_inbox_text(st['inbox'], st['auto_inbox'])}")
+        if st["old_origins"]:
+            print(f"  {_OLD_ORIGINS}")
         print(f"  last sync:  {st['last'] or 'never'}")
         print(f"  waiting to send: {st['pending']} memor{'y' if st['pending'] == 1 else 'ies'}")
         if st["last_error"]:
@@ -1400,6 +1469,8 @@ def _sync_cmd(args, store) -> int:
         elif rep["old_inbox"]:
             print("  note: this server is older than inboxes, so nothing can be "
                   "fetched for this one until it is upgraded", file=sys.stderr)
+        elif rep["old_origins"]:
+            print(f"  note: {_OLD_ORIGINS}", file=sys.stderr)
     return 0
 
 

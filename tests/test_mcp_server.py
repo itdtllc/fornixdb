@@ -1,7 +1,9 @@
 """MCP adapter: protocol handling + a real stdio round-trip."""
 
+import base64
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -41,6 +43,16 @@ class TestProtocol(unittest.TestCase):
                                 protocolVersion="2025-06-18"))["result"]
         self.assertEqual(r["protocolVersion"], "2025-06-18")  # echoes the client
         self.assertEqual(r["serverInfo"]["name"], "fornixdb")
+        # Claude drops an icon that isn't inline, is over 10 KB or 64-128 px,
+        # or that takes serverInfo past about 16,000 characters.
+        icon = r["serverInfo"]["icons"][0]
+        head, data = icon["src"].split(",", 1)
+        self.assertEqual(head, "data:image/png;base64")
+        png = base64.b64decode(data, validate=True)
+        self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(struct.unpack(">II", png[16:24]), (128, 128))
+        self.assertLess(len(png), 10_000)
+        self.assertLess(len(json.dumps(r["serverInfo"])), 16_000)
         self.assertIn("recall_timeline", r["instructions"])
         tools = self.srv.handle(req(2, "tools/list"))["result"]["tools"]
         names = {t["name"] for t in tools}

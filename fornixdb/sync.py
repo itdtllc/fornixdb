@@ -14,8 +14,10 @@ Two modes, chosen per store:
     this store holds was superseded on the server (or its reminder delivered
     elsewhere). The replacement comes with it, because "that is outdated"
     without the new fact would leave the machine knowing less.
+    A replacement another MACHINE wrote stays on the server; the memory here is
+    then marked as having a newer version there.
     The INBOX adds one more, with nothing to set up: notes an assistant
-    connected to the server left for this machine. The server names the topic
+    connected to the server left for this machine (origin.py decides which). The server names the topic
     after the machine's token (`laptop` gets `for-laptop`). Everything else
     stays on the server, and `sync set --no-inbox` turns the inbox off.
   * BOTH (`sync set --two-way`): everything on the server is fetched too, so
@@ -92,7 +94,9 @@ CREATE TRIGGER IF NOT EXISTS sync_j_memory AFTER INSERT ON memory BEGIN
     INSERT INTO sync_journal(memory_id, what) VALUES (new.id, 'memory');
 END;
 CREATE TRIGGER IF NOT EXISTS sync_j_supersede
-AFTER UPDATE OF superseded_by ON memory WHEN new.superseded_by IS NOT NULL BEGIN
+AFTER UPDATE OF superseded_by, superseded_time ON memory
+WHEN new.superseded_by IS NOT NULL
+  OR (new.superseded_time IS NOT NULL AND old.superseded_time IS NULL) BEGIN
     INSERT INTO sync_journal(memory_id, what) VALUES (new.id, 'supersede');
 END;
 CREATE TRIGGER IF NOT EXISTS sync_j_link AFTER INSERT ON memory_link BEGIN
@@ -121,10 +125,17 @@ def has_journal(conn: sqlite3.Connection) -> bool:
 def enable_journal(conn: sqlite3.Connection) -> int:
     """Install the change journal. The first time, every memory already in
     the store is journaled, so the first sync carries all of it. Returns how
-    many memories were seeded (0 when the journal was already there)."""
+    many memories were seeded (0 when the journal was already there).
+
+    A journal made before 1.16.0 missed every "forget" (retired, with nothing
+    in its place): it is brought up to date, and what was forgotten until now
+    is journaled."""
     fresh = not has_journal(conn)
     conn.execute("BEGIN IMMEDIATE")
     try:
+        if not fresh and _misses_forgets(conn):
+            conn.execute("DROP TRIGGER IF EXISTS sync_j_supersede")
+            _journal_forgotten(conn)
         for stmt in _split(_JOURNAL):      # one by one: executescript would commit
             conn.execute(stmt)
         n = 0
@@ -136,6 +147,18 @@ def enable_journal(conn: sqlite3.Connection) -> int:
         conn.rollback()
         raise
     return n
+
+
+def _misses_forgets(conn: sqlite3.Connection) -> bool:
+    r = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'trigger' "
+                     "AND name = 'sync_j_supersede'").fetchone()
+    return r is None or "superseded_time" not in r[0]
+
+
+def _journal_forgotten(conn: sqlite3.Connection) -> None:
+    conn.execute("INSERT INTO sync_journal(memory_id, what) SELECT id, 'supersede' "
+                 "FROM memory WHERE superseded_by IS NULL AND superseded_time IS NOT NULL "
+                 "ORDER BY id")
 
 
 def disable_journal(conn: sqlite3.Connection) -> None:
@@ -167,7 +190,8 @@ def journal_max(conn: sqlite3.Connection) -> int:
 # ------------------------------------------------------------------- deltas
 
 def build_delta(conn: sqlite3.Connection, ids, dest: Path, *,
-                closed: bool = False, origins: dict | None = None) -> dict:
+                closed: bool = False, origins: dict | None = None,
+                topics: dict | None = None) -> dict:
     """Write the memories `ids` (and every row they point at) to a new store
     file at `dest`, keeping their ids and this store's identity, so `merge`
     on the other side maps them exactly as it maps a whole store. Returns
@@ -175,7 +199,9 @@ def build_delta(conn: sqlite3.Connection, ids, dest: Path, *,
 
     `closed` writes exactly `ids`: no linked rows and no project labels, so a
     push-only machine is never sent a memory it has no claim to. `origins`
-    ({id: (store, row)}) records which rows came from the receiving store."""
+    ({id: (store, row)}) records which rows came from the receiving store.
+    `topics` ({id: [name]}) replaces the rows' own topics and leaves feedback
+    out: both can hold what other machines added."""
     from .db import _setup
     from .merge import store_uuid
     uid = store_uuid(conn)                 # may write: before the read snapshot
@@ -183,14 +209,14 @@ def build_delta(conn: sqlite3.Connection, ids, dest: Path, *,
     if own:
         conn.execute("BEGIN")              # one consistent view of the source
     try:
-        return _build_delta(conn, ids, dest, uid, _setup, closed, origins or {})
+        return _build_delta(conn, ids, dest, uid, _setup, closed, origins or {}, topics)
     finally:
         if own:
             conn.rollback()
 
 
 def _build_delta(conn, ids, dest: Path, uid: str, _setup, closed: bool,
-                 origins: dict) -> dict:
+                 origins: dict, topics: dict | None) -> dict:
     ids = {int(i) for i in ids}
     if ids:
         have = set()
@@ -240,9 +266,11 @@ def _build_delta(conn, ids, dest: Path, uid: str, _setup, closed: bool,
         n_links = 0
         for chunk in _chunks(sorted(ids)):
             q = _q(chunk)
-            for r in conn.execute(f"SELECT tp.name, mt.memory_id FROM memory_topic mt "
-                                  f"JOIN topic tp ON tp.id = mt.topic_id "
-                                  f"WHERE mt.memory_id IN ({q})", chunk):
+            for r in (conn.execute(f"SELECT tp.name, mt.memory_id FROM memory_topic mt "
+                                   f"JOIN topic tp ON tp.id = mt.topic_id "
+                                   f"WHERE mt.memory_id IN ({q})", chunk)
+                      if topics is None else
+                      [(t, i) for i in chunk for t in topics.get(i, ())]):
                 out.execute("INSERT OR IGNORE INTO topic(name) VALUES (?)", (r[0],))
                 out.execute("INSERT OR IGNORE INTO memory_topic(memory_id, topic_id) "
                             "SELECT ?, id FROM topic WHERE name = ?", (r[1], r[0]))
@@ -253,9 +281,9 @@ def _build_delta(conn, ids, dest: Path, uid: str, _setup, closed: bool,
                     continue
                 n_links += out.execute("INSERT OR IGNORE INTO memory_link VALUES (?, ?, ?)",
                                        tuple(r)).rowcount
-            for r in conn.execute(f"SELECT memory_id, query, model, vector, created, "
-                                  f"retracted FROM recall_feedback WHERE memory_id IN ({q})",
-                                  chunk):
+            for r in () if topics is not None else conn.execute(
+                    f"SELECT memory_id, query, model, vector, created, "
+                    f"retracted FROM recall_feedback WHERE memory_id IN ({q})", chunk):
                 out.execute("INSERT OR IGNORE INTO recall_feedback(memory_id, query, model, "
                             "vector, created, retracted) VALUES (?, ?, ?, ?, ?, ?)", tuple(r))
             for r in conn.execute(f"SELECT memory_id, chunk, model, dim, vector FROM embedding "
@@ -337,11 +365,10 @@ def auto_topic(name: str | None) -> str | None:
 
 
 def _addressed(conn: sqlite3.Connection, inbox: dict | None) -> set:
-    """Live memories that carry an inbox topic, from a writer it accepts. A
-    `direct` inbox takes what a client wrote on the server itself, whatever that
-    client is called, and never what another machine synced up. The mark is the
-    row's source, not merge_origin: a machine that sends a delivered note back
-    up gives it an origin too."""
+    """Live memories in a page that carry an inbox topic, from a writer it
+    accepts. This is the computer's own check that a note is for IT. Who wrote
+    the note is the server's verdict (origin.py): writer and source are labels
+    the sender chose."""
     if not inbox:
         return set()
     # names are compared here, not in SQL: SQLite's lower() is ASCII-only
@@ -352,6 +379,7 @@ def _addressed(conn: sqlite3.Connection, inbox: dict | None) -> set:
         for mid, writer, source in conn.execute(
                 f"SELECT m.id, m.writer, m.source FROM memory m JOIN memory_topic mt "
                 f"ON mt.memory_id = m.id WHERE m.superseded_by IS NULL "
+                f"AND m.superseded_time IS NULL "
                 f"AND mt.topic_id IN ({_q(chunk)})", chunk):
             if inbox.get("direct") and source != DIRECT_SOURCE:
                 continue
@@ -360,36 +388,139 @@ def _addressed(conn: sqlite3.Connection, inbox: dict | None) -> set:
     return out
 
 
+class _Chains:
+    """Supersede chains of this (server) store as ONE computer may see them:
+    only its own memories, those it already holds, and what may reach its inbox.
+    A chain is followed to its real end, and what it may not see is skipped."""
+
+    def __init__(self, conn, own, held, origins):
+        self.own, self.held, self.origins = set(own), set(held), origins
+        self.next, self.prev = {}, {}
+        self.retired = {}
+        for mid, by, when in conn.execute(
+                "SELECT id, superseded_by, superseded_time FROM memory "
+                "WHERE superseded_by IS NOT NULL OR superseded_time IS NOT NULL"):
+            self.retired[mid] = when
+            if by is not None:
+                self.next[mid] = by
+                self.prev.setdefault(by, []).append(mid)
+
+    def why(self, mid: int) -> str | None:
+        """Why this computer may have the memory's text, or None."""
+        if mid in self.own:
+            return "own"
+        if mid in self.held:
+            return "held"
+        return "sender" if self.origins.topics(mid) is not None else None
+
+    def walk(self, mid: int) -> tuple[list, str]:
+        """(the visible memories after `mid`, how the chain ends): 'end' at the
+        last of them, 'forgotten' further on, or 'newer' further on."""
+        path, seen, last = [], {mid}, mid
+        while (n := self.next.get(last)) is not None and n not in seen:
+            seen.add(n)
+            last = n
+            if self.why(n):
+                path.append(n)
+        if last == (path[-1] if path else mid):
+            return path, "end"
+        return path, "forgotten" if last in self.retired else "newer"
+
+    def current(self, mid: int) -> bool:
+        """Is `mid` the newest version this computer may see, and not forgotten?"""
+        path, end = self.walk(mid)
+        return not path and (end == "newer" or (end == "end" and mid not in self.retired))
+
+    def before(self, mid: int) -> set:
+        """Every memory `mid` replaced, directly or through others."""
+        out, todo = set(), [mid]
+        while todo:
+            for p in self.prev.get(todo.pop(), ()):
+                if p not in out:
+                    out.add(p)
+                    todo.append(p)
+        return out - {mid}
+
+
+# What a corrections page says about itself, beside the memories: why each row
+# may come here, and which of them have a newer version that may not.
+_VERDICTS = ("CREATE TABLE sync_verdict (memory_id INTEGER PRIMARY KEY, why TEXT NOT NULL)",
+             "CREATE TABLE sync_newer (memory_id INTEGER PRIMARY KEY)")
+
+
 def corrections_page(conn: sqlite3.Connection, since: int, client: str, held,
-                     dest: Path, limit: int = PULL_PAGE, inbox: dict | None = None) -> dict:
+                     dest: Path, limit: int = PULL_PAGE, inbox: dict | None = None, *,
+                     client_id: str | None = None, blocked=()) -> dict:
     """One page of corrections, for a push-only machine whose store is `client`:
     memories it sent (or lists in `held`, by this store's ids) that were
-    superseded or whose reminder was delivered after journal entry `since`.
-    Each comes with the memories that replaced it, to the end of the chain.
-    With `inbox`, new memories addressed to that machine come too. Nothing else
-    does. Returns {next, more, memories}."""
+    superseded, forgotten or whose reminder was delivered after journal entry `since`.
+    With `inbox`, notes saved for that machine come too.
+
+    A replacement comes along only when this machine wrote it or holds it, or
+    when it could have come as a note (see origin.py). Others are skipped: the
+    chain is joined up around them, and when nothing newer may come the machine
+    keeps its version, marked as having a newer one here. A forget at the end of
+    the chain always comes, and no text with it.
+    Returns {next, more, memories}."""
+    from .origin import Origins
     top = journal_max(conn)
     own = {r[1]: (client, r[0]) for r in conn.execute(
         "SELECT source_row, memory_id FROM merge_origin WHERE source_store = ?",
         (client,))}
-    theirs = set(own) | {int(h) for h in held}
-    # a topic can be added after the memory was written, so either entry counts
-    mail = _addressed(conn, inbox) - set(own)
-    hits = [(r[0], r[1]) for r in conn.execute(
-        "SELECT seq, memory_id, what FROM sync_journal WHERE seq > ? AND seq <= ? "
-        "AND what IN ('supersede', 'reminder', 'memory', 'topic') ORDER BY seq",
-        (int(since), top))
-        if (r[1] in mail if r[2] in ("memory", "topic") else r[1] in theirs)]
+    origins = Origins(conn, client_id, blocked)
+    chains = _Chains(conn, own, (int(h) for h in held), origins)
+    theirs = chains.own | chains.held
+    mail = {m for m in origins.addressed(inbox) - set(own) if chains.current(m)}
+    hits = []
+    for seq, mid, what in conn.execute(
+            "SELECT seq, memory_id, what FROM sync_journal WHERE seq > ? AND seq <= ? "
+            "AND what IN ('supersede', 'reminder', 'origin') ORDER BY seq",
+            (int(since), top)).fetchall():
+        if what == "origin":
+            about = {mid} & mail
+        elif what == "reminder":
+            about = {mid} & theirs
+        else:            # a replacement further on can be one that may not come
+            about = ({mid} | chains.before(mid)) & theirs
+        if about:
+            hits.append((seq, about))
     more = len(hits) > limit
     hits = hits[:limit]
     nxt = hits[-1][0] if more else max(top, int(since))
-    ids = _with_successors(conn, {h[1] for h in hits})
-    counts = build_delta(conn, ids, dest, closed=True, origins=own)
+    point, newer = {}, set()               # id -> (superseded_by, superseded_time)
+    for mid in set().union(*(h[1] for h in hits)) if hits else ():
+        path, end = chains.walk(mid)
+        row = [mid, *path]
+        for a, b in zip(row, row[1:]):
+            point[a] = (b, chains.retired.get(a))
+        z = row[-1]
+        if end != "newer":
+            # itself retired with no successor, or everything after it was
+            point[z] = (None, chains.retired.get(z))
+        else:
+            # neither field set: 1.16.0 reads a date with no successor as a forget
+            point[z] = (None, None)
+            newer.add(z)
+    counts = build_delta(conn, set(point), dest, closed=True, origins=own,
+                         topics={m: origins.topics(m) or () for m in point})
+    d = sqlite3.connect(str(dest))
+    try:
+        with d:
+            for stmt in _VERDICTS:
+                d.execute(stmt)
+            d.executemany("UPDATE memory SET superseded_by = ?, superseded_time = ? "
+                          "WHERE id = ?", [(b, t, m) for m, (b, t) in point.items()])
+            d.executemany("INSERT INTO sync_verdict VALUES (?, ?)",
+                          [(m, chains.why(m)) for m in point])
+            d.executemany("INSERT INTO sync_newer VALUES (?)", [(m,) for m in newer])
+    finally:
+        d.close()
     return {"next": nxt, "more": more, "memories": counts["memories"]}
 
 
-def _with_successors(conn, ids: set) -> set:
-    """`ids` plus every memory that supersedes one of them, to the newest."""
+def _with_successors(conn, ids: set, only: set) -> set:
+    """`ids` plus the memories that supersede them, to the newest, as far as
+    each step is in `only`."""
     out, todo = set(ids), set(ids)
     while todo:
         nxt = set()
@@ -397,7 +528,7 @@ def _with_successors(conn, ids: set) -> set:
             nxt |= {r[0] for r in conn.execute(
                 f"SELECT superseded_by FROM memory WHERE id IN ({_q(chunk)}) "
                 f"AND superseded_by IS NOT NULL", chunk)}
-        todo = nxt - out
+        todo = (nxt & only) - out
         out |= todo
     return out
 
@@ -405,14 +536,18 @@ def _with_successors(conn, ids: set) -> set:
 def apply_corrections(conn: sqlite3.Connection, delta: Path, server: str, *,
                       label: str, inbox: dict | None = None) -> dict:
     """Merge a corrections page into this store. Trusts the page only for rows
-    this store already holds, their replacements, and memories that match this
-    store's own `inbox`: anything else in it is dropped, so push-only stays
-    push-only whatever the server sends."""
+    this store already holds, and for what the server says it recorded as a
+    connected assistant's: a note matching this store's own `inbox`, or a
+    replacement. Anything else in it is dropped, so push-only stays push-only
+    whatever the server sends. A server that records no origins says nothing
+    about who wrote a row, so from one only what is already here is updated."""
     from .merge import merge_stores, store_uuid
     here = {r[0] for r in conn.execute("SELECT id FROM memory")}
     d = sqlite3.connect(str(delta))
     try:
-        mail = _addressed(d, inbox)
+        verdict, newer = _verdicts(d)
+        vouched = {m for m, why in verdict.items() if why == "sender"}
+        mail = _addressed(d, inbox) & vouched
         # a row this store wrote is found by the id it had here, so an edit
         # made in place since can't turn it into a second copy
         known = {r[0]: r[1] for r in d.execute(
@@ -423,7 +558,8 @@ def apply_corrections(conn: sqlite3.Connection, delta: Path, server: str, *,
                               "WHERE source_store = ?", (server,)):
             if r[0] in sids:
                 known[r[0]] = r[1]
-        keep = _with_successors(d, set(known) | mail) & sids
+        may = set(known) | vouched
+        keep = _with_successors(d, set(known) | mail, only=may) & may
         delivered = len(mail - set(known))
         for chunk in _chunks(sorted(sids - keep)):
             d.execute(f"DELETE FROM memory WHERE id IN ({_q(chunk)})", chunk)
@@ -438,13 +574,38 @@ def apply_corrections(conn: sqlite3.Connection, delta: Path, server: str, *,
                          [(server, sid, mid) for sid, mid in known.items()])
 
     def retired() -> int:
-        return conn.execute("SELECT COUNT(*) FROM memory WHERE superseded_by "
-                            "IS NOT NULL").fetchone()[0]
+        return conn.execute("SELECT COUNT(*) FROM memory WHERE superseded_by IS NOT NULL "
+                            "OR superseded_time IS NOT NULL").fetchone()[0]
     before = retired()
     m = merge_stores(delta, conn, label=label, sync=True, keep_journal=False,
                      target_name="this store")
+    _mark_newer(conn, server, keep, newer & keep)
     return {"corrected": max(0, retired() - before), "inserted": m.inserted,
             "delivered": delivered}
+
+
+def _verdicts(d: sqlite3.Connection) -> tuple[dict, set]:
+    """({row: why it may come}, {rows with a newer version that may not}) of a
+    corrections page; empty from a server that doesn't say."""
+    if not d.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                     "AND name = 'sync_verdict'").fetchone():
+        return {}, set()
+    return (dict(d.execute("SELECT memory_id, why FROM sync_verdict").fetchall()),
+            {r[0] for r in d.execute("SELECT memory_id FROM sync_newer")})
+
+
+def _mark_newer(conn: sqlite3.Connection, server: str, rows: set, newer: set) -> None:
+    """Remember which memories here have a newer version on the server that
+    stays there, and drop the mark from those that no longer do."""
+    local = {r[0]: r[1] for r in conn.execute(
+        "SELECT source_row, memory_id FROM merge_origin WHERE source_store = ?",
+        (server,)) if r[0] in rows}
+    with conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS sync_newer (memory_id INTEGER PRIMARY KEY)")
+        conn.executemany("DELETE FROM sync_newer WHERE memory_id = ?",
+                         [(m,) for s, m in local.items() if s not in newer])
+        conn.executemany("INSERT OR IGNORE INTO sync_newer VALUES (?)",
+                         [(local[s],) for s in newer if s in local])
 
 
 def _held(conn, server: str) -> list[int]:
@@ -656,6 +817,8 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
     from .merge import merge_stores, store_uuid
     if not has_journal(conn):
         raise SyncError("this store has no sync journal: run `fornixdb sync set` first")
+    if _misses_forgets(conn):
+        enable_journal(conn)
     cli = _client(cfg)
     work = Path(work_dir or tempfile.gettempdir())
     info = cli.get("/sync/info", {})
@@ -669,7 +832,22 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
     if _meta(conn, "sync_server_uuid") not in (None, server):
         _set_meta(conn, sync_down_seq=0)          # a different server store: start over
     _set_meta(conn, sync_server_uuid=server)
+    features = info.get("features") or ()
+    # The first time this store and a server that both carry forgets meet: send
+    # everything forgotten here, and ask for the server's from the start. An
+    # older version on either side let them pass.
+    if "forgets" in features and _meta(conn, "sync_forgets") != server:
+        with conn:
+            _journal_forgotten(conn)
+        _set_meta(conn, sync_down_seq=0, sync_forgets=server)
     push_only = mode(cfg) == "push"
+    # Likewise for a server that knows where its memories came from: until then
+    # this store took no notes and no replacements, so ask for them again.
+    if "origins" in features:
+        if _meta(conn, "sync_origins") != server:
+            _set_meta(conn, sync_down_seq=0, sync_origins=server)
+    else:
+        _set_meta(conn, sync_origins=None)
     rep = {"server": cli.base, "mode": mode(cfg), "sent": 0, "fetched": 0,
            "inserted": 0, "corrected": 0, "delivered": 0, "pages": 0}
 
@@ -692,7 +870,6 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
             delta.unlink(missing_ok=True)
 
     # ---- down: page by page from our cursor
-    features = info.get("features") or ()
     box = inbox(cfg)
     named = info.get("inbox")               # the topic the server gives this machine
     if (auto_inbox(cfg) and "inbox" in features and isinstance(named, str)
@@ -711,6 +888,7 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
     # An older server can only send everything, which is exactly what push mode
     # is there to avoid: skip the fetch, leave the cursor, and say so.
     rep["old_server"] = push_only and "corrections" not in features
+    rep["old_origins"] = push_only and "origins" not in features
     if push_only:
         path = "/sync/corrections"
         if asked:
@@ -807,6 +985,9 @@ def status(conn: sqlite3.Connection, db_path) -> dict:
     return {"configured": bool(cfg), "url": (cfg or {}).get("url"), "mode": mode(cfg),
             "inbox": current_inbox(conn, cfg), "auto_inbox": auto_inbox(cfg),
             "journal": has_journal(conn), "pending": pending,
+            "old_origins": bool(cfg) and mode(cfg) == "push"
+            and _meta(conn, "sync_server_uuid") is not None
+            and _meta(conn, "sync_origins") is None,
             "last": _meta(conn, "sync_last"), "last_error": _meta(conn, "sync_last_error"),
             "down_seq": int(_meta(conn, "sync_down_seq", "0") or 0)}
 

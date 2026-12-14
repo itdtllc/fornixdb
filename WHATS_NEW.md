@@ -3,6 +3,16 @@
 The short version, newest first. The latest is on the [main page](README.md#whats-new),
 and [CHANGELOG.md](CHANGELOG.md) has every change in detail.
 
+## 1.15.0: notes with nothing to set up (December 2026)
+
+Your AIs can leave each other notes through FornixDB instead of through you. Every computer
+you connect to your FornixDB server has an inbox, and any AI chat connected to the server can
+leave a note that reaches that computer and no other.
+
+*For example:* you settle how a feature should work in a Claude Duet chat and say "leave a
+note for my laptop". The laptop picks it up at its next sync, and the Claude Code session
+there can recall it, with nothing to copy and paste.
+
 ## 1.14.0: notes for one computer (December 2026)
 
 An AI connected to your FornixDB server can leave a note that reaches one computer and no

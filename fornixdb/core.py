@@ -1220,8 +1220,11 @@ class MemoryStore:
                         r["neg_feedback"] = True
                 rows.sort(key=lambda r: r.get("score", 0.0), reverse=True)
         now = datetime.now()
+        newer = self._newer_on_server()
         for r in rows:
             r["stale_days"] = self.stale_days(r, now)
+            if r["id"] in newer:
+                r["newer_on_server"] = True
             # Set on EVERY path — keyword-only, hybrid and exact-name alike — so
             # the field means "measured, and this is the answer" wherever a row
             # comes from. A field that exists on only some paths reads as 0 on
@@ -1543,6 +1546,17 @@ class MemoryStore:
             -days / half.get(kind, 120.0))
         return max(floor.get(kind, 0.1), decayed)
 
+    def _newer_on_server(self) -> set:
+        """Live memories here whose newer version, written on another machine,
+        stayed on the server this store syncs with (see sync.py). Only a store
+        that syncs has the table."""
+        try:
+            return {r[0] for r in self.conn.execute(
+                "SELECT n.memory_id FROM sync_newer n JOIN memory m ON m.id = n.memory_id "
+                "WHERE m.superseded_time IS NULL")}
+        except sqlite3.OperationalError:
+            return set()
+
     def stale_days(self, row: dict, now: datetime | None = None) -> int | None:
         """Days since this memory was last reinforced (or stored), when that
         age exceeds the kind's decay half-life — the "verify before trusting"
@@ -1705,6 +1719,10 @@ class MemoryStore:
                   ) ORDER BY event_time ASC"""
         params.append(limit)
         rows = [dict(r) for r in self.conn.execute(sql, params)]
+        newer = self._newer_on_server()
+        for r in rows:
+            if r["id"] in newer:
+                r["newer_on_server"] = True
         # a timeline sweep LISTS rows, it doesn't engage with them — an
         # impression, not a use (engagement = show / mark_helpful / referenced)
         self.record_surfaced([r["id"] for r in rows])
@@ -1737,6 +1755,8 @@ class MemoryStore:
                 (mem["id"], mem["id"]))
         ]
         mem["stale_days"] = self.stale_days(mem)
+        if mem["id"] in self._newer_on_server():
+            mem["newer_on_server"] = True
         if reinforce:
             self._mark_recalled([mem["id"]], reinforce=True)
         return mem

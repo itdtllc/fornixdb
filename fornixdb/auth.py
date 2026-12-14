@@ -61,6 +61,13 @@ LOGIN_FAIL_KEEP = 7 * 86400       # failed-login history kept for `server logins
 LOGIN_FAIL_MAX_ROWS = 100_000
 DEVICE_TTL = 180 * 86400          # known-device cookie, rolling on each use
 DEVICE_COOKIE = "fornixdb_device"
+CLAIM_TTL = 3600                  # a computer's report of a save: an hour (the session may
+                                  # be waiting for the owner to allow the call), one use
+CLAIM_MAX = 500                   # reports one computer can have waiting
+INTRO_TTL = 600                   # introduction codes: 10 minutes, single use
+SENDER_IDLE = 30 * 86400          # an introduced sender lapses after this long unused
+PASS_PREFIX = "fdbp_"             # an introduced sender's pass: recognisable, so a note that
+                                  # quotes one can be refused
 
 SCOPES = ("memory.read", "memory.write", "owner-admin")
 DEFAULT_SCOPE = "memory.read memory.write"
@@ -146,6 +153,40 @@ CREATE TABLE IF NOT EXISTS device (
     last_ip     TEXT,
     revoked     REAL
 );
+-- "a session on this computer is about to save this": a fingerprint, no text
+CREATE TABLE IF NOT EXISTS claim (
+    id          INTEGER PRIMARY KEY,
+    fingerprint TEXT NOT NULL,
+    client_id   TEXT NOT NULL,
+    session     TEXT,
+    created     REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_claim_fp ON claim(fingerprint);
+CREATE TABLE IF NOT EXISTS introduction (
+    code_hash TEXT PRIMARY KEY,
+    name      TEXT NOT NULL,
+    expires   REAL NOT NULL,
+    used      REAL
+);
+-- tokens the owner made for an AI assistant, not for a computer (create_static)
+CREATE TABLE IF NOT EXISTS assistant (
+    client_id TEXT PRIMARY KEY,
+    created   REAL NOT NULL
+);
+-- who the owner introduced: the login alone can't tell one app from another
+CREATE TABLE IF NOT EXISTS sender (
+    sender_id     TEXT PRIMARY KEY,
+    name          TEXT NOT NULL,
+    client_id     TEXT NOT NULL,       -- the login it was introduced on
+    pass_hash     TEXT NOT NULL UNIQUE,
+    created       REAL NOT NULL,
+    last_used     REAL NOT NULL,
+    notes         INTEGER NOT NULL DEFAULT 0,
+    conflicts     INTEGER NOT NULL DEFAULT 0,  -- its pass, on a save a computer claimed
+    last_conflict REAL,
+    ended         REAL,
+    ended_why     TEXT                 -- owner | replaced
+);
 """
 
 
@@ -166,6 +207,7 @@ class Principal:
     name: str            # writer identity
     scope: frozenset
     kind: str
+    assistant: bool = False     # a token made for an AI assistant, not for a computer
 
 
 def _h(token: str) -> str:
@@ -614,7 +656,8 @@ class AuthStore:
 
     def clients(self) -> list[dict]:
         return [dict(r) for r in self.conn.execute(
-            "SELECT * FROM client ORDER BY created")]
+            "SELECT c.*, EXISTS (SELECT 1 FROM assistant a WHERE a.client_id = c.client_id) "
+            "AS assistant FROM client c ORDER BY c.created")]
 
     def note_inbox(self, client_id: str, store: str, box: dict | None) -> None:
         """Remember the inbox a store just synced with, or that it has none."""
@@ -629,8 +672,10 @@ class AuthStore:
                           (client_id, store))
 
     def inboxes(self) -> list[dict]:
-        """[{name, topics, from, seen}] of every client that still has access."""
+        """[{name, client_id, topics, from, seen}] of every client that still has
+        access."""
         return [{"name": r["display_name"] or r["client_name"] or r["client_id"],
+                 "client_id": r["client_id"],
                  "seen": r["seen"], **json.loads(r["box"])}
                 for r in self.conn.execute(
                     "SELECT i.box, i.seen, c.client_id, c.client_name, c.display_name "
@@ -824,9 +869,14 @@ class AuthStore:
                                   (_now(), row["token_hash"]))
 
     # ---- static tokens
-    def create_static(self, name: str, scope: str = DEFAULT_SCOPE) -> tuple[str, str]:
+    def create_static(self, name: str, scope: str = DEFAULT_SCOPE, *,
+                      assistant: bool = False) -> tuple[str, str]:
         """A hand-configured client and its long-lived bearer token. Returns
-        (client_id, token); the token is shown once and stored only hashed."""
+        (client_id, token); the token is shown once and stored only hashed.
+
+        `assistant`: the token is an AI assistant's own. Its notes reach the
+        computers' inboxes with no introduction, because the token says who it
+        is; in return it can't sync a store or report saves as a computer does."""
         name = name.strip()[:60]
         if not name:
             raise ValueError("a static client needs a name")
@@ -834,6 +884,10 @@ class AuthStore:
             raise ValueError(f"the name {name!r} is already in use")
         if not set(scope.split()) <= set(SCOPES):
             raise ValueError(f"scope must be drawn from {' '.join(SCOPES)}")
+        if assistant and ("owner-admin" in scope.split()
+                          or "memory.write" not in scope.split()):
+            raise ValueError("an assistant's token needs memory.write and can't have "
+                             "owner-admin")
         cid = "s_" + secrets.token_urlsafe(12)
         tok = "fdb_" + secrets.token_urlsafe(32)
         now = _now()
@@ -846,6 +900,9 @@ class AuthStore:
                 "INSERT INTO token(token_hash, kind, client_id, grant_id, scope, created, "
                 "expires) VALUES (?, 'access', ?, ?, ?, ?, NULL)",
                 (_h(tok), cid, "static:" + cid, scope, now))
+            if assistant:
+                self.conn.execute("INSERT INTO assistant(client_id, created) VALUES (?, ?)",
+                                  (cid, now))
         return cid, tok
 
     # ---- resource-server side
@@ -853,7 +910,8 @@ class AuthStore:
         if self.locked():
             raise AuthError("invalid_token", "server is locked by its owner")
         row = self.conn.execute(
-            "SELECT t.*, c.display_name, c.kind AS ckind, c.revoked AS crevoked "
+            "SELECT t.*, c.display_name, c.kind AS ckind, c.revoked AS crevoked, "
+            "EXISTS (SELECT 1 FROM assistant a WHERE a.client_id = t.client_id) AS assistant "
             "FROM token t JOIN client c ON c.client_id = t.client_id "
             "WHERE t.token_hash = ? AND t.kind = 'access'", (_h(bearer),)).fetchone()
         now = _now()
@@ -865,4 +923,122 @@ class AuthStore:
                               "calls = calls + 1 WHERE client_id = ?",
                               (now, ip, row["client_id"]))
         return Principal(row["client_id"], row["display_name"] or row["client_id"],
-                         frozenset(row["scope"].split()), row["ckind"])
+                         frozenset(row["scope"].split()), row["ckind"],
+                         bool(row["assistant"]))
+
+    # ---- saves that computers report
+    def add_claim(self, client_id: str, fingerprint: str, session: str | None) -> None:
+        now = _now()
+        with self.conn as c:
+            c.execute("DELETE FROM claim WHERE created < ?", (now - CLAIM_TTL,))
+            c.execute("INSERT INTO claim(fingerprint, client_id, session, created) "
+                      "VALUES (?, ?, ?, ?)", (fingerprint, client_id, session, now))
+            c.execute("DELETE FROM claim WHERE client_id = ? AND id NOT IN (SELECT id FROM "
+                      "claim WHERE client_id = ? ORDER BY id DESC LIMIT ?)",
+                      (client_id, client_id, CLAIM_MAX))
+
+    def take_claim(self, fingerprint: str) -> dict | None:
+        """The computer that reported this save, if one did. Uses the report up."""
+        with self.conn as c:
+            c.execute("BEGIN IMMEDIATE")
+            r = c.execute(
+                "SELECT k.id, k.client_id, k.session, c.display_name FROM claim k "
+                "JOIN client c ON c.client_id = k.client_id WHERE k.fingerprint = ? "
+                "AND k.created >= ? AND c.revoked IS NULL ORDER BY k.id LIMIT 1",
+                (fingerprint, _now() - CLAIM_TTL)).fetchone()
+            if r is None:
+                return None
+            c.execute("DELETE FROM claim WHERE id = ?", (r["id"],))
+        return {"claimed_id": r["client_id"], "claimed_session": r["session"],
+                "claimed_by": r["display_name"] or r["client_id"]}
+
+    # ---- senders the owner introduces
+    def introduce(self, name: str) -> str:
+        """A one-time code that makes whoever redeems it the sender `name`."""
+        name = (name or "").strip()[:60]
+        if not name:
+            raise ValueError("an introduction needs a name")
+        # no look-alike characters: a person may have to type it
+        raw = "".join(secrets.choice("ABCDEFGHJKMNPQRSTUVWXYZ23456789") for _ in range(12))
+        now = _now()
+        with self.conn as c:
+            c.execute("DELETE FROM introduction WHERE name = ? OR expires < ?", (name, now))
+            c.execute("INSERT INTO introduction(code_hash, name, expires) VALUES (?, ?, ?)",
+                      (_h(raw), name, now + INTRO_TTL))
+        return "-".join(raw[i:i + 4] for i in (0, 4, 8))
+
+    def redeem(self, code: str, client_id: str) -> dict:
+        """Turn a code into a sender and its pass. A new introduction under the
+        same name replaces the old one. Whether ONLY introduced senders' notes
+        are delivered is the owner's own switch (`set_introduced_only`): a code
+        being used never changes it."""
+        raw = "".join(ch for ch in str(code).upper() if ch.isalnum())
+        now, pw = _now(), PASS_PREFIX + secrets.token_urlsafe(24)
+        with self.conn as c:
+            c.execute("BEGIN IMMEDIATE")
+            r = c.execute("SELECT name FROM introduction WHERE code_hash = ? "
+                          "AND used IS NULL AND expires >= ?", (_h(raw), now)).fetchone()
+            if r is None:
+                raise AuthError("access_denied", "unknown, used or expired code")
+            c.execute("UPDATE introduction SET used = ? WHERE code_hash = ?", (now, _h(raw)))
+            c.execute("UPDATE sender SET ended = ?, ended_why = 'replaced' "
+                      "WHERE name = ? AND ended IS NULL", (now, r["name"]))
+            c.execute("INSERT INTO sender(sender_id, name, client_id, pass_hash, created, "
+                      "last_used) VALUES (?, ?, ?, ?, ?, ?)",
+                      ("p_" + secrets.token_urlsafe(9), r["name"], client_id, _h(pw), now, now))
+        return {"name": r["name"], "pass": pw}
+
+    def check_pass(self, value, client_id: str) -> dict | None:
+        """The sender a pass belongs to, on the login it was given to. None for
+        one that is unknown, ended, or unused for SENDER_IDLE."""
+        if not isinstance(value, str) or not value:
+            return None
+        now = _now()
+        r = self.conn.execute(
+            "SELECT sender_id, name FROM sender WHERE pass_hash = ? AND client_id = ? "
+            "AND ended IS NULL AND last_used >= ?",
+            (_h(value.strip()), client_id, now - SENDER_IDLE)).fetchone()
+        return {"sender_id": r["sender_id"], "sender": r["name"]} if r else None
+
+    def note_sender(self, sender_id: str, *, conflict: bool) -> None:
+        """A save carried this sender's pass. One that a computer also claimed is
+        counted, and doesn't keep the pass alive."""
+        with self.conn as c:
+            if conflict:
+                c.execute("UPDATE sender SET conflicts = conflicts + 1, last_conflict = ? "
+                          "WHERE sender_id = ?", (_now(), sender_id))
+            else:
+                c.execute("UPDATE sender SET notes = notes + 1, last_used = ? "
+                          "WHERE sender_id = ?", (_now(), sender_id))
+
+    def introduced_only(self) -> bool:
+        """Off unless the owner turned it on, and it stays on when a sender
+        lapses: an expired pass must not open the inboxes to everyone."""
+        return self.get("introduced_only") == "1"
+
+    def set_introduced_only(self, on: bool) -> None:
+        self.set("introduced_only", "1" if on else "0")
+
+    def senders(self) -> list[dict]:
+        now = _now()
+        return [{**dict(r), "state": ("ended" if r["ended_why"] == "owner" else "replaced")
+                 if r["ended"] else
+                 "lapsed" if r["last_used"] < now - SENDER_IDLE else "active"}
+                for r in self.conn.execute(
+                    "SELECT sender_id, name, client_id, created, last_used, notes, conflicts, "
+                    "last_conflict, ended, ended_why FROM sender ORDER BY created")]
+
+    def end_sender(self, ref: str) -> int:
+        """Stop a sender (by name or id) now. Its undelivered notes stop too."""
+        with self.conn as c:
+            return c.execute("UPDATE sender SET ended = ?, ended_why = 'owner' WHERE "
+                             "(name = ? OR sender_id = ?) AND ended IS NULL",
+                             (_now(), ref, ref)).rowcount
+
+    def blocked_senders(self) -> set:
+        """Whose undelivered notes no longer go out: senders the owner ended, and
+        assistants whose token was revoked. Ids of the two never collide (p_, s_)."""
+        return {r[0] for r in self.conn.execute(
+            "SELECT sender_id FROM sender WHERE ended_why = 'owner' UNION "
+            "SELECT a.client_id FROM assistant a JOIN client c ON c.client_id = a.client_id "
+            "WHERE c.revoked IS NOT NULL")}

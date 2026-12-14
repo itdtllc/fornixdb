@@ -6,6 +6,7 @@ without ever storing a memory twice. A store that never syncs is untouched."""
 import contextlib
 import io
 import os
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -25,6 +26,16 @@ from fornixdb.core import MemoryStore
 def gists(store, live_only=False):
     q = "SELECT gist FROM memory" + (" WHERE superseded_by IS NULL" if live_only else "")
     return sorted(r[0] for r in store.conn.execute(q))
+
+
+def vouch(page, *ids):
+    """Mark rows of a page as recorded by the server as an assistant's."""
+    d = sqlite3.connect(str(page))
+    with d:
+        d.execute("CREATE TABLE sync_verdict (memory_id INTEGER PRIMARY KEY, why TEXT)")
+        d.execute("CREATE TABLE sync_newer (memory_id INTEGER PRIMARY KEY)")
+        d.executemany("INSERT INTO sync_verdict VALUES (?, 'sender')", [(i,) for i in ids])
+    d.close()
 
 
 class SyncCase(unittest.TestCase):
@@ -82,6 +93,16 @@ class SyncCase(unittest.TestCase):
 
     def server(self):
         return MemoryStore(db_path=self.server_db)
+
+    def web(self, name="Web Assistant"):
+        """An assistant connected through the owner's login page."""
+        return self.hub.mcp_for(Principal(
+            "c-" + name, name, frozenset({"memory.read", "memory.write"}), "oauth"))
+
+    def said(self, content, topics=(), name="Web Assistant", title=""):
+        """Save through a connector; the new memory's id on the server."""
+        out = self.web(name).remember(title, content, topics=list(topics))
+        return int(re.match(r"stored #(\d+)", out).group(1))
 
 
 class TestLocalOnlyIsUntouched(SyncCase):
@@ -255,9 +276,9 @@ class TestPushOnly(SyncCase):
             other = s.store("an unrelated note elsewhere")
             mid = self.server_id("the meeting is on Tuesday")
             # two steps, so the replacement was itself replaced before the sync
-            w = s.store("the meeting moved to Wednesday")
+            w = self.said("the meeting moved to Wednesday")
             s.supersede(mid, w)
-            t = s.store("the meeting moved to Thursday")
+            t = self.said("the meeting moved to Thursday")
             s.supersede(w, t)
             s.link(t, other, "relates")
         r = self.sync("laptop")
@@ -273,7 +294,7 @@ class TestPushOnly(SyncCase):
         self.assertEqual(self.sync("laptop")["corrected"], 0)
         # a later change to the replacement, a row this machine never wrote
         with self.server() as s:
-            f = s.store("the meeting is cancelled")
+            f = self.said("the meeting is cancelled")
             s.supersede(self.server_id("the meeting moved to Thursday"), f)
         self.sync("laptop")
         self.assertEqual(gists(a, live_only=True), ["the meeting is cancelled"])
@@ -285,7 +306,7 @@ class TestPushOnly(SyncCase):
         a.conn.execute("UPDATE memory SET gist = 'the port is 80 (http)' WHERE id = ?", (old,))
         a.conn.commit()
         with self.server() as s:
-            n = s.store("the port is 443")
+            n = self.said("the port is 443")
             s.supersede(self.server_id("the port is 80"), n)
         self.sync("laptop")
         self.assertEqual(gists(a), ["the port is 443", "the port is 80 (http)"])
@@ -306,7 +327,7 @@ class TestPushOnly(SyncCase):
         self.sync("laptop")
         with self.server() as s:
             for i in range(5):
-                s.supersede(self.server_id(f"old {i}"), s.store(f"new {i}"))
+                s.supersede(self.server_id(f"old {i}"), self.said(f"new {i}"))
         real, sy.PULL_PAGE = sy.PULL_PAGE, 2
         try:
             r = self.sync("laptop")
@@ -339,7 +360,7 @@ class TestPushOnly(SyncCase):
         # two-way -> push: what it has stays, and is still corrected; nothing new
         self.assertTrue(sy.set_mode(b._db_path, b.conn, "push"))
         with self.server() as s:
-            s.supersede(self.server_id("laptop fact"), s.store("laptop fact, revised"))
+            s.supersede(self.server_id("laptop fact"), self.said("laptop fact, revised"))
             s.store("new elsewhere")
         self.sync("desktop")
         self.assertEqual(gists(b), ["laptop fact", "laptop fact, revised"])
@@ -388,6 +409,156 @@ class TestPushOnly(SyncCase):
         self.assertEqual(gists(a), ["from elsewhere"])
 
 
+class ForgetCase(SyncCase):
+    def live(self, store):
+        return sorted(r[0] for r in store.conn.execute(
+            "SELECT gist FROM memory WHERE superseded_time IS NULL"))
+
+    def row(self, store, gist):
+        return store.conn.execute("SELECT id FROM memory WHERE gist = ?", (gist,)).fetchone()[0]
+
+    def old_journal(self, store):
+        """The journal as 1.15.0 made it: blind to a forget."""
+        with store.conn:
+            store.conn.execute("DROP TRIGGER sync_j_supersede")
+            store.conn.execute(
+                "CREATE TRIGGER sync_j_supersede AFTER UPDATE OF superseded_by ON memory "
+                "WHEN new.superseded_by IS NOT NULL BEGIN INSERT INTO "
+                "sync_journal(memory_id, what) VALUES (new.id, 'supersede'); END")
+
+
+class TestForgetPushOnly(ForgetCase):
+    """Retired with nothing in its place: it has to travel like a correction."""
+    MODE = "push"
+
+    def test_forgotten_on_the_machine_is_forgotten_on_the_server(self):
+        a = self.machine("laptop")
+        mid = a.store("the old address")
+        a.store("keep me")
+        self.sync("laptop")
+        a.tombstone(mid)
+        self.assertEqual(self.sync("laptop")["sent"], 1)
+        with self.server() as s:
+            self.assertEqual(self.live(s), ["keep me"])
+            self.assertEqual(len(gists(s)), 2)                # kept, only retired
+        self.assertEqual(self.sync("laptop")["corrected"], 0)  # no echo
+        self.assertEqual(sy.status(a.conn, a._db_path)["pending"], 0)
+
+    def test_forgotten_on_the_server_is_forgotten_on_the_machine(self):
+        a = self.machine("laptop")
+        a.store("the old address")
+        a.store("keep me")
+        self.sync("laptop")
+        with self.server() as s:
+            s.tombstone(self.row(s, "the old address"))
+            s.tombstone(s.store("never was on the laptop"))
+        self.assertEqual(self.sync("laptop")["corrected"], 1)
+        self.assertEqual(self.live(a), ["keep me"])
+        self.assertEqual(gists(a), ["keep me", "the old address"])
+        self.assertEqual(sy.status(a.conn, a._db_path)["pending"], 0)
+        self.assertEqual(self.sync("laptop")["corrected"], 0)
+
+    def test_a_note_forgotten_before_and_after_delivery(self):
+        a = self.machine("laptop")
+        with self.server() as s:
+            s.tombstone(self.said("too late", ["for-laptop"]))
+            self.said("delivered", ["for-laptop"])
+        self.assertEqual(self.sync("laptop")["delivered"], 1)
+        self.assertEqual(gists(a), ["delivered"])
+        with self.server() as s:
+            s.tombstone(self.row(s, "delivered"))
+        self.sync("laptop")
+        self.assertEqual(self.live(a), [])
+
+    def test_what_was_forgotten_before_the_upgrade_catches_up(self):
+        a = self.machine("laptop")
+        for g in ("gone here", "gone there", "keep me"):
+            a.store(g)
+        self.sync("laptop")
+        with a.conn:                                           # a 1.15.0 store
+            a.conn.execute("DELETE FROM meta WHERE key = 'sync_forgets'")
+        self.old_journal(a)
+        a.tombstone(self.row(a, "gone here"))
+        self.assertEqual(sy.status(a.conn, a._db_path)["pending"], 0)
+        with self.server() as s:
+            self.old_journal(s)
+            s.tombstone(self.row(s, "gone there"))
+            s.store("moves the cursor past it")
+        self.sync("laptop")                                    # the server isn't upgraded
+        with self.server() as s:
+            sy.enable_journal(s.conn)                          # what the server does at start
+        with a.conn:
+            a.conn.execute("DELETE FROM meta WHERE key = 'sync_forgets'")
+        self.sync("laptop")
+        self.assertEqual(self.live(a), ["keep me"])
+        with self.server() as s:
+            self.assertEqual(self.live(s), ["keep me", "moves the cursor past it"])
+        r = self.sync("laptop")
+        self.assertEqual((r["sent"], r["corrected"]), (0, 0))
+
+    def test_an_older_server_gets_them_once_it_is_upgraded(self):
+        a = self.machine("laptop")
+        mid = a.store("the old address")
+        info = self.hub.sync_info
+        self.hub.sync_info = lambda: {**info(), "features": ["corrections", "inbox"]}
+        self.sync("laptop")
+        a.tombstone(mid)
+        self.sync("laptop")
+        with self.server() as s, s.conn:                       # an old merge ignored it
+            s.conn.execute("UPDATE memory SET superseded_time = NULL")
+        self.hub.sync_info = info
+        self.sync("laptop")
+        with self.server() as s:
+            self.assertEqual(self.live(s), [])
+
+    def test_tidying_up_a_duplicate_keeps_the_other_copy(self):
+        a = self.machine("laptop")
+        when = "2026-01-02T03:04:05"
+        x, y = (a.store("same words", event_time=when) for _ in range(2))
+        self.sync("laptop")
+        with self.server() as s:
+            self.assertEqual(gists(s), ["same words"])         # one row for both
+        a.tombstone(x)
+        self.sync("laptop")
+        with self.server() as s:
+            self.assertEqual(self.live(s), ["same words"])
+        self.assertEqual(self.live(a), ["same words"])
+
+
+class TestForgetTwoWay(ForgetCase):
+    def test_it_reaches_every_machine_and_frees_the_name(self):
+        a, b = self.machine("laptop"), self.machine("desktop")
+        mid = a.store("the port is 80", name="port")
+        self.sync("laptop")
+        self.sync("desktop")
+        a.tombstone(mid)
+        a.store("the service moved to another host entirely", name="port")
+        for _ in range(2):
+            self.sync("laptop")
+            self.sync("desktop")
+        want = ["the service moved to another host entirely"]
+        with self.server() as s:
+            for st in (a, b, s):
+                self.assertEqual(self.live(st), want)
+                self.assertEqual([r[0] for r in st.conn.execute(
+                    "SELECT gist FROM memory WHERE name = 'port'")], want)
+
+    def test_forgotten_in_one_place_and_replaced_in_another(self):
+        a, b = self.machine("laptop"), self.machine("desktop")
+        a.store("the meeting is on Tuesday")
+        self.sync("laptop")
+        self.sync("desktop")
+        a.tombstone(self.row(a, "the meeting is on Tuesday"))
+        b.supersede(self.row(b, "the meeting is on Tuesday"),
+                    b.store("the meeting moved to Wednesday"))
+        for _ in range(2):
+            self.sync("laptop")
+            self.sync("desktop")
+        with self.server() as s:
+            for st in (a, b, s):
+                self.assertEqual(self.live(st), ["the meeting moved to Wednesday"])
+
+
 class TestInbox(SyncCase):
     """Push-only, plus the notes another client addressed to this machine."""
     MODE = "push"
@@ -399,8 +570,7 @@ class TestInbox(SyncCase):
                 inbox={"topics": list(topics), "from": list(writers)})
 
     def note(self, gist, topics, writer="Web Assistant", **kw):
-        with self.server() as s:
-            return s.store(gist, topics=topics, writer=writer, **kw)
+        return self.said(gist, topics, writer, kw.get("name", ""))
 
     def test_only_the_addressed_machine_gets_the_note(self):
         a, b = self.machine("laptop"), self.machine("desktop")
@@ -425,27 +595,26 @@ class TestInbox(SyncCase):
 
     def test_notes_left_before_the_inbox_was_set_arrive(self):
         a = self.machine("laptop")
-        self.note("early note", ["for-laptop"])
+        self.note("early note", ["for-mine"])
         self.sync("laptop")
         self.assertEqual(gists(a), [])
-        self.inbox("laptop", ["for-laptop"])
+        self.inbox("laptop", ["for-mine"])
         self.sync("laptop")
         self.assertEqual(gists(a), ["early note"])
 
-    def test_a_topic_added_later_and_an_updated_note(self):
+    def test_a_topic_added_later_does_not_deliver_and_an_update_does(self):
         a = self.machine("laptop")
         self.inbox("laptop", ["for-laptop"])
-        mid = self.note("v1", ["misc"], name="handoff")
+        mid = self.note("misfiled", ["misc"])
+        self.sync("laptop")
+        with self.server() as s:
+            s.tag(mid, "for-laptop")          # anyone could: only the writer's count
         self.sync("laptop")
         self.assertEqual(gists(a), [])
-        with self.server() as s:
-            s.tag(mid, "for-laptop")
+        mid = self.note("v1", ["for-laptop"], name="handoff")
         self.sync("laptop")
-        self.assertEqual(gists(a), ["v1"])
         # the update no longer names the machine, which still holds v1
-        new = self.note("v2", [])
-        with self.server() as s:
-            s.supersede(mid, new)
+        self.note("v2", [], name="handoff")
         self.sync("laptop")
         self.assertEqual(gists(a, live_only=True), ["v2"])
         self.assertEqual(a.show("handoff")["gist"], "v2")
@@ -473,6 +642,7 @@ class TestInbox(SyncCase):
         with self.server() as s:
             page = self.d / "page.db"
             sy.build_delta(s.conn, [1, 2, 3], page)
+            vouch(page, 1, 2, 3)
             uid = store_uuid(s.conn)
         r = sy.apply_corrections(a.conn, page, uid, label="server", inbox=sy.clean_inbox(
             {"topics": ["for-laptop"], "from": ["Web Assistant"]}))
@@ -502,14 +672,9 @@ class TestInbox(SyncCase):
         self.assertEqual(sy.inbox(sy.load(a._db_path)), box)
         self.assertIn("for-laptop", sy.hosted_hint(a.conn))
 
-    def as_client(self, name):
-        cid, _ = self.auth.create_static(name)
-        return self.hub.mcp_for(Principal(
-            cid, name, frozenset({"memory.read", "memory.write"}), "static"))
-
     def test_a_client_can_list_the_inboxes_and_is_told_where_a_note_goes(self):
         a = self.machine("laptop")
-        web, other = self.as_client("Web Assistant"), self.as_client("Other App")
+        web, other = self.web("Web Assistant"), self.web("Other App")
         self.assertNotIn("inboxes", web.startup_context())
         self.assertEqual(web.remember("t0", "x", topics=["for-laptop"]).count("\n"), 0)
         self.inbox("laptop", ["for-laptop"], ["Web Assistant"])
@@ -550,7 +715,7 @@ class TestInbox(SyncCase):
         self.assertEqual(sy.inbox(sy.load(a._db_path)),
                          {"topics": ["for-mine"], "from": ["web assistant"]})
         self.note("by hand", ["for-mine"])
-        self.note("automatic", ["for-laptop"], source=sy.DIRECT_SOURCE)
+        self.note("automatic", ["for-laptop"])
         self.sync("laptop")
         self.assertEqual(gists(a), ["by hand"])
 
@@ -653,6 +818,14 @@ class TestAutomaticInbox(SyncCase):
             page = self.d / "page.db"
             sy.build_delta(s.conn, [1, 2], page)
             uid = store_uuid(s.conn)
+        # a server that doesn't say who wrote what: nothing is taken
+        sy.apply_corrections(a.conn, page, uid, label="server", inbox=sy.clean_inbox(
+            {"topics": ["for-laptop"], "direct": True}))
+        self.assertEqual(gists(a), [])
+        page.unlink()
+        with self.server() as s:
+            sy.build_delta(s.conn, [1, 2], page)
+        vouch(page, 1)
         sy.apply_corrections(a.conn, page, uid, label="server", inbox=sy.clean_inbox(
             {"topics": ["for-laptop"], "direct": True}))
         self.assertEqual(gists(a), ["wanted"])

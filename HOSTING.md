@@ -126,9 +126,11 @@ fornixdb sync
 - **The first sync** sends everything this store holds. Other machines'
   memories are not copied down, so this machine's recall stays about its own
   work.
-- **Corrections come back.** When a memory this store holds is superseded on
-  the server, by a web client or another machine, the next sync retires it here
-  and brings the memory that replaced it.
+- **Corrections come back.** When one of your assistants supersedes a memory this
+  store holds, the next sync retires it here and brings the memory that replaced
+  it. When another machine does, this store keeps its version, marked as having a
+  newer one on the server. A memory forgotten in one place is
+  forgotten in the others that hold it too (server and machine both need 1.17.0).
 - **`fornixdb recall --hosted "..."`** asks the server's store, which holds
   everyone's memories. `timeline`, `show` and `lineage` take `--hosted` too.
   `brief` and the MCP startup context end with one line saying so, so an AI
@@ -141,8 +143,9 @@ fornixdb sync
   the machine's next sync, and updating it under the same title updates it there
   too. For several machines, use each one's topic.
 
-  Only notes a client writes on the server itself are delivered. What another
-  machine synced up never is, whatever its topics. `fornixdb sync status` shows
+  Only an assistant's notes are delivered: one connected through your sign-in
+  page (section 5), or one with its own token (section 6). What another machine
+  wrote never is, whatever its topics. `fornixdb sync status` shows
   this machine's topic, and `fornixdb sync set --no-inbox` turns the inbox off
   (`--inbox` turns it back on). Server and machine both need 1.15.0.
   An inbox set by hand in 1.14.0 (`--inbox TOPIC`, `--inbox-from NAME`) keeps
@@ -197,13 +200,54 @@ only if you revoke it, or reset the login with `server init`. The claude.ai
 callbacks are allowed by default. For another vendor, add its redirect URI
 with `server redirects --add URL`.
 
-## 6. A hand-configured MCP client
+**Any assistant you connect can leave notes for your machines.** That is the
+default, and there is nothing to set up.
+
+**Allow only certain assistants (optional).** Every app you connect from one
+account can look the same to your server: your assistant, another chat, a coding
+session. To tell one apart, introduce it, then switch the others off:
 
 ```bash
-fornixdb --db /srv/fornixdb/fornix.db server token create --name my-agent --out my-agent.token
+fornixdb --db /srv/fornixdb/fornix.db server introduce "My Assistant"
+fornixdb --db /srv/fornixdb/fornix.db server senders --introduced-only
+```
+
+The first command prints a code that works once, for 10 minutes. Give it to the
+assistant in its own chat, and it gets a pass that it sends with its notes. After
+the second, notes without a pass are saved but not delivered to any machine.
+
+- **The assistant has to keep the pass,** for example in its standing
+  instructions. If its chats start over and it has nowhere to keep one, stay with
+  the default. Anything that can read the pass and use the same connector can
+  send notes under its name.
+- **The pass stops working** after 30 days without use, or if you connect the
+  app again. Introduce the assistant again then.
+- **`server senders`** lists who you introduced. `--end NAME` stops one, and
+  `--accept-any` goes back to the default.
+
+**Report a coding session's saves (optional).** If Claude Code on a machine can
+use the same connector, the hook described in
+`fornixdb/adapters/claude_code_report.py` tells your server which saves are its
+own, so they aren't taken for your assistant's. It sends a fingerprint, never
+the text.
+
+## 6. An AI with its own token
+
+For an assistant that can't use a sign-in page: a local model, an agent you
+wrote, a script, or any MCP client you configure by hand.
+
+```bash
+fornixdb --db /srv/fornixdb/fornix.db server token create --name my-agent --assistant --out my-agent.token
 claude mcp add --transport http fornixdb https://memory.example.com/mcp \
   --header "Authorization: Bearer $(cat my-agent.token)"
 ```
+
+`--assistant` says the token belongs to an AI and not to a machine. The notes it
+saves with the MCP tools reach your machines' inboxes, as in section 4, and it
+needs no introduction because the token says who it is. It can't be used to sync
+a machine. `server revoke my-agent` cuts it off, and its undelivered notes stop too.
+Without `--assistant`, the client can save and recall, but its notes stay on the
+server.
 
 Scopes are `memory.read`, `memory.write` (the default for both) and
 `owner-admin`. `owner-admin` is needed only for `fornixdb push`, which moves
@@ -216,6 +260,7 @@ a whole store into the server, and for `dream`.
 | `server status` | public URL, lock state, clients, login holds |
 | `server clients` | every client: name, kind, last seen, calls |
 | `server revoke NAME-or-ID` | cut a client off now |
+| `server introduce NAME` / `server senders` | let one assistant leave notes / see who may |
 | `server lock` / `server unlock` | refuse every token / accept them again |
 | `server logins` / `server logins --clear` | wrong-login holds and refusals / lift them |
 | `server devices` / `server devices --revoke ID\|all` | browsers you've signed in from |

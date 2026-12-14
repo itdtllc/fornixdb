@@ -391,6 +391,8 @@ def row_line(m: dict) -> str:
         flag += f" [by {m['writer']}]"
     if m.get("stale_days"):
         flag += f" [stale {m['stale_days']}d]"
+    if m.get("newer_on_server"):
+        flag += " [newer version on the server]"
     sid = f"{m['_store']}:{m['id']}" if m.get("_store") else m["id"]
     gist = (m.get("gist") or "")[:MAX_GIST]
     return (f"#{sid} {(m.get('event_time') or '')[:10]} "

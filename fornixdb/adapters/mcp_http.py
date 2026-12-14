@@ -30,6 +30,9 @@ Endpoints
   POST   /sync/corrections                     push-only sync: what changed on
                                                memories the caller holds, and
                                                new ones left for its inbox
+  POST   /report                               a computer says one of its sessions is
+                                               about to save through a connector
+                                               (a fingerprint, never the text)
   POST   /sync/push/start|chunk|commit         send a machine's changes (merged
                                                like an import; see sync.py)
   GET    /healthz                              "ok" — no version, no counts
@@ -82,6 +85,19 @@ READ_TOOLS = frozenset({"recall_memory", "recall_timeline", "show_memory",
                         "list_memories", "recent_writes", "memory_usage",
                         "memory_value", "startup_context"})
 ADMIN_TOOLS = frozenset({"dream"})
+# Offered to connector logins only (see Hub.introduce): the owner's introduction.
+INTRODUCE_TOOL = {
+    "name": "introduce",
+    "description": "Redeem the one-time code the memory server's owner gave you in this "
+                   "conversation. Returns a pass that marks your notes as yours: send it "
+                   "as `pass` with remember / remember_many, and never write it into a "
+                   "memory. Only when the owner gave YOU a code, or a pass in your standing "
+                   "instructions (then don't redeem anything, just send the pass).",
+    "inputSchema": {"type": "object", "properties": {"code": {"type": "string"}},
+                    "required": ["code"]}}
+PASS_PARAM = {"type": "string", "description": "Only if the server's owner introduced you: "
+                                               "the pass `introduce` returned."}
+PASSED_TOOLS = frozenset({"remember", "remember_many"})
 # Everything else (remember, supersede, forget_memory, …) needs memory.write.
 
 
@@ -166,7 +182,7 @@ class Hub:
         self._log_lock = threading.Lock()
         self._mcp: dict = {}
         self._mcp_lock = threading.Lock()
-        self.sessions: dict = {}           # sid -> [client_id, last_seen]
+        self.sessions: dict = {}           # sid -> [client_id, last_seen, app]
         self._sess_lock = threading.Lock()
         self.import_dir = auth.path.with_name("imports")
         self._import_lock = threading.Lock()
@@ -177,10 +193,12 @@ class Hub:
         # change journal so each machine can fetch what changed since it last
         # looked (seeded with every memory the first time).
         from ..db import connect
+        from ..origin import ensure
         from ..sync import enable_journal
         c = connect(db_path)
         try:
             enable_journal(c)
+            ensure(c)                      # where each memory came from, as seen here
         finally:
             c.close()
 
@@ -191,16 +209,17 @@ class Hub:
         try:
             return {"store_uuid": store_uuid(c),
                     "label": urlsplit(self.auth.public_url).hostname or "server",
-                    "features": ["corrections", "inbox"]}
+                    "features": ["corrections", "inbox", "forgets", "origins"]}
         finally:
             c.close()
 
     def sync_page(self, since: int, limit: int, *, client: str | None = None,
-                  held=(), inbox: dict | None = None) -> tuple[bytes, dict]:
+                  held=(), inbox: dict | None = None,
+                  client_id: str | None = None) -> tuple[bytes, dict]:
         """One page of the server's changes after journal entry `since`, as a
         store file (bytes), plus {next, more, memories}. With `client` (a store
         identity): only corrections to what that store holds, and new memories
-        that match its `inbox`."""
+        that match its `inbox`. `client_id` is the login that asks."""
         import tempfile
         from ..db import connect
         from ..sync import PULL_PAGE, corrections_page, server_page
@@ -212,7 +231,9 @@ class Hub:
         dest.unlink()
         try:
             out = (server_page(c, since, dest, limit) if client is None else
-                   corrections_page(c, since, client, held, dest, limit, inbox))
+                   corrections_page(c, since, client, held, dest, limit, inbox,
+                                    client_id=client_id,
+                                    blocked=self.auth.blocked_senders()))
             return dest.read_bytes(), out
         finally:
             c.close()
@@ -227,8 +248,56 @@ class Hub:
                 m = FornixMCP(self.db_path, shared=self.shared, writer=p.name,
                               source=DIRECT_SOURCE)
                 m.inboxes = self.auth.inboxes
+                m.introduced_only = self.auth.introduced_only
+                # a computer's own token never counts as a connected assistant
+                m.origin = {"via": "connector" if p.kind == "oauth" else
+                            "assistant" if p.assistant else "token",
+                            "client_id": p.client_id, "client": p.name}
                 self._mcp[p.client_id] = m
             return m
+
+    def evidence(self, p: Principal, tool: str, args: dict) -> dict:
+        """What is known about who makes this save, besides the login: a
+        computer's report of it, and the sender whose pass it carries. Takes
+        `pass` out of `args` (nothing past this point ever sees it) and uses the
+        report up."""
+        given = args.pop("pass", None) if tool in PASSED_TOOLS else None
+        out: dict = {}
+        if p.kind != "oauth" and not p.assistant:
+            return out
+        from ..origin import fingerprint
+        claim = self.auth.take_claim(fingerprint(tool, args))
+        if p.assistant:          # its token says who it is; only a computer's report
+            return {**claim, "hold": "claimed"} if claim else out          # counts against it
+        sender = self.auth.check_pass(given, p.client_id) if given else None
+        out.update(claim or {})
+        out.update(sender or {})
+        if given and not sender:
+            out["bad_pass"] = True
+        if claim:
+            out["hold"] = "conflict" if sender else "claimed"
+        elif not sender and self.auth.introduced_only():
+            out["hold"] = "unintroduced"
+        if sender:
+            self.auth.note_sender(sender["sender_id"], conflict=bool(claim))
+        return out
+
+    def introduce(self, p: Principal, args: dict) -> tuple[str, bool]:
+        """The `introduce` tool. Returns (text, is_error)."""
+        from ..origin import fingerprint
+        claim = self.auth.take_claim(fingerprint("introduce", args))
+        if claim:
+            return (f"refused: a session on {claim['claimed_by']} sent this code. A "
+                    "computer's sessions can't be introduced; the code still works for "
+                    "the assistant it was meant for, until it expires.", True)
+        try:
+            r = self.auth.redeem(args.get("code", ""), p.client_id)
+        except AuthError as e:
+            return f"refused: {e.description}", True
+        return (f"You are introduced as {r['name']}. Your pass: {r['pass']}\n"
+                "Send it as `pass` with every remember / remember_many that should reach a "
+                "computer. Never write it into a memory, a note or a file. If your chats start "
+                "over, the owner can keep it in your standing instructions. It stops working after 30 days without use.", False)
 
     def close(self) -> None:
         """Release every store connection the request threads opened (one set
@@ -243,7 +312,12 @@ class Hub:
                 except Exception:
                     pass
 
-    def new_session(self, client_id: str) -> str:
+    def session_app(self, sid: str | None) -> str | None:
+        with self._sess_lock:
+            s = self.sessions.get(sid)
+            return s[2] if s else None
+
+    def new_session(self, client_id: str, app: str | None = None) -> str:
         sid = secrets.token_urlsafe(24)
         now = time.time()
         with self._sess_lock:
@@ -251,7 +325,7 @@ class Hub:
                 for k in sorted(self.sessions, key=lambda k: self.sessions[k][1])[
                         :len(self.sessions) - MAX_SESSIONS + 1]:
                     del self.sessions[k]
-            self.sessions[sid] = [client_id, now]
+            self.sessions[sid] = [client_id, now, app]
         return sid
 
     def touch_session(self, sid: str, client_id: str) -> bool:
@@ -403,6 +477,32 @@ class Hub:
                     _restrict_to_owner(self.log_path)
             except OSError:
                 pass
+
+
+def _short(v, n: int = 80) -> str | None:
+    """A value a client chose, fit for one log field."""
+    if not isinstance(v, str):
+        return None
+    return "".join(ch for ch in v if ch.isprintable())[:n].strip() or None
+
+
+def _names(d) -> list[str]:
+    """The key NAMES of an object, never its values."""
+    return sorted(_short(k, 60) or "?" for k in d)[:20] if isinstance(d, dict) else []
+
+
+def conn_tag(sid: str | None) -> str | None:
+    """A short stand-in for an MCP session id, to see in the log which calls
+    share a connection without logging the id itself."""
+    import hashlib
+    return hashlib.sha256(sid.encode()).hexdigest()[:10] if sid else None
+
+
+_PLAIN_HEADERS = frozenset({
+    "host", "accept", "accept-encoding", "accept-language", "authorization", "connection",
+    "content-length", "content-type", "user-agent", "mcp-session-id", "mcp-protocol-version",
+    "cookie", "origin", "x-forwarded-for", "x-forwarded-proto", "x-forwarded-host",
+    "x-real-ip", "cache-control"})
 
 
 # ------------------------------------------------------------------ pages
@@ -836,20 +936,42 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, out if batch else out[0], headers)
 
     def _rpc(self, p: Principal, m: dict, headers: dict) -> dict | None:
+        from ..auth import PASS_PREFIX
+        from ..origin import CALL
         method, mid = m.get("method", ""), m.get("id")
+        params = m.get("params") if isinstance(m.get("params"), dict) else {}
         self._rec["rpc"] = method
         mcp = self.hub.mcp_for(p)
+        sid = self.headers.get("Mcp-Session-Id")
+        app = self.hub.session_app(sid)
+        # Which app is calling, as far as it says: names only, no contents.
+        self._rec.update({k: v for k, v in (
+            ("app", app), ("conn", conn_tag(sid)), ("ua", _short(self.headers.get("User-Agent"))),
+            ("meta", _names(params.get("_meta"))),
+            ("hdr", sorted({h.lower() for h in self.headers} - _PLAIN_HEADERS)[:20])) if v})
+        if method == "initialize":
+            ci = params.get("clientInfo")
+            ci = ci if isinstance(ci, dict) else {}
+            app = " ".join(filter(None, (_short(ci.get("name")), _short(ci.get("version"), 30)))
+                           ) or None
+            self._rec.update(app=app, info=_names(ci), caps=_names(params.get("capabilities")))
         if method == "initialize":
             r = mcp.handle(m)
             want = (m.get("params") or {}).get("protocolVersion")
             r["result"]["protocolVersion"] = (want if want in SUPPORTED_VERSIONS
                                               else LATEST_VERSION)
-            headers["Mcp-Session-Id"] = self.hub.new_session(p.client_id)
+            headers["Mcp-Session-Id"] = new = self.hub.new_session(p.client_id, app)
+            self._rec["conn"] = conn_tag(new)
             return r
         if method == "tools/list":
             from .mcp_server import active_tools
             tools = [t for t in active_tools(mcp.store)
                      if (required_scope(t["name"]) or "-") in p.scope]
+            if p.kind == "oauth" and "memory.write" in p.scope:
+                tools = [{**t, "inputSchema": {**t["inputSchema"], "properties": {
+                              **t["inputSchema"]["properties"], "pass": PASS_PARAM}}}
+                         if t["name"] in PASSED_TOOLS else t for t in tools]
+                tools.append(INTRODUCE_TOOL)
             return {"jsonrpc": "2.0", "id": mid, "result": {"tools": tools}}
         if method == "tools/call":
             name = (m.get("params") or {}).get("name", "")
@@ -864,6 +986,29 @@ class Handler(BaseHTTPRequestHandler):
                                  f"refused: {name} needs the {need} scope, which "
                                  f"this client was not granted"}],
                     "isError": True}}
+            args = params.get("arguments")
+            args = dict(args) if isinstance(args, dict) else {}
+
+            def say(text, err=True):
+                return {"jsonrpc": "2.0", "id": mid, "result": {
+                    "content": [{"type": "text", "text": text}], "isError": err}}
+            if name == "introduce" and p.kind == "oauth":
+                return say(*self.hub.introduce(p, args))
+            # A pass belongs in its own field. Anywhere else it would be stored,
+            # or logged with a query, where others can read it.
+            if PASS_PREFIX in json.dumps({k: v for k, v in args.items()
+                                          if not (k == "pass" and name in PASSED_TOOLS)}):
+                return say("refused: the text contains a sender's pass. Nothing was saved. "
+                           "Send it only as `pass`, and leave it out of the text.")
+            from ..origin import SAVE_TOOLS
+            ev = self.hub.evidence(p, name, args) if name in SAVE_TOOLS else {}
+            if ev.get("hold"):
+                self._rec["hold"] = ev["hold"]
+            tok = CALL.set({**ev, "app": app, "conn": conn_tag(sid)})
+            try:
+                return mcp.handle({**m, "params": {**params, "arguments": args}})
+            finally:
+                CALL.reset(tok)
         return mcp.handle(m)
 
     def h_mcp_delete(self):
@@ -1003,6 +1148,28 @@ class Handler(BaseHTTPRequestHandler):
         self._hook_call(lambda store, p, d: {"client": p.name,
                                              "scope": sorted(p.scope)})
 
+    def h_report(self):
+        """A computer reports a save one of its sessions is about to make through
+        a connector. Only a computer's own token can: a connector login saying
+        "a computer did this" proves nothing."""
+        p = self._scoped("memory.write")
+        if p is None:
+            return
+        if self._limited("mcp", p.client_id):
+            return
+        d = self._json_body()
+        if d is None:
+            return
+        self._rec["hook"] = "report"
+        if p.kind != "static":
+            return self._json(403, {"error": "reports need a computer's token"})
+        fp, session = d.get("fingerprint"), d.get("session_id")
+        if not (isinstance(fp, str) and len(fp) == 64
+                and all(c in "0123456789abcdef" for c in fp)):
+            return self._json(400, {"error": "fingerprint must be 64 lowercase hex digits"})
+        self.hub.auth.add_claim(p.client_id, fp, _short(session, 100))
+        self._json(200, {"ok": True})
+
     def h_hook_session(self):
         from .claude_code_session_end import record_capture
         self._rec["hook"] = "session"
@@ -1064,6 +1231,10 @@ class Handler(BaseHTTPRequestHandler):
                        self._www_auth("insufficient_scope", "sync needs " + " ".join(need),
                                       " ".join(need)))
             return None
+        if p.assistant:
+            self._json(403, {"error": "this is an assistant's token: a computer needs its "
+                                      "own (`server token create --name NAME`)"})
+            return None
         return p
 
     # ---- local-first sync (sync.py): machines keep their own stores
@@ -1107,7 +1278,7 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(store, str) and store:
             self.hub.auth.note_inbox(p.client_id, store, inbox)   # two-way has none
         data, out = self.hub.sync_page(since, limit, client=client, held=held,
-                                       inbox=inbox)
+                                       inbox=inbox, client_id=p.client_id)
         self._rec.update(sync="corrections" if corrections else "pull",
                          rows=out["memories"])
         self._send(200, data, "application/octet-stream",
@@ -1226,6 +1397,7 @@ class Handler(BaseHTTPRequestHandler):
         ("POST", "/hook/pulse"): h_hook_pulse,
         ("POST", "/hook/session"): h_hook_session,
         ("POST", "/hook/ping"): h_hook_ping,
+        ("POST", "/report"): h_report,
         ("POST", "/cli"): h_cli,
     }
 

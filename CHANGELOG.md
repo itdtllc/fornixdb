@@ -9,6 +9,47 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.17.0] - 2026-12-13
+
+*Any AI can leave a note, and no computer can by accident.* A web assistant could
+already leave a note for one of your machines. Now a local model or an agent can
+too, and the server checks who really wrote each note before it delivers it.
+Forgetting a memory also reaches every copy. (1.16.0 was not released on its own;
+its changes are here.)
+
+### Added
+- **An AI can have its own token.** `server token create --name NAME --assistant`
+  makes one for a local model, an agent or a script. Its notes reach your
+  machines' inboxes, as a connected web assistant's do. It can't sync a machine,
+  and revoking it also stops its undelivered notes.
+- **You can limit which assistants leave notes.** Any connected assistant can, and
+  that stays the default. `server introduce NAME` prints a one-time code that an
+  assistant redeems with the new `introduce` tool for a pass to send with its
+  notes, and `server senders --introduced-only` then holds back notes without one.
+  `server senders` lists and ends introductions; `--accept-any` is the default again.
+- **A machine can report its own sessions' connector saves.** An optional Claude
+  Code hook sends the server a fingerprint of the save, never the text, so a
+  coding session isn't taken for the assistant it shares a login with.
+- **The access log names the calling app and connection,** never what was saved.
+- **The server sends its icon.** A client that shows connector icons can show
+  the FornixDB octopus beside the name. It is built in, so nothing is fetched.
+
+### Fixed
+- **Another machine's text can't reach an inbox.** The server now keeps its own
+  record of who saved each memory, and delivers only by that record. Topics,
+  writer names and replacements used to let another machine's memory through.
+  Upgrading the server protects machines still on 1.15.0. Notes saved before the
+  upgrade and not yet delivered stay on the server; save again any that still
+  matter.
+- **A memory replaced by another machine is kept,** and marked as having a newer
+  version on the server, so the other machine's text no longer arrives that way.
+  A replacement your assistant wrote still comes back as before.
+- **Forgetting a memory now syncs.** `forget_memory` retired a memory only where
+  it was called: the server and other machines kept their live copies, and a note
+  forgotten on the server could still be delivered. It now travels both ways, like
+  a correction. What was forgotten before the upgrade catches up at the first sync.
+  Server and machine both need this version.
+
 ## [1.15.0] - 2026-12-12
 
 *Notes for one machine, with nothing to set up.* The inbox in 1.14.0 asked for a
