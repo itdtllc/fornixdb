@@ -8,13 +8,11 @@
 
 ## What's new
 
-**Any AI you use can leave a note for one of your computers (1.17.0).** If you run your own FornixDB server, a web chat could already do this. Now a local model, an agent you wrote or a script can too, with its own token. The server checks who really wrote each note, so what one computer saves doesn't turn up in another's inbox.
+**Every AI session sees the same task list (1.18.0).** When you work with several AI sessions, one often says a job is still open after another finished it. Now a task is one shared list of steps. Any session can mark a step done, and the others see who did it and when. If a session finishes something and forgets to mark it, FornixDB reminds it.
 
-*For example:* a model running at home notices the nightly backup failed and leaves a note for your laptop. The next Claude Code session there can recall it, and your desktop never sees it.
+*For example:* a session on your laptop fixes the website's contact form and marks that step done. The session on your desktop hears about it at your next message, and doesn't offer to fix it again.
 
-Also new: tell one AI to forget something, and every computer that holds a copy forgets it at its next sync.
-
-This uses the optional server you run yourself: [how to set it up](HOSTING.md#4-connect-a-machine-sync). On one computer, nothing changes.
+It works on one computer with nothing to set up. With [your own server](HOSTING.md#4-connect-a-machine-sync), all your computers and connected assistants share the list. [How to use it](#shared-tasks).
 
 **[Earlier what's new](WHATS_NEW.md)** · [every change, in detail](CHANGELOG.md)
 
@@ -78,7 +76,7 @@ active development branch and can change through the day; for a stable checkout,
 install a tagged release instead:
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.17.0"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.18.0"
 ```
 
 Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
@@ -93,11 +91,11 @@ Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
 
    ```bash
    # installed from GitHub
-   pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.17.0"
+   pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.18.0"
 
    # installed from a clone (run inside it, with its environment active)
    git fetch --tags --force
-   git checkout v1.17.0
+   git checkout v1.18.0
    pip install -e .
    ```
 
@@ -259,6 +257,18 @@ fornixdb recall --hosted "what did we decide about the API"   # ask the server
 ```
 
 Every machine keeps its own store, so writes and recall stay local and a machine that is offline works as usual. By default a sync only **pushes**: what changed here goes up, with its history, links and topics, and nothing is stored twice. Other machines' memories are not copied down, so a machine's recall stays about its own work and its results aren't crowded by every other project. Two things cover the rest. If a memory this machine holds is superseded on the server, the correction comes back with its replacement. And `recall --hosted` (also `timeline`, `show` and `lineage`) asks the server's store, which holds everything. An AI connected to the server can also leave a note for one machine: a memory with the topic `for-laptop` reaches the machine whose token is named `laptop`, with nothing to set up ([HOSTING.md](HOSTING.md)). To copy every memory to a machine instead, use `fornixdb sync set --two-way`. A web client with no store of its own connects to the server over MCP (OAuth login on your server). `fornixdb sync status`, `fornixdb doctor` and `fornixdb sync off` cover the rest. A store that never runs `sync set` is untouched.
+
+### Shared tasks
+
+Sessions that don't know what another one finished keep calling it open. A shared task is one list of steps that every session reads and updates:
+
+```bash
+fornixdb task add release-notes "write them" "proofread them" --title "Notes for the next release"
+fornixdb task done release-notes 1 --note "checked against the changelog"
+fornixdb task list
+```
+
+With a server there is one copy, on the server, so a step marked on one computer shows as done on all of them, with who did it and when. Claude Code sessions with the prompt hook see their project's open tasks at the first message and hear about steps others finish at the next one. If the server can't be reached, the change is sent later. Without a server it works the same way for the sessions on one computer.
 
 **[HOSTING.md](HOSTING.md)** walks through it end to end: installing and running the server behind your own proxy, the owner login and authenticator, tokens for your machines, connecting a web connector, day-to-day admin, and troubleshooting. `fornixdb configure` can turn sync on or off for a store and choose its mode.
 

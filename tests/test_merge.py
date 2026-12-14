@@ -157,6 +157,44 @@ class TestMergeEdges(MergeBase):
         self.assertEqual(names["hub's own status"], "status")
         self.assertEqual(names["laptop's status"], "status@laptop")
 
+    def _update(self, gist, label):
+        old = _rows(self.src, "SELECT id FROM memory WHERE name = 'task'")
+        new = self.src.store(gist, name=None if old else "task")
+        if old:
+            self.src.supersede(old[0][0], new)
+            self.src.conn.execute("UPDATE memory SET name = NULL WHERE id = ?", old[0])
+            self.src.conn.execute("UPDATE memory SET name = 'task' WHERE id = ?", (new,))
+            self.src.conn.commit()
+        self.merge(label=label, sync=True)
+
+    def _filed_updates(self, label, steps):
+        """The hub holds its own note; `label` updates one of the same name and
+        syncs after each step. Returns {gist: name} for the rows with a name."""
+        self.tgt.store("hub's own note", name="task")
+        for i in range(steps):
+            self._update(f"step {i}", label)
+        return dict(_rows(self.tgt, "SELECT gist, name FROM memory WHERE name IS NOT NULL"))
+
+    def test_a_labelled_name_follows_its_newest_version(self):
+        names = self._filed_updates("laptop", 4)
+        self.assertEqual(names, {"hub's own note": "task", "step 3": "task@laptop"})
+
+    def test_a_label_ending_in_a_number_is_not_cut(self):
+        names = self._filed_updates("pc-2", 3)
+        self.assertEqual(names, {"hub's own note": "task", "step 2": "task@pc-2"})
+
+    def test_a_labelled_name_left_behind_is_moved_at_the_next_update(self):
+        self._filed_updates("laptop", 3)
+        c = self.tgt.conn             # as an earlier version left it
+        for gist, name in (("step 2", "task@laptop-3"), ("step 0", "task@laptop"),
+                           ("step 1", "task@laptop-2")):
+            c.execute("UPDATE memory SET name = ? WHERE gist = ?", (name, gist))
+        c.commit()
+        self._update("step 3", "laptop")
+        names = dict(_rows(self.tgt, "SELECT name, gist FROM memory WHERE name IS NOT NULL"))
+        self.assertEqual(names["task@laptop"], "step 3")
+        self.assertEqual(names["task"], "hub's own note")
+
     def test_reminders_keep_their_delivery_state(self):
         remind(self.src, "water the seedlings", "in 3 days")
         rep = self.merge()

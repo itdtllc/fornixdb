@@ -63,7 +63,8 @@ from ..proactive import (  # noqa: F401
 
 
 def recall_block(store: MemoryStore, prompt: str, session_id: str | None,
-                 project: str | None) -> str:
+                 project: str | None, *, here: bool = False,
+                 said: str | None = None) -> str:
     """The store side of the hook (run locally, or by a FornixDB server for a
     machine whose memory lives there)."""
     # Bump the per-session turn counter the L4 cadence adapter reads to scope
@@ -72,8 +73,54 @@ def recall_block(store: MemoryStore, prompt: str, session_id: str | None,
     # read-only store simply skips it.
     if session_id:
         _bump_turn(store, session_id)
-    return proactive_recall(store, prompt, session_id=session_id,
-                            active_project=project) or ""
+    block = proactive_recall(store, prompt, session_id=session_id,
+                             active_project=project) or ""
+    tasks = _tasks_block(store, session_id, project, here, (said, prompt))
+    return "\n\n".join(b for b in (block, tasks) if b)
+
+
+def _tasks_block(store: MemoryStore, session_id: str | None, project: str | None,
+                 here: bool, texts) -> str | None:
+    """Shared tasks: this project's open ones when a session starts, then only
+    what other sessions changed, and any step that `texts` (the session's last
+    answer, the new prompt) say is finished but nobody marked. Trouble here never costs the prompt its memory."""
+    from .native_memory import auto_background_enabled
+    try:
+        if not session_id or not auto_background_enabled(store):
+            return None
+        from ..proactive import resolve_active_project
+        from ..tasks import session_block, spoken_hint
+        active = resolve_active_project(store, project, session_id=session_id)
+        parts = (session_block(store, session_id, active, here=here),
+                 spoken_hint(store, session_id, texts, active, here=here))
+        return "\n".join(p for p in parts if p) or None
+    except Exception as e:
+        from .. import errlog
+        errlog.record(store._db_path, "hook shared tasks", e)
+        return None
+
+
+def last_answer(transcript) -> str | None:
+    """The text of the session's last answer, from the end of its transcript."""
+    try:
+        with open(transcript, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 262_144))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+        for ln in reversed(lines):
+            try:
+                d = json.loads(ln)
+                if d.get("type") != "assistant":
+                    continue
+                parts = d["message"]["content"]
+                text = "\n".join(c["text"] for c in parts if c.get("type") == "text")
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+            if text.strip():
+                return text[:6000]
+    except (OSError, TypeError):
+        pass
+    return None
 
 
 def main(argv=None) -> int:
@@ -93,13 +140,14 @@ def main(argv=None) -> int:
                                      "JSON on stdin)")
     args = ap.parse_args(argv)
 
-    prompt, session_id, cwd = args.prompt, None, None
+    prompt, session_id, cwd, said = args.prompt, None, None, None
     if prompt is None:
         try:
             payload = json.loads(sys.stdin.read() or "{}")
             prompt = payload.get("prompt") or ""
             session_id = payload.get("session_id")
             cwd = payload.get("cwd")
+            said = last_answer(payload.get("transcript_path"))
         except json.JSONDecodeError:
             prompt = ""
     if not prompt:
@@ -113,13 +161,14 @@ def main(argv=None) -> int:
             try:
                 block = rc.hook("/hook/recall", {"prompt": prompt, "session_id": session_id,
                                                  "write_cmd": f"{sys.executable} -m fornixdb",
+                                                 "said": said,
                                                  "project": project}, timeout=8).get("block")
             except RemoteError as e:   # offline: add nothing, journal nothing
                 print(f"fornixdb proactive-recall: {e}", file=sys.stderr)
                 block = None
         else:
             with MemoryStore(db_path=args.db) as store:
-                block = recall_block(store, prompt, session_id, project)
+                block = recall_block(store, prompt, session_id, project, said=said)
                 # local-first sync (opt-in): fetch other machines' memories now
                 # and then, in the background — this prompt never waits on it
                 from ..sync import maybe_background

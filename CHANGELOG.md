@@ -9,6 +9,40 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.18.0] - 2026-12-13
+
+*One answer to "is this done?"* Sessions that can't see what another one finished
+keep calling it open. Tasks are now one shared list of steps that every session
+and computer reads and updates.
+
+### Added
+- **Shared tasks: one answer to "is this done?" for every session.** A task has
+  numbered steps, each open or done, with who did it and when. There is one copy,
+  on the server when the store syncs with one, so every computer and connected
+  assistant sees the same list at once. `fornixdb task add / done / reopen /
+  close / list / show`, and the MCP tools `list_tasks` and `update_task`.
+  - `brief` and `startup_context` list the open tasks, this project's first. The
+    prompt hook shows a new session its project's open tasks, and after that only
+    what other sessions changed.
+  - A change touches one step, so sessions working at the same time can't undo
+    each other.
+  - When the server can't be reached, the change waits on that computer and is
+    sent later, without overriding a newer one. The list is marked as possibly
+    out of date.
+  - When a saved memory, the user's message or the session's last answer reads as
+    finished work, the session is asked to mark the open step it may finish.
+  - A store that starts to sync hands its own tasks to the server. Nothing needs
+    setting up, and a store without tasks gains nothing.
+  - On a server that delivers only introduced senders' notes, a connected
+    assistant needs its pass to change a task too.
+
+### Fixed
+- **A note that two computers keep under the same name now shows its newest
+  version.** The second computer's note is filed on the server as
+  `name@computer`. When that computer updated it, `name@computer` stayed on the
+  first version. It now follows the updates, and a name that was already left
+  behind moves at the note's next update.
+
 ## [1.17.0] - 2026-12-13
 
 *Any AI can leave a note, and no computer can by accident.* A web assistant could

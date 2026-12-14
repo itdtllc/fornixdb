@@ -97,6 +97,9 @@ REMOTE_WRITER: contextvars.ContextVar = contextvars.ContextVar("remote_writer",
 # ...and that machine's working directory, for project inference (the server's
 # own cwd says nothing about where the remote session is working).
 REMOTE_CWD: contextvars.ContextVar = contextvars.ContextVar("remote_cwd", default=None)
+# ...and its host session, so a session is not told about its own task changes.
+REMOTE_SESSION: contextvars.ContextVar = contextvars.ContextVar("remote_session",
+                                                                default=None)
 
 # Verbs a remote machine may run on the server (`fornixdb <verb>` in remote
 # mode). Memory operations only: none reads or writes a file or device.
@@ -104,7 +107,7 @@ REMOTE_READ_VERBS = frozenset({"recall", "timeline", "show", "lineage", "brief",
                                "topics", "stats", "projects", "secrets-scan"})
 REMOTE_WRITE_VERBS = frozenset({"store", "supersede", "link", "jot", "candidates",
                                 "remind", "due", "ack", "tag", "untag", "set-gist",
-                                "irrelevant", "helpful"})
+                                "irrelevant", "helpful", "task"})
 
 
 def _agent_label(store) -> str:
@@ -339,6 +342,21 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("ack", help="acknowledge nagging urgent reminders (stops the "
                                "repeats; hosts call this on any owner turn)")
+
+    tsk = sub.add_parser("task", help="shared tasks: what is open and done, for every "
+                                      "session and computer (one copy, on the server "
+                                      "when this store syncs with one)")
+    tsk.add_argument("action", nargs="?",
+                     choices=["list", "show", "add", "done", "reopen", "close"],
+                     help="list (the default); add: a new task, or more steps for one; "
+                          "done / reopen: one step; close: the whole task")
+    tsk.add_argument("name", nargs="?", help="the task's short name, such as release-notes")
+    tsk.add_argument("step", nargs="*", help="done / reopen: the step's number or text; "
+                                             "add: the steps, each in quotes")
+    tsk.add_argument("--title", help="what the task is, in one line")
+    tsk.add_argument("--note", help="with done: how it was confirmed")
+    tsk.add_argument("--project", help="default: from the working directory ('' = none)")
+    tsk.add_argument("--all", action="store_true", help="list finished tasks too")
 
     hp = sub.add_parser("show", help="full detail of one memory (reinforces it)")
     hp.add_argument("ref", help="memory id or name")
@@ -983,7 +1001,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="write ONE human-readable doc instead of a directory "
                          "(optional FILE path, else <out_dir>/FornixDB-export.md)")
 
-    args = p.parse_args(argv)
+    args, rest = p.parse_known_args(argv)
+    if rest and not (args.cmd == "task" and _task_words(args, rest)):
+        p.error("unrecognized arguments: " + " ".join(rest))
 
     if getattr(args, "hosted", False):
         return _run_hosted(args, sys.argv[1:] if argv is None else list(argv))
@@ -1338,6 +1358,84 @@ def _run_hosted(args, argv: list) -> int:
     return int(out.get("rc") or 0)
 
 
+def _task_words(args, rest: list) -> bool:
+    """Words after an option (`task add NAME --title T "a step"`), which argparse
+    leaves over. Put them where they belong; False when they belong nowhere."""
+    if any(w.startswith("-") for w in rest):
+        return False
+    rest = list(rest)
+    if args.action is None:
+        if rest[0] not in ("list", "show", "add", "done", "reopen", "close"):
+            return False
+        args.action = rest.pop(0)
+    if args.name is None and rest:
+        args.name = rest.pop(0)
+    args.step = [*args.step, *rest]
+    return True
+
+
+def _task_cmd(args, store) -> int:
+    from . import tasks
+    try:
+        return _task_run(args, store)
+    except (tasks.TaskError, FrozenStoreError) as e:
+        read = args.action in (None, "list", "show")
+        print(str(e) if read else f"not changed: {e}", file=sys.stderr)
+        return 1
+
+
+def _task_run(args, store) -> int:
+    from . import tasks
+    args.action = args.action or "list"
+    here = REMOTE_WRITER.get() is not None          # this IS the server's copy
+    if args.action in ("list", "show"):
+        if args.action == "show" and not args.name:
+            print("which task? `task show NAME`", file=sys.stderr)
+            return 2
+        v = tasks.view(store, task=args.name, finished=args.all, here=here)
+        rows = tasks.for_project(store, v["tasks"], None if args.name else args.project,
+                                 loose=False)
+        if args.json:
+            print(json.dumps({**v, "tasks": rows}, indent=2))
+            return 0
+        for t in rows:
+            print("\n".join(tasks.describe(t)))
+        if not rows:
+            print(f"no task named '{args.name}'" if args.name else "no open shared tasks")
+        if v.get("more"):
+            print("...and more: use --project or `task show NAME`")
+        for ln in tasks.problems(v):
+            print(ln, file=sys.stderr)
+        tasks.shown_refusals(store.conn, v["refused"])
+        return 1 if args.name and not rows else 0
+    if not args.name:
+        print(f"which task? `task {args.action} NAME`", file=sys.stderr)
+        return 2
+    c = {"op": args.action, "task": args.name, "title": args.title, "note": args.note}
+    if args.action == "add":
+        c["steps"] = args.step
+        c["project"] = args.project
+        if args.project is None:
+            from .context import project_for_write
+            c["project"] = project_for_write(store, None, cwd=REMOTE_CWD.get())[0]
+    elif args.action == "close" and args.step:
+        print("`close` ends the whole task; for one step use `task done NAME STEP`",
+              file=sys.stderr)
+        return 2
+    else:
+        c["step"] = " ".join(args.step)
+    session = REMOTE_SESSION.get() if here else tasks.session_id()
+    r = tasks.change(store, c, by=REMOTE_WRITER.get(), session=session, here=here)
+    if args.json:
+        print(json.dumps(r, indent=2))
+        return 0
+    print(r["said"] + (f": {r['waiting']}. It is sent as soon as the server answers"
+                       if r["waiting"] else ""))
+    if r["task"]:
+        print("\n".join(tasks.describe(r["task"])))
+    return 0
+
+
 def _sync_cmd(args, store) -> int:
     import time
     from . import sync as sy
@@ -1577,8 +1675,9 @@ def _run_remote(args, argv: list) -> int | None:
         print(f"[remote] this store moved to {moved}; answering from the server",
               file=sys.stderr)
     try:
-        out = rc.hook("/cli", {"argv": _remote_argv(argv), "cwd": os.getcwd()},
-                      timeout=60)
+        from .tasks import session_id
+        out = rc.hook("/cli", {"argv": _remote_argv(argv), "cwd": os.getcwd(),
+                               "session_id": session_id()}, timeout=60)
     except rm.RemoteError as e:
         print(f"fornixdb: {rc.url} not reachable ({e}). Nothing was "
               f"{'stored' if args.cmd in REMOTE_WRITE_VERBS else 'read'}.",
@@ -1705,6 +1804,11 @@ def _dispatch(p, args, store, stores) -> int:
         if linked:
             print("  linked " + ", ".join(f"#{r['related_id']}" for r in linked)
                   + " (from [[wikilinks]])")
+        from .tasks import finished_hint
+        hint = finished_hint(store, args.gist, args.project,
+                             here=REMOTE_WRITER.get() is not None)
+        if hint:
+            print(f"  note: {hint}", file=sys.stderr)
         from .consolidate import supersede_suggestion
         sug = supersede_suggestion(target, mem_id, args.gist + " " + (args.detail or ""),
                                    args.kind)
@@ -1803,6 +1907,9 @@ def _dispatch(p, args, store, stores) -> int:
             if hint:
                 print(hint, file=sys.stderr)
 
+    elif args.cmd == "task":
+        return _task_cmd(args, store)
+
     elif args.cmd == "brief":
         active = None
         if not args.project:
@@ -1810,7 +1917,10 @@ def _dispatch(p, args, store, stores) -> int:
             active = known_project_for_cwd(store)
         b = multi_brief(stores, project=args.project, days=args.days,
                         active_project=active)
+        from . import tasks
+        remote = REMOTE_WRITER.get() is not None
         if args.json:
+            b["tasks"] = tasks.view(store, here=remote, timeout=4)["tasks"]
             b["consolidation"] = consolidate_status(store)
             from . import errlog
             b["failures"] = errlog.recent(errlog.path_for_store(store), 24)
@@ -1825,6 +1935,11 @@ def _dispatch(p, args, store, stores) -> int:
                     print(f"#{sid:<7} {(m['event_time'] or '')[:10]}  "
                           f"{str(m.get('project') or '-')[:14]:<15} "
                           f"{(m.get('gist') or '')[:76]}  [{eds} ed.]")
+            open_tasks = tasks.brief_lines(store, args.project or active, here=remote)
+            if open_tasks:
+                print("--- open shared tasks (`task done NAME STEP` as soon as a step is "
+                      "done; `task list` before saying something is open) ---")
+                print("\n".join(open_tasks))
             print(f"--- recent sessions (since {b['since']}) ---")
             _print_rows(b["recent"], False)
             folded = b.get("recent_folded") or {}

@@ -21,7 +21,7 @@ class TestTokens(unittest.TestCase):
         r = report(self.s)
         fixed = r["fixed_per_session"]
         self.assertGreater(fixed["mcp_tool_schemas"]["tokens"], 100)
-        self.assertEqual(fixed["mcp_tool_schemas"]["tools"], 22)
+        self.assertEqual(fixed["mcp_tool_schemas"]["tools"], 24)
         self.assertEqual(fixed["total_tokens"],
                          fixed["mcp_tool_schemas"]["tokens"]
                          + fixed["mcp_instructions"]["tokens"]
@@ -82,13 +82,14 @@ class TestTokens(unittest.TestCase):
         # included — has its own, deliberately higher ceiling for stores that
         # enable the senses (owner principle 2026-06-25: raise the budget, never
         # trim a description to fit).
-        DEFAULT_SCHEMA_TOKEN_BUDGET = 2410  # memory tools; link distinct + dream
+        DEFAULT_SCHEMA_TOKEN_BUDGET = 2700  # memory tools; link distinct + dream
                                             # + remind_me (prospective, 0.8.5;
                                             # urgent nag param, 0.8.6; forget
                                             # lineage guidance, 1.0.0;
-                                            # topics on remember, 1.4.0)
-        FULL_SCHEMA_TOKEN_BUDGET = 3010     # + look/feel/see/recaption (opt-in)
-        INSTRUCTIONS_TOKEN_BUDGET = 260
+                                            # topics on remember, 1.4.0;
+                                            # list_tasks + update_task, 1.18.0)
+        FULL_SCHEMA_TOKEN_BUDGET = 3300     # + look/feel/see/recaption (opt-in)
+        INSTRUCTIONS_TOKEN_BUDGET = 280
 
         default_schema = [t for t in TOOLS if t["name"] not in DEFAULT_OFF_TOOLS]
         schema_tokens = estimate_tokens(json.dumps(default_schema))

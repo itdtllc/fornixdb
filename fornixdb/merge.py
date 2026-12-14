@@ -38,6 +38,7 @@ the counts it prints are exactly what a real run would do.
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import uuid
 from dataclasses import dataclass, field
@@ -315,11 +316,37 @@ def _sync_state(src, t, idmap: dict, src_id: str, rep: MergeReport) -> None:
                   "WHERE memory_id = ? AND delivered_at IS NULL", (r[1], r[2], r[3], mid))
 
 
+def _filed_after(mine: str, name: str) -> str | None:
+    """The name@label that `mine` was filed under, when `mine` is the next
+    version of a row filed as `name`; None when the two are unrelated names."""
+    if "@" not in name:
+        return None
+    if re.fullmatch(re.escape(name) + r"-\d+", mine):       # x@pc, x@pc-2
+        return name
+    stem = re.sub(r"-\d+$", "", name)                       # x@pc-2, x@pc-3
+    if "@" in stem and re.fullmatch(re.escape(stem) + r"-\d+", mine):
+        return stem
+    return None
+
+
+def _leads_to(t, mid: int, target: int) -> bool:
+    """Does the supersede chain from `mid` reach `target`?"""
+    seen = set()
+    while mid is not None and mid not in seen:
+        if mid == target:
+            return True
+        seen.add(mid)
+        mid = t.execute("SELECT superseded_by FROM memory WHERE id = ?", (mid,)).fetchone()[0]
+    return False
+
+
 def _hand_over_name(t, old: int) -> None:
     """A supersede moves the name to the new version; do the same here, or the
     name would keep answering with the outdated memory. It goes to the newest
     row of the chain, which either has no name or was filed as name@label
-    because the old row still held the name when it arrived."""
+    because the old row still held the name when it arrived. A row that itself
+    was filed as name@label has its next version filed as name@label-2, so that
+    counts as the same name, and the plain name@label is what moves on."""
     name = t.execute("SELECT name FROM memory WHERE id = ?", (old,)).fetchone()[0]
     if not name:
         return
@@ -331,9 +358,18 @@ def _hand_over_name(t, old: int) -> None:
         new = nxt
         seen.add(nxt)
     mine = t.execute("SELECT name FROM memory WHERE id = ?", (new,)).fetchone()[0]
-    if new != old and (mine is None or mine.startswith(name + "@")):
-        t.execute("UPDATE memory SET name = NULL WHERE id = ?", (old,))
-        t.execute("UPDATE memory SET name = ? WHERE id = ?", (name, new))
+    if new == old:
+        return
+    filed = _filed_after(mine, name) if mine else None
+    if filed and filed != name:
+        # Stores synced before this was fixed left name@label on the first version
+        holder = t.execute("SELECT id FROM memory WHERE name = ?", (filed,)).fetchone()
+        if holder and _leads_to(t, holder[0], new):
+            old, name = holder[0], filed
+    elif not filed and mine is not None and not mine.startswith(name + "@"):
+        return
+    t.execute("UPDATE memory SET name = NULL WHERE id = ?", (old,))
+    t.execute("UPDATE memory SET name = ? WHERE id = ?", (name, new))
 
 
 def _merge_side_tables(src, t, idmap: dict, rep: MergeReport, *,

@@ -923,6 +923,9 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
         if not more:
             break
     _set_meta(conn, sync_last=time.strftime("%Y-%m-%dT%H:%M:%S"), sync_last_error=None)
+    if "tasks" in features:                 # task changes made while offline
+        from .tasks import background
+        background(conn, cfg)
     return rep
 
 

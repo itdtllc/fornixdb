@@ -83,7 +83,7 @@ REMOTE_DENIED = frozenset({"import_markdown", "export_markdown", "look", "feel",
                            "see", "recaption", "shrink_memory"})
 READ_TOOLS = frozenset({"recall_memory", "recall_timeline", "show_memory",
                         "list_memories", "recent_writes", "memory_usage",
-                        "memory_value", "startup_context"})
+                        "memory_value", "startup_context", "list_tasks"})
 ADMIN_TOOLS = frozenset({"dream"})
 # Offered to connector logins only (see Hub.introduce): the owner's introduction.
 INTRODUCE_TOOL = {
@@ -97,7 +97,7 @@ INTRODUCE_TOOL = {
                     "required": ["code"]}}
 PASS_PARAM = {"type": "string", "description": "Only if the server's owner introduced you: "
                                                "the pass `introduce` returned."}
-PASSED_TOOLS = frozenset({"remember", "remember_many"})
+PASSED_TOOLS = frozenset({"remember", "remember_many", "update_task"})
 # Everything else (remember, supersede, forget_memory, …) needs memory.write.
 
 
@@ -209,7 +209,8 @@ class Hub:
         try:
             return {"store_uuid": store_uuid(c),
                     "label": urlsplit(self.auth.public_url).hostname or "server",
-                    "features": ["corrections", "inbox", "forgets", "origins"]}
+                    "features": ["corrections", "inbox", "forgets", "origins",
+                                 "tasks"]}
         finally:
             c.close()
 
@@ -1000,6 +1001,10 @@ class Handler(BaseHTTPRequestHandler):
                                           if not (k == "pass" and name in PASSED_TOOLS)}):
                 return say("refused: the text contains a sender's pass. Nothing was saved. "
                            "Send it only as `pass`, and leave it out of the text.")
+            if name == "update_task":
+                why = self._task_sender(p, args.pop("pass", None))
+                if why:
+                    return say("refused: " + why)
             from ..origin import SAVE_TOOLS
             ev = self.hub.evidence(p, name, args) if name in SAVE_TOOLS else {}
             if ev.get("hold"):
@@ -1078,6 +1083,8 @@ class Handler(BaseHTTPRequestHandler):
         self._rec["cli"] = verb
         if verb in cli.REMOTE_READ_VERBS and not (verb == "projects" and "--apply" in argv):
             need = "memory.read"
+        elif verb == "task" and (argv[1:2] or ["list"])[0] in ("list", "show"):
+            need = "memory.read"
         elif verb in cli.REMOTE_WRITE_VERBS or verb == "projects":
             need = "memory.write"
         else:
@@ -1085,6 +1092,10 @@ class Handler(BaseHTTPRequestHandler):
                                              "touches the server's own files or settings"})
         if need not in p.scope:
             return self._json(403, {"error": f"`{verb}` needs the {need} scope"})
+        if verb == "task" and need == "memory.write":
+            why = self._task_sender(p)
+            if why:
+                return self._json(403, {"error": why})
         full = ["--db", str(self.hub.db_path)]
         if not self.hub.shared:
             full.append("--no-shared")
@@ -1094,6 +1105,7 @@ class Handler(BaseHTTPRequestHandler):
             wtok = cli.REMOTE_WRITER.set(p.name)
             cwd = d.get("cwd")
             ctok = cli.REMOTE_CWD.set(cwd[:4096] if isinstance(cwd, str) and cwd else "/")
+            stok = cli.REMOTE_SESSION.set(_short(d.get("session_id"), 100) or "")
             try:
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                     try:
@@ -1106,6 +1118,7 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 cli.REMOTE_WRITER.reset(wtok)
                 cli.REMOTE_CWD.reset(ctok)
+                cli.REMOTE_SESSION.reset(stok)
         self._rec["rc"] = rc
         self._json(200, {"rc": rc or 0, "stdout": out.getvalue(),
                          "stderr": err.getvalue()})
@@ -1127,7 +1140,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise TypeError("prompt")
             return {"block": recall_block(store, prompt[:20000],
                                           self._opt(d, "session_id"),
-                                          self._opt(d, "project"))}
+                                          self._opt(d, "project"), here=True,
+                                          said=self._opt(d, "said"))}
         self._hook_call(run)
 
     def h_hook_pulse(self):
@@ -1147,6 +1161,54 @@ class Handler(BaseHTTPRequestHandler):
         self._rec["hook"] = "ping"
         self._hook_call(lambda store, p, d: {"client": p.name,
                                              "scope": sorted(p.scope)})
+
+    # ---- shared tasks: the one copy lives here (see tasks.py)
+    def _task_sender(self, p: Principal, given=None) -> str | None:
+        """Why this login may not change tasks, or None. Task text is shown to
+        sessions on the owner's computers, so it follows the inbox's rule."""
+        if p.kind != "oauth" or not self.hub.auth.introduced_only():
+            return None
+        if isinstance(given, str) and self.hub.auth.check_pass(given, p.client_id):
+            return None
+        return ("this server takes task changes only from senders its owner introduced: "
+                "send your `pass`")
+
+    def h_tasks(self):
+        from .. import tasks
+        p = self._scoped("memory.read")
+        if p is None:
+            return
+        if self._limited("mcp", p.client_id):
+            return
+        d = self._json_body()
+        if d is None:
+            return
+        self._rec["client"] = p.name
+        self._rec["hook"] = "tasks"
+        store = self.hub.mcp_for(p).store
+        try:
+            if d.get("list"):
+                return self._json(200, tasks.snapshot(
+                    store.conn, since=int(d.get("since") or 0),
+                    finished=bool(d.get("finished")), task=self._opt(d, "task")))
+            if "memory.write" not in p.scope:
+                return self._json(403, {"error": "changing a task needs memory.write"})
+            why = self._task_sender(p)
+            if why:
+                return self._json(403, {"error": why})
+            c, op = d["change"], d["op_id"]
+            if not isinstance(c, dict) or not (isinstance(op, str) and 8 <= len(op) <= 64):
+                raise TypeError("change")
+            age = float(d.get("age") or 0)
+            out = tasks.change(store, c, by=p.name, session=_short(d.get("session"), 100),
+                               here=True, op_id=op, age=age)
+            self._json(200, {"task": out["task"], "said": out["said"]})
+        except tasks.TaskError as e:
+            self._json(409, {"error": str(e)})
+        except (KeyError, TypeError, ValueError) as e:
+            self._json(400, {"error": f"bad task request ({type(e).__name__})"})
+        except RuntimeError as e:            # FrozenStoreError and kin
+            self._json(409, {"error": str(e)})
 
     def h_report(self):
         """A computer reports a save one of its sessions is about to make through
@@ -1398,6 +1460,7 @@ class Handler(BaseHTTPRequestHandler):
         ("POST", "/hook/session"): h_hook_session,
         ("POST", "/hook/ping"): h_hook_ping,
         ("POST", "/report"): h_report,
+        ("POST", "/tasks"): h_tasks,
         ("POST", "/cli"): h_cli,
     }
 

@@ -3,6 +3,17 @@
 The short version, newest first. The latest is on the [main page](README.md#whats-new),
 and [CHANGELOG.md](CHANGELOG.md) has every change in detail.
 
+## 1.17.0: any AI can leave a note (December 2026)
+
+If you run your own FornixDB server, a web chat could already leave a note for one of your
+computers. Now a local model, an agent you wrote or a script can too, with its own token. The
+server checks who really wrote each note, so what one computer saves doesn't turn up in
+another's inbox. Also, tell one AI to forget something, and every computer that holds a copy
+forgets it at its next sync.
+
+*For example:* a model running at home notices the nightly backup failed and leaves a note for
+your laptop. The next Claude Code session there can recall it, and your desktop never sees it.
+
 ## 1.15.0: notes with nothing to set up (December 2026)
 
 Your AIs can leave each other notes through FornixDB instead of through you. Every computer
