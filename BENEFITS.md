@@ -33,8 +33,9 @@ on your machine, in a single SQLite file you own.
 
 ## Private by construction
 
-Nothing leaves your machine. There is no account, no cloud, no telemetry —
-memory is a local file, readable and deletable by you. The core is
+There is no account, no FornixDB cloud and no telemetry. Memory is a local
+file, readable and deletable by you, and it stays on your machine unless you
+set up a server of your own to share it between your computers. The core is
 vendor-neutral: it works with any AI that can call a tool or run a shell
 command (Claude, local Llama/Qwen models, anything MCP-capable), and the
 store outlives any one vendor's product decisions.
@@ -114,6 +115,10 @@ every assistant should know ("prefers short answers in the morning" — tell
 one AI, they all know). Stores are portable files; the architecture was
 cold-installed and verified on Windows from the README alone.
 
+Sessions also share one task list, so one doesn't reopen what another
+finished. With a server you run yourself, several computers and web chats can
+use the same memory and task list ([HOSTING.md](HOSTING.md)).
+
 ## Transparent by design
 
 The store can answer questions about itself, in plain English, through any
@@ -127,8 +132,8 @@ the way down — see "Anatomy of a memory" in the README.
 ## Engineering posture
 
 - Keyword + time recall is dependency-free Python (SQLite + FTS5); associative
-  recall ships by default as a ~30 MB CPU embedding model (no GPU, no torch, no
-  network) and switches off (`FORNIXDB_VECTORS=off`) for lean or incapable
+  recall ships by default as a ~30 MB CPU embedding model (no GPU, no torch, and
+  no network after the one-time model download) and switches off (`FORNIXDB_VECTORS=off`) for lean or incapable
   hardware, falling back to keyword + time.
 - One config line connects any MCP client; a six-line shim connects anything
   else.

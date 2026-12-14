@@ -25,7 +25,39 @@ parallelism** in the memory↔cognition loop.
 | **L3** | **Proactive recall injection** *(read-side autonomy, one pulse per turn)* | Memory **pushes** relevant context into the thinking *without being asked* — once per turn, relevance-gated, additive (never replacing the host's own memory). The first heartbeat of memory "eventing back" to the thinker. | A prompt-submit hook that surfaces a provenance-tagged "possibly-relevant past" block each turn. | **Shipped — opt-in since 1.7.0** (`level L3`; the default is pull-only after L3 pushes went unused, 0 of 340 in a 12-day window). Recall quality tuned via usefulness feedback. Wired into the daily loop and surfacing each turn; the relevance floor is now per-memory, tightened by the usefulness signal below (impressions vs uses) so the block fires on the right memories, not merely plausible ones. |
 | **L4** | **Rhythmic in-thought recall** *(the "metronome")* | Memory is re-activated **many times within a single reasoning episode** — pulsed as the thought evolves, each pulse re-querying on the *current* state and steering the next step. **Event-driven cadence, not a constant beat.** The loop tightens from once-per-turn to many-per-thought. | A debounced local recall loop / inner agent that re-queries at reasoning checkpoints. | **Shipped — opt-in since 1.7.0** (`level L4`; default-on before that). Earlier proven by the usefulness gate: scan-verified downstream reference rate for L4 pushes beat the per-turn L3 channel (20% vs 13%) on lived-in usage. Portable cadence controller (`fornixdb.cadence`) wired into both a local model's inner tool-loop and the Claude Code tool seam. |
 | **L5** | **Parallel multi-domain activation** *(the analog, human-like target)* | Many lightweight agents fire **simultaneously across different information domains** (episodic, semantic, feedback, by-project, by-person, by-salience…), **all local**, and their returns are **integrated and settle into a single pattern** that directs the next thought. Not one recall, but a *field* of simultaneous local recalls resolving into a direction. | A local orchestrator spawning N domain-scoped recall agents per reasoning step, with a settling/attractor integrator. | **Shipped — opt-in since 1.7.0** (`level L5`; default-on 0.5.0–1.6.x) — the field (`fornixdb.field`): seven domain-scoped recalls on one shared query embedding, settled by corroboration clustering (cross-domain agreement + link/topic edges; no corroboration degrades to L4, nothing fabricated), riding the L4 metronome via `config parallel_recall` — **default-on since 0.5.0**. Measured honestly against the gate L4 passed: the first true scan readout (2026-07-18, after fixing a marker bug that had credited every settled push to L4) put L5 at 4–6% referenced vs L4's 12–17% while it was the largest injected-token channel, so the field was **trimmed to its proven domains** (`parallel_limit 2`; knowledge, guidance, reference, context, neighborhood; deep + recent dropped). The 2026-07-26 re-measure: **17% of L5 pushes referenced downstream** (4× the pre-trim rate; L4 ran 32% in the same window) — owner decision: keep the trim. L5 is an ambient cross-domain association channel that earns its keep at that measured rate; it is not human-grade association (see "The association gap" below). `config parallel_recall off` steps back to L4 at any time. Trimmed to proven domains in the 0.8.14 honing round. By 2026-09 the lived-in readout had fallen to 2% referenced (L4 3%), and a 12-day L5-off trial showed no loss, so **1.7.0 made the default pull-only (L2)** — the AI decides what to store and recall, and every push rung is opt-in. |
-| **L6** | **Federated / distributed memory** *(an extension beyond human-like)* | The parallel model extended **across endpoints** — machines, agents, eventually a household — federating many FornixDB stores behind one recall. Reached only **after L5**: a single mind is not federated, so this sits *above* the human-likeness climb as a super-human extension, not a step toward it. | A cross-machine aggregator tier; a fleet or household memory. | Far out; encryption-gated. |
+| **L6** | **Federated / distributed memory** *(an extension beyond human-like)* | The parallel model extended **across endpoints** — machines, agents, eventually a household — federating many FornixDB stores behind one recall. Reached only **after L5**: a single mind is not federated, so this sits *above* the human-likeness climb as a super-human extension, not a step toward it. | A cross-machine aggregator tier; a fleet or household memory. | **Not built as a rung.** The groundwork shipped in 1.12.0–1.18.0 as opt-in plumbing: a server you run yourself, sync between machines, `recall --hosted`, notes for one machine and shared tasks ([HOSTING.md](HOSTING.md)). Asking the server is still a deliberate pull. One recall that spans every store by itself is far out, and encryption-gated. |
+
+## What worked, and what didn't
+
+*(added at 1.19.0)*
+
+The goal has not changed: memory that takes part in the thinking, up to L5 and
+beyond. This is how the attempts so far turned out.
+
+| Tried | Result |
+|---|---|
+| **The AI asks when it needs something (L1)** | **Works.** In daily use, by subject and by time, and part of the default. |
+| **Memory that writes itself (L2)** | **Works.** Sessions and facts are saved without being asked. The default since 1.7.0. |
+| **Correcting without erasing** | **Works.** The newest version answers, and the history stays readable. |
+| **Pushing memories once per turn (L3)** | **Didn't work well.** 0 of 340 pushes were used in a 12-day window. |
+| **Pulsing during the thinking (L4)** | **Promising, then faded.** 20% of pushes were used early on, about 3% by September 2026. |
+| **Many domains at once (L5)** | **Promising, then faded.** 17% after trimming, about 2% by September 2026. Switching it off for 12 days showed no loss. |
+| **A local model finding deeper links overnight** | **Didn't work.** Three models failed the test set beforehand, so it wasn't built (see "The association gap"). |
+| **Speaking up only for a definite reason** (a reminder is due, a shared step was finished, a note arrived) | **In use, not yet measured.** |
+
+**What we take from it.** The pushes chose memories that *looked similar* to the
+current thought, and similar is not the same as needed. Each one also had to be
+pasted into the prompt and read, which costs context and attention. In a mind,
+remembering happens inside the thinking.
+
+**Where that points.** We think L5 and beyond probably won't be reached by
+software around a model alone. It likely needs hardware where memory sits beside
+the computation and looking something up costs almost nothing, and models that
+can take in a memory without reading it as text. That is our judgment, not
+something these numbers prove. FornixDB's part is the lasting store underneath,
+and the test any new attempt has to pass: are the memories it brings up actually
+used? The push rungs stay in the product, opt-in, for anyone working on AI or
+hardware who wants to take them further.
 
 ## Why this is the shape of the climb
 
@@ -46,7 +78,7 @@ So the rungs are cumulative heartbeats of the same idea:
 - **L2** is the foothold — memory writes itself.
 - **L3** is the first heartbeat — memory speaks back, once per turn.
 - **L4** makes it beat repeatedly *within* a thought.
-- **L5** *(where we are)* makes it beat *in parallel across domains*.
+- **L5** *(built, opt-in)* makes it beat *in parallel across domains*.
 - **L6** then extends that beating mind across machines — beyond what a single
   human mind is, and deliberately last.
 
@@ -116,7 +148,7 @@ dreaming becomes worth re-probing only when one of its two inputs materially
 changes — a resident model that beats the embedder on look-alike pairs, or a
 store dense enough in causal text to have something to mine — and neither is
 this library's to produce on a schedule. Meanwhile the honest answer is that
-**L5 is the operating rung and the work that pays is cross-cutting** (below):
+**L5 is the highest rung built, and the work that pays is cross-cutting** (below):
 making every recall land better, measured by referenced-push rate, rather than
 climbing. That is a less exciting roadmap than the one this section used to
 promise, and it is the one the evidence supports.

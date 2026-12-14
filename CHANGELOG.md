@@ -9,6 +9,29 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.19.0] - 2026-12-13
+
+*Upgrading is one command.* Until now an upgrade meant closing every AI app first,
+and on Windows a failed one could leave the old version broken too. From this
+version on, FornixDB upgrades itself and goes back if the new version doesn't work.
+
+### Added
+- **`fornixdb upgrade` installs a new version while AI sessions are open.** It
+  backs up every store on the machine, installs the newest release (or a version,
+  wheel or address you name), checks that it starts and can open copies of your
+  stores, and puts the old version back if anything fails. `--check` only says
+  whether there is a newer one. On Windows it renames the running programs first,
+  so pip no longer fails with WinError 32 and breaks the old version. Sessions
+  keep the old version until they are restarted.
+- **`fornixdb configure` asks whether this computer receives notes,** when the
+  store syncs push-only.
+
+### Fixed
+- **`fornixdb configure` shows the disk-cap policy that applies.** It showed
+  `prune` for a store that never set one, while such a store uses `freeze`, so
+  keeping "prune" with Enter left it on `freeze`. Its sync and tool steps now
+  also mention notes and shared tasks.
+
 ## [1.18.0] - 2026-12-13
 
 *One answer to "is this done?"* Sessions that can't see what another one finished

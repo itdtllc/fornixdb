@@ -102,9 +102,15 @@ class WizardCase(unittest.TestCase):
         self.assertNotIn("capture style", sc.text())
 
     def test_set_budget_then_policy(self):
-        res, _ = self._run("", "", "", "", "", "", "1000", "freeze", "", "", "", "y")
+        res, _ = self._run("", "", "", "", "", "", "1000", "prune", "", "", "", "y")
         self.assertEqual(get_config(self.s, "disk_budget_mb"), "1000")
-        self.assertEqual(get_config(self.s, "budget_policy"), "freeze")
+        self.assertEqual(get_config(self.s, "budget_policy"), "prune")
+
+    def test_the_policy_shown_is_the_one_that_applies(self):
+        from fornixdb.budget import policy
+        _, sc = self._run("", "", "", "", "", "", "1000", "", "", "", "", "y")
+        self.assertIn("at the cap (prune/freeze) [freeze]", sc.text())
+        self.assertEqual(policy(self.s), "freeze")
 
     def test_reprompt_on_invalid_then_accept(self):
         # invalid rung 'L9' re-prompts, then 'L2' accepted; L2 still asks
@@ -286,14 +292,15 @@ class TestWizardSyncStep(unittest.TestCase):
 
     def test_url_and_token_turn_sync_on_then_off(self):
         from fornixdb import sync as sy
-        plan, _ = self._plan("https://memory.example.com/mcp", str(self.tok), "")
+        plan, _ = self._plan("https://memory.example.com/mcp", str(self.tok), "", "")
         self.assertEqual([(c["label"], c["new"]) for c in plan],
                          [("sync", "https://memory.example.com (push)")])
         plan[0]["apply"]()
         self.assertEqual(sy.load(self.db)["url"], "https://memory.example.com")
         self.assertTrue(sy.has_journal(self.s.conn))
         self.assertEqual(sy.mode(sy.load(self.db)), "push")
-        self.assertEqual(self._plan("", "")[0], [])            # Enter, Enter: kept
+        self.assertTrue(sy.auto_inbox(sy.load(self.db)))
+        self.assertEqual(self._plan("", "", "")[0], [])        # Enter throughout: kept
         plan, _ = self._plan("", "both")                       # only the mode
         self.assertEqual([(c["label"], c["old"], c["new"]) for c in plan],
                          [("sync mode", "push", "both")])
@@ -304,6 +311,29 @@ class TestWizardSyncStep(unittest.TestCase):
         plan[0]["apply"]()
         self.assertIsNone(sy.load(self.db))
         self.assertFalse(sy.has_journal(self.s.conn))
+
+    def test_notes_for_this_computer_turn_off_and_on(self):
+        from fornixdb import sync as sy
+        plan, _ = self._plan("https://memory.example.com", str(self.tok), "", "off")
+        for c in plan:
+            c["apply"]()
+        self.assertIs(sy.load(self.db)["inbox"], False)
+        self.assertEqual(self._plan("", "", "")[0], [])        # stays off
+        for answers in (("", "both"), ("", "push", "")):       # through two-way and back
+            for c in self._plan(*answers)[0]:
+                c["apply"]()
+        self.assertIs(sy.load(self.db)["inbox"], False)
+        plan, _ = self._plan("", "", "on")
+        plan[0]["apply"]()
+        cfg = sy.load(self.db)
+        self.assertTrue(sy.auto_inbox(cfg))
+        self.assertEqual((cfg["url"], cfg["token"]), ("https://memory.example.com", "tok-123"))
+
+    def test_an_inbox_set_by_hand_is_kept(self):
+        from fornixdb import sync as sy
+        sy.save(self.db, "https://memory.example.com", "tok-123", inbox={"topics": ["for-me"]})
+        self.assertEqual(self._plan("", "", "")[0], [])
+        self.assertEqual(sy.inbox(sy.load(self.db))["topics"], ["for-me"])
 
     def test_plain_http_off_box_is_refused_and_asked_again(self):
         plan, sc = self._plan("http://memory.example.com", "")

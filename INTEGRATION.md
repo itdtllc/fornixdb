@@ -37,7 +37,7 @@ canonical small-model acceptance test) and tell users to drive it. A best-effort
 autonomous nudge in the system prompt can still help, but treat it as a bonus,
 not load-bearing. A capable model needs neither crutch.
 
-## Two integration surfaces
+## Three integration surfaces
 
 1. **CLI** — any AI that can run a shell command can use the memory with no
    code at all: `python3 -m fornixdb recall|timeline|store|show|...`
@@ -54,15 +54,18 @@ not load-bearing. A capable model needs neither crutch.
    `claude mcp add fornixdb -- fornixdb-mcp` (or point the client's
    `mcpServers` config at the `fornixdb-mcp` command; `--db`/`$FORNIXDB_DB`
    selects the store). The server speaks newline-delimited JSON-RPC over
-   stdio with zero dependencies, exposes the nine contracts plus `show_memory`
-   for the gist→detail drill-down, the Sleep/Dream tools (`dream`, `supersede`),
-   the Markdown-bridge tools (`import_markdown`, `export_markdown`), and ships the system-prompt guidance below
+   stdio with zero dependencies, exposes the tools below plus `show_memory`
+   for the gist→detail drill-down, the Sleep/Dream tools (`dream`, `supersede`)
+   and the Markdown-bridge tools (`import_markdown`, `export_markdown`), and ships the system-prompt guidance below
    as MCP `instructions` so clients get the behavioral rules automatically.
    The MCP client's own tool-approval prompt serves as the shell-side write
-   gate. See `fornixdb/adapters/mcp_server.py`. **After updating FornixDB while
+   gate. See `fornixdb/adapters/mcp_server.py`. **After updating FornixDB (`fornixdb upgrade`) while
    an MCP client is connected, restart/reconnect the server** (e.g. `/mcp` in
    Claude Code) so it reloads the new code — a long-lived server process keeps
    the old modules in memory and new symbols will `ImportError` until it does.
+
+A fourth way, for clients with no store of their own: the same tools over HTTPS
+from a server you run yourself. See [HOSTING.md](HOSTING.md).
 
 Either way, the integration must obey the binding rules at the bottom.
 
@@ -87,8 +90,14 @@ contracts are the point.
 | `mark_irrelevant(ref, query)` | **Negative feedback.** A hit `recall_memory` returned was irrelevant to the query: downweight it for similar future queries ONLY (it stays fully ranked elsewhere). Retractable, never a delete. Use when a wrong hit keeps crowding out the right one. | `mark_irrelevant` / `irrelevant` |
 | `forget_memory(title)` | Retire a memory: tombstoned and gone from listings/recall, but recoverable. Never a hard delete. | `tombstone` |
 | `memory_usage()` | Disk space of this AI's store (db + archives, cap, count) PLUS the machine-wide rollup: every store on the box by label, and the total. | `budget status` |
+| `recent_writes()` | What this session saved, in order, marking what has since been superseded. Use it at a checkpoint to find duplicates among your own writes. | this connection's writes |
+| `memory_value()` | How useful the memory has been: its token cost, its reach, and how many pushed memories were really used. | `value` |
 | `shrink_memory(target_mb)` | **Owner-consented true deletion.** "Reduce this space to X MB" — shrink once to the named size (compress, then forget least-salient-first, feedback last, vacuum). Only on the owner's explicit request; never changes the standing cap. | `budget shrink` |
 | *(startup, not a tool)* `startup_context()` | Injected as a system message once per session: the memory how-to, the current listing, and the capture-policy instruction read from the store. | `brief` or listing + `capture_mode` |
+
+The live senses (`look`, `feel`, `see`, `recaption`) are off by default because they
+reach a camera, sensors or a local model. Turn one on with `fornixdb tools enable
+NAME`; [SENSES.md](SENSES.md) describes them.
 
 ### Markdown bridge tools (optional)
 
@@ -110,8 +119,8 @@ integrations before the split; don't merge the tools.
 ### Token budget
 
 `fornixdb tokens` estimates what the integration adds to every prompt: tool
-schemas + startup context are the fixed per-session cost (≈1.7k tokens for
-the stock MCP surface), each recall adds its result (capped by `max_chars`).
+schemas, instructions and startup context are the fixed per-session cost (about
+3,000 tokens for the stock MCP surface on a new store), each recall adds its result (capped by `max_chars`).
 On LOCAL models this is paid in prefill time every turn — keep tool
 descriptions tight and the startup listing lean. The savings side of the
 ledger: one recall replaces the user re-explaining history or the AI

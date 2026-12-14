@@ -793,6 +793,14 @@ def main(argv: list[str] | None = None) -> int:
                                        "beside the store, if present)")
     bkp.add_argument("--verify", metavar="FILE",
                      help="report what a backup file holds instead of making one")
+    upg = sub.add_parser("upgrade", help="install a new FornixDB version, with AI sessions "
+                                         "still open: backs up the stores, checks the new "
+                                         "version, puts the old one back if it fails")
+    upg.add_argument("source", nargs="?",
+                     help="a version (1.19.0), a wheel or folder, or an https address "
+                          "(default: the newest release on GitHub)")
+    upg.add_argument("--check", action="store_true",
+                     help="only say whether there is a newer version")
     ssp = sub.add_parser("secrets-scan", help="list memories that look like they "
                                               "hold a password, key or token "
                                               "(masked; changes nothing)")
@@ -1015,6 +1023,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "backup":
         return _backup_cmd(args)
+
+    if args.cmd == "upgrade":
+        from . import upgrade
+        try:
+            return upgrade.run(args.source, db=args.db, check=args.check,
+                               say=lambda t: print(t, flush=True))
+        except upgrade.UpgradeError as e:
+            print(f"upgrade: {e}", file=sys.stderr)
+            return 1
 
     # `configure` is meant to be launched argument-free (the fornix-config
     # wrapper). With no explicit --db, resolve which store to configure from the

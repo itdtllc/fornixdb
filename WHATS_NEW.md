@@ -3,6 +3,19 @@
 The short version, newest first. The latest is on the [main page](README.md#whats-new),
 and [CHANGELOG.md](CHANGELOG.md) has every change in detail.
 
+## 1.18.0: every AI session sees the same task list (December 2026)
+
+When you work with several AI sessions, one often says a job is still open after another
+finished it. Now a task is one shared list of steps. Any session can mark a step done, and the
+others see who did it and when. If a session finishes something and forgets to mark it, FornixDB
+reminds it. It works on one computer with nothing to set up. With
+[your own server](HOSTING.md#4-connect-a-machine-sync), all your computers and connected
+assistants share the list. [How to use it](README.md#shared-tasks).
+
+*For example:* a session on your laptop fixes the website's contact form and marks that step
+done. The session on your desktop hears about it at your next message, and doesn't offer to fix
+it again.
+
 ## 1.17.0: any AI can leave a note (December 2026)
 
 If you run your own FornixDB server, a web chat could already leave a note for one of your

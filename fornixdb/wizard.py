@@ -135,7 +135,10 @@ def build_plan(store, ask, out, *, db_path=None) -> list[dict]:
         plan.append({"label": "disk_budget_mb", "old": cur_budget, "new": new_budget,
                      "apply": lambda v=new_budget: set_config(store, "disk_budget_mb", v)})
     if new_budget != "off":
-        cur_pol = get_config(store, "budget_policy", "prune") or "prune"
+        from .budget import policy
+        cur_pol = policy(store)                  # what applies now, set or not
+        out("  at the cap, freeze stops saving new memories; prune forgets the")
+        out("  least important ones for good.")
         new_pol = _ask_keep(ask, out, "at the cap", cur_pol, ("prune", "freeze"))
         if new_pol != cur_pol:
             plan.append({"label": "budget_policy", "old": cur_pol, "new": new_pol,
@@ -181,6 +184,8 @@ def build_plan(store, ask, out, *, db_path=None) -> list[dict]:
     n_on = sum(1 for t in TOOLS if t["name"] not in disabled)
     out(f"\nMCP tools: {n_on}/{len(TOOLS)} advertised "
         f"({len(optional)} optional, core always on).")
+    out("  minimal leaves only saving and recall: no shared tasks, reminders or")
+    out("  forgetting through MCP.")
     mode = _ask_keep(ask, out, "MCP tools", "keep", ("keep", "minimal", "custom"))
     if mode == "minimal":
         for t in optional:
@@ -208,10 +213,31 @@ def build_plan(store, ask, out, *, db_path=None) -> list[dict]:
 
 
 def _ask_mode(ask, out, current: str) -> str:
-    out("  push: memories go up; only corrections to what this store holds come")
-    out("        back. `fornixdb recall --hosted` asks the server for the rest.")
+    out("  push: memories go up. Only corrections to what this store holds and")
+    out("        notes left for this computer come back. `fornixdb recall")
+    out("        --hosted` asks the server for the rest.")
     out("  both: every memory on the server is copied into this store too.")
     return _ask_keep(ask, out, "sync mode", current, ("push", "both"))
+
+
+def _inbox_step(plan, ask, out, db_path, cfg, new_mode: str) -> None:
+    """Notes left for this computer: on by default in push mode. Two-way
+    fetches everything, so there is nothing to ask."""
+    if new_mode != "push":
+        return
+    from . import sync as sy
+    cur = "off" if (cfg or {}).get("inbox") is False else "on"
+    out("  notes: an AI connected to your server can leave this computer a note.")
+    new = _ask_keep(ask, out, "receive notes", cur, ("on", "off"))
+    if new == cur:
+        return
+
+    def apply():
+        c = sy.load(db_path)                 # as the steps before this left it
+        sy.save(db_path, c["url"], c["token"], ca_file=c.get("ca_file"),
+                insecure_lan=bool(c.get("insecure_lan")), mode=sy.mode(c),
+                inbox="auto" if new == "on" else {})
+    plan.append({"label": "receive notes", "old": cur, "new": new, "apply": apply})
 
 
 def _sync_step(plan, store, ask, out, db_path) -> None:
@@ -221,7 +247,8 @@ def _sync_step(plan, store, ask, out, db_path) -> None:
     cur = cfg["url"] if cfg else "off"
     cur_mode = sy.mode(cfg) if cfg else "push"
     out("\nSync with your own FornixDB server (optional; see HOSTING.md):")
-    out("  sends this store's memories to a server you run. Off = local only.")
+    out("  sends this store's memories to a server you run, and shares one task")
+    out("  list between your computers. Off = local only.")
     while True:
         ans = ask(f"  sync [{cur}] (Enter keeps; a server URL turns it on; "
                   "'off' stops) ").strip()
@@ -231,6 +258,7 @@ def _sync_step(plan, store, ask, out, db_path) -> None:
                 if new != cur_mode:
                     plan.append({"label": "sync mode", "old": cur_mode, "new": new,
                                  "apply": lambda: sy.set_mode(db_path, store.conn, new)})
+                _inbox_step(plan, ask, out, db_path, cfg, new)
             return
         if ans.lower() == "off":
             if cfg:
@@ -258,6 +286,7 @@ def _sync_step(plan, store, ask, out, db_path) -> None:
             sy.save(db_path, u, t, mode=m)
             sy.enable_journal(store.conn)
         plan.append({"label": "sync", "old": cur, "new": f"{url} ({m})", "apply": apply})
+        _inbox_step(plan, ask, out, db_path, cfg, m)
         out("  (after applying, run `fornixdb sync` once, or let the next "
             "session end do it)")
         return

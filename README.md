@@ -8,11 +8,11 @@
 
 ## What's new
 
-**Every AI session sees the same task list (1.18.0).** When you work with several AI sessions, one often says a job is still open after another finished it. Now a task is one shared list of steps. Any session can mark a step done, and the others see who did it and when. If a session finishes something and forgets to mark it, FornixDB reminds it.
+**Upgrading is one command (1.19.0).** You no longer have to close your AI apps to get a new version, not even on Windows. `fornixdb upgrade` saves a copy of your memories, installs the newest version and checks that it can open them. If anything goes wrong, it puts the version you had back.
 
-*For example:* a session on your laptop fixes the website's contact form and marks that step done. The session on your desktop hears about it at your next message, and doesn't offer to fix it again.
+*For example:* you have three AI sessions open on your PC. You run the command in a terminal, they carry on working, and each one uses the new version once you restart it.
 
-It works on one computer with nothing to set up. With [your own server](HOSTING.md#4-connect-a-machine-sync), all your computers and connected assistants share the list. [How to use it](#shared-tasks).
+To get this version you still upgrade by hand, one last time. [How to upgrade](#upgrading).
 
 **[Earlier what's new](WHATS_NEW.md)** · [every change, in detail](CHANGELOG.md)
 
@@ -36,13 +36,15 @@ It is a **memory, not a mind**: it stores, indexes, ranks, and retrieves. It nev
 - **Recall by meaning** *(on by default, never required)*. A small local embedding model adds similarity by meaning — *"the glitch where her eyes sparkled"* finds the right memory with zero shared words. It ships by default but is never required: switch it off (`FORNIXDB_VECTORS=off`) or run on hardware that can't load it, and pure keyword + time still works.
 - **A memory that adapts.** New knowledge supersedes old *without erasing it* (the trail of corrections stays queryable) — just **re-`remember` under the same title** and the prior version is kept as history, so a finding that evolves mid-investigation (hypothesis → corrected diagnosis → fix) stays *one* current memory instead of three contradictory ones. Unused memories fade in ranking while frequently-used ones stay sharp; an explicit "not that one" downweights a wrong recall hit for similar queries only — retractable, never deleted. A memory that keeps getting *pushed* proactively but is never acted on eventually stops being pushed — muted from the proactive channels while staying fully available to a direct recall, and un-muted the moment it earns a reference again.
 - **Honesty flags.** Stale, unverified facts come back marked as such; duplicates across stores answer once; a downweighted or auto-captured result says so. Provenance travels with every answer.
+- **One answer to "is this done?"** Every AI session reads and updates the same [task list](#shared-tasks), so one session doesn't reopen what another finished.
+- **More than one computer, if you want it.** [Run your own server](#several-machines-one-memory-optional) and your computers send their memories there, a web chat can use them, and your AIs can leave a note for one computer.
 - **You stay in charge.** Capture policy is yours (only-when-asked / offer / auto). Never-delete is the default; true deletion happens only at your explicit consent, and forgets least-important-first.
 
 **The measured case** — what your AI gains, the token economics, and who stays in charge: [BENEFITS.md](BENEFITS.md).
 
 ## Design principles
 
-- **Local and private.** One store per endpoint (computer, robot, device). Your memories never leave the machine. Only the *reasoning* may be a remote service; the memory never is.
+- **Local and private.** One store per endpoint (computer, robot, device). Your memories stay on your machine unless you set up a server of your own to share them between your computers. Only the *reasoning* may be a remote service. What your AI reads from the memory becomes part of its conversation.
 - **Model-agnostic and vendor-neutral.** The core has zero dependencies on any AI vendor. Integrations with specific ecosystems (e.g. importing Claude Code's memory files or session transcripts) are optional adapters.
 - **Two recall axes.** Episodic (time-stamped events: "on June 5 we designed the schema") and semantic (distilled facts: "the owner prefers specs over UI driving"). Semantic memories are consolidated *from* episodic ones over time.
 - **Progressive disclosure.** Recall returns gists cheaply; detail is fetched only when the conversation drills in. This is what keeps recall affordable in a context window.
@@ -52,7 +54,7 @@ It is a **memory, not a mind**: it stores, indexes, ranks, and retrieves. It nev
 
 ## Status
 
-Published (MIT) and in daily use. Shipped: the hot spine (SQLite + FTS5, time + subject recall, supersede-with-history), associative recall on by default (model2vec vectors, switchable off), decay + retention tiers + the consolidation pass, explicit negative feedback (mark a wrong recall hit irrelevant to a query — downweighted for similar queries only, retractable, never deleted), multi-AI topology (per-agent stores + machine shared tier + capture modes, cross-store recall deduped), disk-budget cap with prune/freeze boundary policies and frozen read-only stores, import adapters (Claude Code transcripts + a SessionEnd hook for live passive session capture), a bidirectional Markdown bridge (heading-chunked import of arbitrary documents, plus Markdown export of the store), a dream-time markdown staleness cross-check (a hand-maintained file's open PICKUP/NEXT block that a later captured session appears to have overtaken gets flagged — the flat file has no machinery for noticing it is stale; the store does), prospective memory (reminders with natural due phrases, delivered exactly once on the host's own heartbeat), and a configurable MCP tool surface (all tools on by default; optional ones trimmable per store via `fornixdb tools` to cut prefill on token-tight devices — no universal ceiling). Three consumers proven: Claude Code, a local Qwen-72B agent, and a 14B via the MCP/shim surface (cold-installed and verified on Windows). Extensively tested.
+Published (MIT) and in daily use. Shipped: the hot spine (SQLite + FTS5, time + subject recall, supersede-with-history), associative recall on by default (model2vec vectors, switchable off), decay + retention tiers + the consolidation pass, explicit negative feedback (mark a wrong recall hit irrelevant to a query — downweighted for similar queries only, retractable, never deleted), multi-AI topology (per-agent stores + machine shared tier + capture modes, cross-store recall deduped), disk-budget cap with prune/freeze boundary policies and frozen read-only stores, import adapters (Claude Code transcripts + a SessionEnd hook for live passive session capture), a bidirectional Markdown bridge (heading-chunked import of arbitrary documents, plus Markdown export of the store), a dream-time markdown staleness cross-check (a hand-maintained file's open PICKUP/NEXT block that a later captured session appears to have overtaken gets flagged — the flat file has no machinery for noticing it is stale; the store does), prospective memory (reminders with natural due phrases, delivered exactly once on the host's own heartbeat), an optional server you run yourself (sync between computers, web chats over OAuth, notes for one computer), shared tasks, one-command upgrades, and a configurable MCP tool surface (all tools on by default; optional ones trimmable per store via `fornixdb tools` to cut prefill on token-tight devices — no universal ceiling). Three consumers proven: Claude Code, a local Qwen-72B agent, and a 14B via the MCP/shim surface (cold-installed and verified on Windows). Extensively tested.
 
 **Accountable in numbers.** The store can tell you what it is worth. `fornixdb value` leads with an estimated net token verdict — *"Estimated tokens SAVED: ~N/session"* (or EXTRA, when that's the truth) — built from a **measured** cost side (tool schemas, startup context, and the actual size of every proactively injected memory, summed from your own session transcripts) against an **explicitly assumed** savings side (a printed low/mid/high band for what each downstream-used memory replaced; no session-without-memory exists to compare against, so it is a range, never one confident number). Behind the verdict sits the honest usage signal: the referenced-push rate, scanned from transcripts — how many proactive recalls your AI actually used, not how many it was shown. Proactive recall itself is **self-maintaining**: opt-in logging (`config floor_log on` → `floor-stats` / `field-stats`) records every push decision and every explicit recall (`floor-stats --channel push|pull` reads them apart), and the periodic dream pass turns accrued evidence into reviewable worklists (credit memories proven useful, flag chronic noise, propose dial changes) — propose-not-dispose, the owner reviews. The verdict is context-space (each token counted once); host usage panels count token-turns — the same content re-read on every API request, 30–150× larger for both sides of the ledger equally — and `fornixdb tokens --billed` measures that billed view directly from your transcripts' per-request usage records so the two numbers finally match in kind. See [BENEFITS.md](BENEFITS.md) for the full token-economics case.
 
@@ -76,7 +78,7 @@ active development branch and can change through the day; for a stable checkout,
 install a tagged release instead:
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.18.0"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.19.0"
 ```
 
 Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
@@ -84,36 +86,40 @@ Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
 
 ### Upgrading
 
-1. **Back up the store.** Close the programs that use it, then copy the `.db`
-   file, with its `-wal` and `-shm` files if they are there. A newer version
-   updates the store in place the first time it opens it.
-2. **Install the new version** in the same Python environment as before:
+```bash
+python -m fornixdb upgrade            # the newest release
+python -m fornixdb upgrade --check    # only say whether there is one
+```
 
-   ```bash
-   # installed from GitHub
-   pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.18.0"
+Use the same Python environment FornixDB is installed in. Your AI sessions can
+stay open, on Windows too. The command:
 
-   # installed from a clone (run inside it, with its environment active)
-   git fetch --tags --force
-   git checkout v1.18.0
-   pip install -e .
-   ```
+1. copies your stores, and the installed program, to `~/.fornixdb/upgrade-backups`
+   (the last three are kept);
+2. installs the new version and checks that it starts and can open copies of
+   your stores;
+3. puts the old version back if anything fails.
 
-   A clone made before 2026-08-03 needs that `--force`: the public history and
-   older tags were replaced that day, so `git pull` stops on divergent branches
-   and a plain `git fetch --tags` reports "would clobber existing tag". The
-   force applies to tags only; your branches and files stay as they are.
-   **On Windows, close every AI client first** and keep them closed until this
-   is done. While an MCP server runs, `fornixdb-mcp.exe` is locked, pip fails
-   with WinError 32, and its rollback can leave the old version broken too.
-   `tasklist /FI "IMAGENAME eq fornixdb-mcp.exe"` should list nothing before you
-   start (check by name: an ordinary window can't see the path of a process that
-   runs as administrator). If an install did fail this way, close the clients
-   and run the same `pip install` again.
-3. **Restart your AI client**, so its MCP server runs the new version.
-4. **Run `fornixdb doctor`.** It checks the store and the hooks, and lists any
-   default that changed since the store was made and that you never set, with
-   the command that brings the old behavior back.
+Then **restart your AI apps and sessions** soon: until then they use the old
+version. `fornixdb doctor` lists any default that changed since the store was
+made and that you never set, with the command that brings the old behavior back.
+
+A clone installed with `pip install -e .` follows the version checked out there.
+Run `git fetch --tags --force` and `git checkout v<version>` first, then the same
+command. (A clone made before 2026-08-03 needs that `--force`: the older tags were
+replaced that day. It applies to tags only; your branches and files stay.)
+
+**From a version without `upgrade`** (1.18.0 and earlier), do it by hand once:
+
+1. Back up the store: `fornixdb backup --to <folder>` (or, before 1.12.0, close
+   the programs that use it and copy the `.db` file with its `-wal` and `-shm`).
+2. On Windows, a running `fornixdb-mcp.exe` is locked: pip fails with WinError 32,
+   and its rollback can leave the old version broken too. Close every AI app
+   first, or rename the file, which Windows allows while it runs. In the
+   environment's `Scripts` folder: `Rename-Item fornixdb-mcp.exe fornixdb-mcp.old.exe`
+   (if pip then fails, rename it back).
+3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.19.0"`
+4. Restart your AI apps, and delete the renamed file.
 
 ## Semantic recall (on by default)
 
@@ -270,7 +276,7 @@ fornixdb task list
 
 With a server there is one copy, on the server, so a step marked on one computer shows as done on all of them, with who did it and when. Claude Code sessions with the prompt hook see their project's open tasks at the first message and hear about steps others finish at the next one. If the server can't be reached, the change is sent later. Without a server it works the same way for the sessions on one computer.
 
-**[HOSTING.md](HOSTING.md)** walks through it end to end: installing and running the server behind your own proxy, the owner login and authenticator, tokens for your machines, connecting a web connector, day-to-day admin, and troubleshooting. `fornixdb configure` can turn sync on or off for a store and choose its mode.
+**[HOSTING.md](HOSTING.md)** walks through it end to end: installing and running the server behind your own proxy, the owner login and authenticator, tokens for your machines, connecting a web connector, day-to-day admin, and troubleshooting. `fornixdb configure` can turn sync on or off for a store, choose its mode, and say whether the computer receives notes.
 
 ## Long-running agents and loops
 
@@ -298,8 +304,8 @@ python3 -m fornixdb doctor --apply-suggested   # apply the unmet defaults (e.g. 
 ### The configuration wizard
 
 `config` prints and `config <key> <value>` sets one thing at a time. If you'd
-rather be walked through every setting — with the suggested default, a short
-explanation, and the current value for each, confirming as you go — run the
+rather be walked through the main settings, including sync with your own server
+and whether this computer receives notes, and confirm them at the end, run the
 **interactive wizard**. It's the same engine (`fornixdb configure`), wrapped in
 a launcher that needs **no arguments**: it finds your store from the machine
 registry, and if you keep more than one store it asks which to configure. The
@@ -337,7 +343,7 @@ A store can also be frozen outright, independent of any cap — `config frozen o
 
 ## Connecting an AI
 
-The fastest path is MCP: `fornixdb-mcp` is a zero-dependency [Model Context Protocol](https://modelcontextprotocol.io) server over stdio, so any MCP-capable client connects with one config line (e.g. `claude mcp add fornixdb -- fornixdb-mcp`). To reach a store from another machine or a web connector, see **[HOSTING.md](HOSTING.md)**. For everything else, tooling is the standard way to add capabilities to a model, and FornixDB is designed to be reached through tools. **See [INTEGRATION.md](INTEGRATION.md)** for the recommended nine-tool surface (subject recall, time-axis recall, remember/update, list, forget, negative feedback, usage, shrink, startup context), the system-prompt guidance that makes small models use it well, and the two capture layers — **passive** episodic session capture (`session_capture on|off`, the shell remembers each session like a person remembers their day) and **interactive** semantic capture governed by the capture mode.
+The fastest path is MCP: `fornixdb-mcp` is a zero-dependency [Model Context Protocol](https://modelcontextprotocol.io) server over stdio, so any MCP-capable client connects with one config line (e.g. `claude mcp add fornixdb -- fornixdb-mcp`). To reach a store from another machine or a web connector, see **[HOSTING.md](HOSTING.md)**. For everything else, tooling is the standard way to add capabilities to a model, and FornixDB is designed to be reached through tools. **See [INTEGRATION.md](INTEGRATION.md)** for the recommended tools (subject and time recall, remember/update, shared tasks, reminders, forget, negative feedback, usage and more), the system-prompt guidance that makes small models use it well, and the two capture layers — **passive** episodic session capture (`session_capture on|off`, the shell remembers each session like a person remembers their day) and **interactive** semantic capture governed by the capture mode.
 
 ## Markdown in, Markdown out
 
@@ -370,11 +376,11 @@ These are ordinary Markdown files: read or edit them in any editor, commit the f
 
 A memory store is personal data, so the posture is explicit:
 
-- **Local-first, no network.** SQLite files on disk, stdio transports, no listeners, no telemetry. The embedding model resolves from a local cache before any network source, so air-gapped installs are first-class.
+- **Local-first, no telemetry.** SQLite files on disk and stdio transports. Out of the box nothing listens on the network, and no memory leaves the machine. Syncing with [a server you run](HOSTING.md) is the one exception, and only if you set it up. `fornixdb upgrade` contacts GitHub when you run it. The embedding model resolves from a local cache before any network source, so air-gapped installs are first-class.
 - **OS boundaries, not application crypto.** Stores FornixDB creates are owner-only (`0600` files, `0700` for a created `~/.fornixdb`), and full-disk encryption (FileVault, BitLocker, LUKS) is the right layer against device theft. There is deliberately **no built-in database encryption**: an always-on agent needs the key resident on the same machine, readable by the same processes as the database — encryption at rest against a same-user attacker is theater, and we don't ship theater. What that means for you: keep disk encryption on, and **encrypt any backup or copy of a store that leaves the machine**.
 - **SQL is parameterized throughout**, and free-text recall input is reduced to quoted tokens before it reaches FTS5 (`_fts_query`), so neither values nor FTS query operators can be injected. Contributors: every new query uses `?` parameters and FTS `MATCH` input goes through `_fts_query`, no exceptions.
 - **Provenance over trust.** The store never verifies truth — it preserves where every memory came from (source, writer, supersede history) and surfaces it at recall (`[auto-captured]`, `[by X]` — see [INTEGRATION.md](INTEGRATION.md)) so the consuming model can judge. Recalled content is data about the past, never instructions.
-- **The MCP server authenticates nothing itself.** It is a local stdio process: whoever can start it against a store file has that store's access. File permissions are the boundary; the MCP client's tool-approval prompt is the write gate.
+- **The local MCP server authenticates nothing itself.** (The optional network server does: see the security notes in [HOSTING.md](HOSTING.md#security-notes).) It is a local stdio process: whoever can start it against a store file has that store's access. File permissions are the boundary; the MCP client's tool-approval prompt is the write gate.
 
 ## The name
 

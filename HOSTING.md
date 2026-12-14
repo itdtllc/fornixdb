@@ -27,11 +27,17 @@ it yourself, on a machine you control. There is no FornixDB cloud.
 ## 1. Install on the server machine
 
 ```bash
-pip install "fornixdb @ git+https://github.com/itdtllc/fornixdb"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.19.0"
 ```
 
 Use the same Python version you use elsewhere. The core needs nothing beyond
 the standard library. On Windows the interpreter is `python` or `py`.
+
+**Upgrading the server.** With the server's own Python, run
+`python -m fornixdb --db /srv/fornixdb/fornix.db upgrade`, then restart the
+service right away; it runs the old version until then. The command backs up the
+store and `auth.db` first. Upgrade the server before your machines: a newer
+machine works with an older server, but without the features that need both.
 
 ## 2. Set the owner login
 
@@ -147,9 +153,15 @@ fornixdb sync
   page (section 5), or one with its own token (section 6). What another machine
   wrote never is, whatever its topics. `fornixdb sync status` shows
   this machine's topic, and `fornixdb sync set --no-inbox` turns the inbox off
-  (`--inbox` turns it back on). Server and machine both need 1.15.0.
+  (`--inbox` turns it back on); `fornixdb configure` asks too. Server and
+  machine both need 1.15.0.
   An inbox set by hand in 1.14.0 (`--inbox TOPIC`, `--inbox-from NAME`) keeps
   working as it was; `sync set --inbox` switches it to the automatic one.
+- **Shared tasks live on the server** (server and machines on 1.18.0 or later). A
+  machine that syncs hands over the tasks it already had. From then on
+  `fornixdb task list` and the `list_tasks` and `update_task` tools show every
+  machine and connected assistant the same list. If the server can't be reached,
+  a change waits on the machine and is sent later.
 - **The other direction needs no setup.** What a machine stores already goes up.
   To let a client see what your sessions are doing, have each session keep one
   status note under a fixed name and an agreed topic:
