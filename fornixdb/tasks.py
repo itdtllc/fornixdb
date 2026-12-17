@@ -789,8 +789,8 @@ def _step_name(name: str, s: dict) -> str:
 
 def _finished(store, text: str, project: str | None, here: bool) -> tuple | None:
     """(task name, step) of the open step that `text` says is finished, or None."""
-    from .consolidate import _CLOSURE_RE
-    if not text or not _CLOSURE_RE.search(text):
+    from .consolidate import _closes
+    if not text or not _closes(text):
         return None
     conn = store.conn
     if here or _server_of(conn) is None:

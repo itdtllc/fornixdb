@@ -482,10 +482,22 @@ class FornixMCP:
 
     def show_memory(self, ref: str) -> str:
         target, inner = self._target(ref)
+        note = None
+        if target is self.stores[0][1]:
+            try:
+                from ..sync import resolve_server_ref
+                inner, note = resolve_server_ref(target.conn, str(inner))
+            except Exception:
+                note = None
         mem = target.show(inner)
         if mem is None:
-            return f"no memory: {ref}"
-        out = [_line(mem, self.writer)]
+            try:
+                from ..sync import miss_hint
+                hint = miss_hint(target.conn, str(ref))
+            except Exception:
+                hint = None
+            return f"no memory: {ref}" + (f"\n{hint}" if hint else "")
+        out = ([f"note: {note}"] if note else []) + [_line(mem, self.writer)]
         if mem.get("name"):
             out.append(f"name: {mem['name']}")
         out += [f"topics: {', '.join(mem['topics'])}" if mem.get("topics") else "",
@@ -508,7 +520,11 @@ class FornixMCP:
         auto-link / near-duplicate behavior. `project` scopes the memory for
         recall; when omitted it falls back to a pinned `config active_project`
         (the MCP server can't see the host's per-session declared project)."""
-        eff_project = project or resolve_active_project(self.store, None, None)
+        from ..context import project_of_name
+        held, chain_project = project_of_name(self.store, title)
+        # a new edition of a title keeps its chain's project unless one is given
+        eff_project = project or (chain_project if held
+                                  else resolve_active_project(self.store, None, None))
         old = self.store.show(title, reinforce=False) if title else None
         new_id = self.store.store(content[:120], content, kind=kind,
                                   name=None if old else title or None,

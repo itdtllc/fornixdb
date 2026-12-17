@@ -561,13 +561,18 @@ def apply_corrections(conn: sqlite3.Connection, delta: Path, server: str, *,
         may = set(known) | vouched
         keep = _with_successors(d, set(known) | mail, only=may) & may
         delivered = len(mail - set(known))
+        fresh = sorted(keep - set(known))       # new here: notes and their editions
+        gists = {}
+        for chunk in _chunks(fresh):
+            gists.update(d.execute(f"SELECT id, gist FROM memory WHERE id IN "
+                                   f"({_q(chunk)})", chunk).fetchall())
         for chunk in _chunks(sorted(sids - keep)):
             d.execute(f"DELETE FROM memory WHERE id IN ({_q(chunk)})", chunk)
         d.commit()
     finally:
         d.close()
     if not keep:
-        return {"corrected": 0, "inserted": 0, "delivered": 0}
+        return {"corrected": 0, "inserted": 0, "delivered": 0, "arrived": []}
     with conn:
         conn.executemany("INSERT OR IGNORE INTO merge_origin(source_store, source_row, "
                          "memory_id) VALUES (?, ?, ?)",
@@ -580,8 +585,15 @@ def apply_corrections(conn: sqlite3.Connection, delta: Path, server: str, *,
     m = merge_stores(delta, conn, label=label, sync=True, keep_journal=False,
                      target_name="this store")
     _mark_newer(conn, server, keep, newer & keep)
+    # each store numbers its own rows: say which server number became which
+    # number here, so a reader told "#812" can find it (field note 2026-12-14)
+    arrived = []
+    for sid in fresh:
+        mid = from_server(conn, sid)
+        if mid is not None:
+            arrived.append({"server": sid, "local": mid, "gist": gists.get(sid) or ""})
     return {"corrected": max(0, retired() - before), "inserted": m.inserted,
-            "delivered": delivered}
+            "delivered": delivered, "arrived": arrived}
 
 
 def _verdicts(d: sqlite3.Connection) -> tuple[dict, set]:
@@ -849,7 +861,7 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
     else:
         _set_meta(conn, sync_origins=None)
     rep = {"server": cli.base, "mode": mode(cfg), "sent": 0, "fetched": 0,
-           "inserted": 0, "corrected": 0, "delivered": 0, "pages": 0}
+           "inserted": 0, "corrected": 0, "delivered": 0, "pages": 0, "arrived": []}
 
     # ---- up: everything journaled so far
     top = journal_max(conn)
@@ -909,6 +921,7 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
                                           inbox=box)
                     rep["corrected"] += c["corrected"]
                     rep["delivered"] += c["delivered"]
+                    rep["arrived"] += c.get("arrived", [])
                     rep["inserted"] += c["inserted"]
                 else:
                     m = merge_stores(name, conn, label=label, sync=True,
@@ -956,6 +969,87 @@ def _upload(cli: _SyncClient, path: Path, progress=None) -> dict:
         return r
     except PushError as e:
         raise SyncError(str(e).replace("owner-admin", "memory.write")) from e
+
+
+def from_server(conn: sqlite3.Connection, server_id) -> int | None:
+    """The id here of the server's memory #server_id, if it reached this store
+    by sync (an inbox note, a replacement, or a two-way fetch); else None.
+    Each store numbers its own memories, so the same note has two numbers."""
+    try:
+        sid = int(server_id)
+        server = _meta(conn, "sync_server_uuid")
+    except (TypeError, ValueError, sqlite3.Error):
+        return None
+    if not server:
+        return None
+    r = conn.execute("SELECT memory_id FROM merge_origin WHERE source_store = ? "
+                     "AND source_row = ?", (server, sid)).fetchone()
+    return r[0] if r else None
+
+
+def to_server(conn: sqlite3.Connection, local_id) -> int | None:
+    """The server's id for memory #local_id here, when it came from the server."""
+    try:
+        server = _meta(conn, "sync_server_uuid")
+        if not server:
+            return None
+        r = conn.execute("SELECT source_row FROM merge_origin WHERE source_store = ? "
+                         "AND memory_id = ?", (server, int(local_id))).fetchone()
+    except (TypeError, ValueError, sqlite3.Error):
+        return None
+    return r[0] if r else None
+
+
+def resolve_server_ref(conn: sqlite3.Connection, ref: str) -> tuple[str, str | None]:
+    """For `show`/`lineage`: (ref to look up here, a note for the reader or None).
+    'server:812' (or 's812') means the server's #812; a plain number that
+    is not in this store but arrived from the server under another number is
+    found by that too."""
+    raw = str(ref).strip()
+    low = raw.lower()
+    explicit = None
+    if low.startswith("server:"):
+        explicit = raw.split(":", 1)[1].strip()
+    elif len(raw) > 1 and low[0] == "s" and raw[1:].isdigit():
+        explicit = raw[1:]
+    if explicit is not None:
+        mid = from_server(conn, explicit)
+        if mid is None:
+            return raw, None            # the miss note explains
+        return str(mid), f"server #{explicit} is #{mid} in this store"
+    if raw.isdigit():
+        here = conn.execute("SELECT 1 FROM memory WHERE id = ?", (int(raw),)).fetchone()
+        mid = from_server(conn, raw)
+        if not here and mid is not None:
+            return str(mid), (f"#{raw} is not a number in this store; the server's "
+                              f"#{raw} arrived here as #{mid}")
+        if here and mid is not None and mid != int(raw):
+            return raw, (f"showing this store's #{raw}; the server's #{raw} is "
+                         f"#{mid} here (`show server:{raw}`)")
+    return raw, None
+
+
+def miss_hint(conn: sqlite3.Connection, ref: str) -> str | None:
+    """Why `show <ref>` found nothing and where to look, for a store that syncs.
+    None for a store that does not."""
+    try:
+        dbfile = next((f for _, n, f in conn.execute("PRAGMA database_list")
+                       if n == "main" and f), None)
+        cfg = load(dbfile) if dbfile else None
+    except Exception:
+        return None
+    if not cfg:
+        return None
+    raw = str(ref).strip()
+    num = raw.split(":", 1)[1] if raw.lower().startswith("server:") else (
+        raw[1:] if raw[:1].lower() == "s" and raw[1:].isdigit() else raw)
+    if not num.isdigit():
+        return ("not in this store. It may be on the server: "
+                f"`fornixdb show --hosted {raw}` or `fornixdb recall --hosted \"...\"`.")
+    return (f"not in this store. Each store numbers its memories separately, so "
+            f"#{num} may be the server's number: `fornixdb show --hosted {num}` reads "
+            f"it there. A note for this machine arrives under a new number at the "
+            f"next sync (`fornixdb sync` fetches it now).")
 
 
 def hosted_hint(conn: sqlite3.Connection) -> str | None:

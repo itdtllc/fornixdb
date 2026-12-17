@@ -450,6 +450,45 @@ class TestResolutionHeal(unittest.TestCase):
         self.assertEqual(sug["id"], task)
         self.assertEqual(sug["reason"], "resolves")
 
+    def _nudge_for(self, older_text, newer_text, link=False):
+        older = self.s.store(older_text, kind="semantic")
+        _age(self.s, older, 4)
+        embed_memory(self.s, self.emb, older)
+        newer = self.s.store(newer_text, kind="episodic")
+        if link:
+            self.s.conn.execute("INSERT INTO memory_link(memory_id, related_id, "
+                                "relation) VALUES (?, ?, 'relates')", (newer, older))
+        return older, supersede_suggestion(self.s, newer, newer_text, "episodic",
+                                           embedder=self.emb)
+
+    def test_write_time_negated_closure_is_not_a_closure(self):
+        # field note 2026-12-14: "NOT fixed yet" was read as closing a task
+        _, sug = self._nudge_for(
+            self.TASK, "optimize the prefill performance and the token "
+                       "footprint report: NOT fixed yet")
+        self.assertIsNone(sug)
+
+    def test_write_time_older_already_closed_is_not_an_open_task(self):
+        _, sug = self._nudge_for(
+            "FIXED the prefill performance and token footprint report; "
+            "planned for the next release", self.CLOSE)
+        self.assertIsNone(sug)
+
+    TERSE = ("prefill footprint report todo", "prefill footprint report done")
+
+    def test_write_time_needs_shared_subject_even_when_cosine_is_strong(self):
+        self.assertGreaterEqual(cosine(*self.emb.embed(list(self.TERSE))),
+                                RESOLUTION_STRONG_COSINE)
+        # terse pairs score high on cosine alone; with no shared subject words
+        # and no link the write-time note stays quiet...
+        older, sug = self._nudge_for(*self.TERSE)
+        self.assertIsNone(sug)
+        # ...and an explicit link between the two is enough
+        self.s.conn.execute("DELETE FROM memory")
+        older, sug = self._nudge_for(*self.TERSE, link=True)
+        self.assertIsNotNone(sug)
+        self.assertEqual(sug["id"], older)
+
     def test_write_time_near_duplicate_still_reported(self):
         # the original same-kind near-dup nudge is unchanged, now tagged
         a = self.s.store("the deploy script reads config from env", kind="semantic")

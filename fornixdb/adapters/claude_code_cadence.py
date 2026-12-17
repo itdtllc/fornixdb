@@ -226,6 +226,9 @@ def main(argv=None) -> int:
         else:
             with MemoryStore(db_path=args.db) as store:
                 block = pulse_block(store, thought, session_id, project)
+                # a session that runs tools but gets no prompts still syncs
+                from ..sync import maybe_background
+                maybe_background(args.db, store.conn)
         if block:
             # additionalContext for tool events lands next to the tool result,
             # where the next reasoning step reads it (plain stdout is NOT shown

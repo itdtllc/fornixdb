@@ -9,6 +9,39 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.20.0] - 2026-12-17
+
+*A note keeps its number.* A note that reached a computer by sync got a new number
+there, and `show` with the number it had on the server found nothing, so the
+reader concluded it never arrived. Now either number finds it.
+
+### Added
+- **`show` and `lineage` accept the server's number.** `server:812` or `s812`
+  names the server's #812, and a plain number that is not in this store finds the
+  copy sync brought here. When a number is in both, the local one is shown and a
+  note says where the server's is. The MCP `show_memory` tool does the same.
+- **`fornixdb sync` lists what arrived:** `arrived: server #812 -> #5556 here`.
+- **`lineage` shows each edition's project.**
+
+### Changed
+- **Sessions that get no prompts still sync.** Reading memory (`brief`, `recall`,
+  `timeline`, `show`, `lineage`, `task`) and the per-tool-call hook now start the
+  same background sync as the prompt hook, at most every 10 minutes. Nothing new
+  to set up.
+- **A new edition keeps its chain's project.** Storing under a name or title that
+  is already held, with no project given, keeps the earlier edition's project
+  instead of taking one from the working folder or a pinned project. Naming a
+  project still changes it.
+
+### Fixed
+- **`show` and `lineage` explain a miss.** For a store that syncs, "no memory"
+  now says the number may be the server's and how to read it there
+  (`show --hosted`), and that `fornixdb sync` fetches new notes now.
+- **Fewer false "this MIGHT close open task" notes when storing.** Negated
+  closure words ("not fixed yet") no longer count, a memory whose title already
+  says it is fixed or done is not treated as an open task, and the two memories
+  must share subject words or be linked, however similar they score.
+
 ## [1.19.0] - 2026-12-13
 
 *Upgrading is one command.* Until now an upgrade meant closing every AI app first,

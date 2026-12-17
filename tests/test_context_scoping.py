@@ -4,6 +4,7 @@ project can be DECLARED in a prompt ("continue the fornixdb project") and sticks
 for the session, with aliases bridging messy historical names."""
 
 import os
+import tempfile
 import unittest
 
 os.environ["FORNIXDB_VECTORS"] = "off"  # deterministic keyword recall
@@ -218,3 +219,39 @@ class TestTopicsAttachedInRelevantMemories(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestEditionKeepsProject(unittest.TestCase):
+    """CLI `store --name`: a new edition keeps its chain's project rather than
+    the working directory's (field note 2026-12-14)."""
+
+    def test_cwd_guess_does_not_relabel_an_edition(self):
+        import io
+        from contextlib import redirect_stderr
+        from fornixdb.cli import main
+        with tempfile.TemporaryDirectory() as d:
+            db = os.path.join(d, "m.db")
+            here = os.path.join(d, "Alpha")
+            os.mkdir(here)
+            old = os.getcwd()
+            try:
+                main(["--db", db, "--no-shared", "store", "--gist", "alpha fact",
+                      "--project", "Alpha"])
+                main(["--db", db, "--no-shared", "store", "--gist", "v1",
+                      "--name", "note", "--project", ""])
+                os.chdir(here)                # a known project's folder
+                with redirect_stderr(io.StringIO()):
+                    main(["--db", db, "--no-shared", "store", "--gist", "v2",
+                          "--name", "note"])
+                    main(["--db", db, "--no-shared", "store", "--gist", "new one",
+                          "--name", "fresh"])
+            finally:
+                os.chdir(old)
+            st = MemoryStore(db_path=db)
+            try:
+                proj = dict(st.conn.execute(
+                    "SELECT name, project FROM memory WHERE name IS NOT NULL"))
+            finally:
+                st.close()
+            self.assertIsNone(proj["note"])            # kept the chain's (none)
+            self.assertEqual(proj["fresh"], "Alpha")   # a new name still guesses

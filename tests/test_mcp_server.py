@@ -98,6 +98,18 @@ class TestProtocol(unittest.TestCase):
         self._call("remember", title="bare-note", content="Nothing pinned.")
         self.assertIsNone(self._project_of("bare-note"))
 
+    def test_a_new_edition_keeps_its_chains_project(self):
+        # field note 2026-12-14: an edition written from another place took
+        # that place's label, so one note changed project halfway
+        from fornixdb.multistore import set_config
+        self._call("remember", title="shared-task", content="v1, no project")
+        set_config(self.srv.store, "active_project", "elsewhere")
+        self._call("remember", title="shared-task", content="v2 from elsewhere")
+        self.assertIsNone(self._project_of("shared-task"))
+        self._call("remember", title="shared-task", content="v3 moved on purpose",
+                   project="videos")                     # an explicit project wins
+        self.assertEqual(self._project_of("shared-task"), "videos")
+
     def test_remember_many_batch_project_with_per_item_override(self):
         self._call("remember_many", project="videos", items=[
             {"title": "b1", "content": "batch one"},

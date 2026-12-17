@@ -65,6 +65,18 @@ _TASK_RE = re.compile(
     r"\b(tasks?|to-?dos?|backlog|remaining|next steps?|to build|to add|"
     r"should build|needs? to|planned|plan to|open items?|wip|in progress|"
     r"pending|investigate)\b", re.I)
+# "NOT fixed yet", "isn't done", "never finished": a closure word under a
+# negation says the opposite. Up to two words may sit between ("not yet fixed").
+_NEGATED_RE = re.compile(r"\b(not|no|never|isn't|aren't|wasn't|hasn't|haven't|"
+                         r"didn't|won't|yet to)\W+(?:\w+\W+){0,2}$", re.I)
+
+
+def _closes(text: str | None) -> bool:
+    """True when `text` carries closure language that is not negated."""
+    for m in _CLOSURE_RE.finditer(text or ""):
+        if not _NEGATED_RE.search(text[max(0, m.start() - 40):m.start()]):
+            return True
+    return False
 
 # Subject-overlap corroboration for WEAK pairs (2026-08-01). In a store whose
 # rows all come from a handful of long-running projects, cosine just above
@@ -609,7 +621,7 @@ def _resolution_scan(store: MemoryStore, exclude_ids: set[int]) -> list:
             older, newer = (a, b) if (a["recorded_time"] or "") <= (b["recorded_time"] or "") \
                 else (b, a)
             if not (_TASK_RE.search(head[older["id"]])
-                    and _CLOSURE_RE.search(head[newer["id"]])):
+                    and _closes(head[newer["id"]])):
                 continue
             if not _lifecycle_pair_ok(older["kind"], older["source"],
                                       newer["kind"], newer["source"]):
@@ -1391,7 +1403,11 @@ def supersede_suggestion(store: MemoryStore, new_id: int, text: str,
             "SELECT gist, detail, kind, source FROM memory WHERE id = ?",
             (new_id,)).fetchone()
         new_head = _headline(new_row["gist"], new_row["detail"]) if new_row else text
-        if _CLOSURE_RE.search(new_head):
+        if _closes(new_head):
+            linked = {r[0] for r in store.conn.execute(
+                "SELECT related_id FROM memory_link WHERE memory_id = ? UNION "
+                "SELECT memory_id FROM memory_link WHERE related_id = ?",
+                (new_id, new_id))}
             for mid, cos in matches:
                 if cos < RESOLUTION_COSINE:
                     break
@@ -1405,10 +1421,21 @@ def supersede_suggestion(store: MemoryStore, new_id: int, text: str,
                         new_row["kind"] if new_row else kind,
                         new_row["source"] if new_row else None):
                     continue
-                if row and not _subject_corroborated(
-                        cos, _headline(row["gist"], row["detail"]), new_head):
+                old_head = _headline(row["gist"], row["detail"]) if row else ""
+                # At write time this note is printed for one memory with no
+                # owner review, and in a store of a few long projects nearly
+                # every pair clears the strong cosine. So unless the two are
+                # linked, they must also share subject words whatever the
+                # cosine (field note 2026-12-14: shared words alone fired).
+                if row and mid not in linked and (
+                        len(_subject_words(old_head) & _subject_words(new_head))
+                        < RESOLUTION_MIN_SUBJECT_OVERLAP):
                     continue
-                if row and _TASK_RE.search(_headline(row["gist"], row["detail"])):
+                # an older memory whose own title already says it closed is
+                # not an open task ("FIXED on branch …, planned as 1.16.0")
+                if row and _closes(row["gist"]):
+                    continue
+                if row and _TASK_RE.search(old_head):
                     return {"id": row["id"], "gist": row["gist"],
                             "cosine": round(cos, 3), "reason": "resolves"}
         return None

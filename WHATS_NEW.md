@@ -3,6 +3,15 @@
 The short version, newest first. The latest is on the [main page](README.md#whats-new),
 and [CHANGELOG.md](CHANGELOG.md) has every change in detail.
 
+## 1.19.0: upgrading is one command (December 2026)
+
+You no longer have to close your AI apps to get a new version, not even on Windows.
+`fornixdb upgrade` saves a copy of your memories, installs the newest version and checks that it
+can open them. If anything goes wrong, it puts the version you had back.
+
+*For example:* you have three AI sessions open on your PC. You run the command in a terminal,
+they carry on working, and each one uses the new version once you restart it.
+
 ## 1.18.0: every AI session sees the same task list (December 2026)
 
 When you work with several AI sessions, one often says a job is still open after another

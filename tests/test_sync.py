@@ -348,7 +348,7 @@ class TestPushOnly(SyncCase):
                            page)
             uid = store_uuid(s.conn)
         r = sy.apply_corrections(a.conn, page, uid, label="server")
-        self.assertEqual(r, {"corrected": 0, "inserted": 0, "delivered": 0})
+        self.assertEqual(r, {"corrected": 0, "inserted": 0, "delivered": 0, "arrived": []})
         self.assertEqual(gists(a), ["mine"])
 
     def test_switching_modes(self):
@@ -808,6 +808,54 @@ class TestAutomaticInbox(SyncCase):
         web.remember("plan", "v2", topics=["for-laptop"])
         self.sync("laptop")
         self.assertEqual(gists(a, live_only=True), ["v2"])
+
+    def test_a_note_is_found_by_its_server_number(self):
+        # field note 2026-12-14: a note arrived under a new number, so `show`
+        # with the server's number said "no memory" and the reader thought it
+        # never came
+        a = self.machine("laptop")
+        for i in range(5):                       # make the two numberings differ
+            a.store(f"local {i}")
+        web = self.assistant()
+        web.remember("plan", "v1", topics=["for-laptop"])
+        with self.server() as s:
+            sid = s.conn.execute("SELECT id FROM memory WHERE gist = 'v1'").fetchone()[0]
+        rep = self.sync("laptop")
+        local = a.show("plan")["id"]
+        self.assertNotEqual(local, sid)
+        self.assertEqual([(x["server"], x["local"], x["gist"]) for x in rep["arrived"]],
+                         [(sid, local, "v1")])
+        self.assertEqual(sy.from_server(a.conn, sid), local)
+        self.assertEqual(sy.to_server(a.conn, local), sid)
+        for ref in (f"server:{sid}", f"s{sid}"):
+            self.assertEqual(sy.resolve_server_ref(a.conn, ref)[0], str(local))
+        # a later edition arrives and is reported too
+        web.remember("plan", "v2", topics=["for-laptop"])
+        rep = self.sync("laptop")
+        self.assertEqual([x["gist"] for x in rep["arrived"]], ["v2"])
+        # a number that is nowhere here points to the server
+        self.assertIn("show --hosted 99999", sy.miss_hint(a.conn, "99999"))
+
+    def test_a_plain_number_that_clashes_says_which_is_which(self):
+        a = self.machine("laptop")
+        self.assistant().remember("n", "the note", topics=["for-laptop"])
+        with self.server() as s:
+            sid = s.conn.execute("SELECT id FROM memory WHERE gist = 'the note'"
+                                 ).fetchone()[0]
+        while a.conn.execute("SELECT COALESCE(MAX(id), 0) FROM memory").fetchone()[0] < sid:
+            a.store("filler")                    # this store has its own #sid
+        self.sync("laptop")
+        ref, note = sy.resolve_server_ref(a.conn, str(sid))
+        self.assertEqual(ref, str(sid))          # the plain number stays local
+        self.assertIn(f"show server:{sid}", note)
+
+    def test_a_store_that_does_not_sync_gets_no_hint(self):
+        st = MemoryStore(db_path=str(self.d / "lonely.db"))
+        try:
+            self.assertIsNone(sy.miss_hint(st.conn, "12"))
+            self.assertEqual(sy.resolve_server_ref(st.conn, "12"), ("12", None))
+        finally:
+            st.close()
 
     def test_the_computer_checks_what_the_server_sends(self):
         a = self.machine("laptop")

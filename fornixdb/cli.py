@@ -221,6 +221,10 @@ def resolve_configure_store(args, ask=input, out=print) -> None:
         out(f"  '{raw}' is not 1-{len(stores)} — try again")
 
 
+# reads that start a due background sync (see main)
+_SYNC_ON_READ = frozenset({"brief", "recall", "timeline", "show", "lineage", "task"})
+
+
 def main(argv: list[str] | None = None) -> int:
     # Windows consoles default to legacy code pages (cp1252) that can't print
     # the CLI's own output (e.g. the → in link lines), let alone stored CJK or
@@ -1061,6 +1065,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         store = MemoryStore(db_path=args.db)
         stores = open_stores(store, shared=not args.no_shared)
+        if args.cmd in _SYNC_ON_READ:
+            # A session that gets no prompts (a monitor woken by background
+            # tasks) never fires the prompt hook, so reading memory starts the
+            # same due-only background sync. Costs one file check when the
+            # store doesn't sync; never waits on the network.
+            from .sync import maybe_background
+            maybe_background(args.db, store.conn)
         return _dispatch(p, args, store, stores)
     except Exception as e:
         # Still raised — the caller sees exactly what it saw before — but also
@@ -1350,6 +1361,32 @@ def _inbox_text(box: dict | None, auto: bool) -> str:
             + " come here too")
 
 
+def _server_aware_ref(stores, ref: str):
+    """resolve_ref, plus the server's numbers: 'server:812' / 's812', or a
+    plain number that only exists here under the id sync gave it.
+    Returns (store, ref, note-or-None)."""
+    target, inner = resolve_ref(stores, ref)
+    if target is not stores[0][1]:
+        return target, inner, None
+    from .sync import resolve_server_ref
+    try:
+        inner, note = resolve_server_ref(target.conn, inner)
+    except Exception:
+        note = None
+    return target, inner, note
+
+
+def _no_memory(target, ref: str) -> None:
+    print(f"no memory: {ref}", file=sys.stderr)
+    try:
+        from .sync import miss_hint
+        hint = miss_hint(target.conn, ref)
+    except Exception:
+        hint = None
+    if hint:
+        print(f"  {hint}", file=sys.stderr)
+
+
 def _run_hosted(args, argv: list) -> int:
     """`recall --hosted` and friends: run the read on the server this store
     syncs with (or the remote-mode server), with the token already saved."""
@@ -1578,6 +1615,11 @@ def _sync_cmd(args, store) -> int:
         if rep["delivered"]:
             back += f", {rep['delivered']} new in this computer's inbox"
         print(f"synced with {rep['server']}: sent {rep['sent']}, {back}")
+        for a in rep.get("arrived", [])[:20]:
+            print(f"  arrived: server #{a['server']} -> #{a['local']} here  "
+                  f"{a['gist'][:70]}")
+        if len(rep.get("arrived", [])) > 20:
+            print(f"  … and {len(rep['arrived']) - 20} more")
         if rep["old_server"]:
             print("  note: this server is older than push-only sync, so corrections "
                   "made there can't come back until it is upgraded", file=sys.stderr)
@@ -1761,7 +1803,11 @@ def _dispatch(p, args, store, stores) -> int:
 
     elif args.cmd == "store":
         target = stores[-1][1] if (args.shared and len(stores) > 1) else store
-        if args.project is None and not args.shared:
+        from .context import project_of_name
+        held, chain_project = project_of_name(target, args.name)
+        if args.project is None and held:
+            args.project = chain_project       # a new edition keeps its chain's
+        elif args.project is None and not args.shared:
             from .context import project_for_write
             args.project, why = project_for_write(target, args.gist,
                                                   cwd=REMOTE_CWD.get())
@@ -2555,11 +2601,13 @@ def _dispatch(p, args, store, stores) -> int:
         _print_rows(rows, args.json, args.max_chars)
 
     elif args.cmd == "show":
-        target, ref = resolve_ref(stores, args.ref)
+        target, ref, note = _server_aware_ref(stores, args.ref)
         mem = target.show(ref, reinforce=not args.no_reinforce)
         if mem is None:
-            print(f"no memory: {args.ref}", file=sys.stderr)
+            _no_memory(target, args.ref)
             return 1
+        if note:
+            print(f"note: {note}", file=sys.stderr)
         if args.json:
             print(json.dumps(mem, indent=2, default=str))
         else:
@@ -2616,11 +2664,13 @@ def _dispatch(p, args, store, stores) -> int:
                           "`config project_aliases` declares non-obvious merges ---")
 
     elif args.cmd == "lineage":
-        target, ref = resolve_ref(stores, args.ref)
+        target, ref, note = _server_aware_ref(stores, args.ref)
         chain = target.lineage(ref, depth=args.depth)
         if not chain:
-            print(f"no memory: {args.ref}", file=sys.stderr)
+            _no_memory(target, args.ref)
             return 1
+        if note:
+            print(f"note: {note}", file=sys.stderr)
         if args.json:
             print(json.dumps(chain, indent=2, default=str))
         else:
@@ -2633,7 +2683,8 @@ def _dispatch(p, args, store, stores) -> int:
                 mark = "*" if m["superseded_time"] is None else " "
                 sib = (f"  (+{m['merged_siblings']} merged)"
                        if m.get("merged_siblings") else "")
-                print(f" {mark}#{m['id']:<5} {(m['event_time'] or '')[:10]}  "
+                proj = f"({m['project']}) " if m.get("project") else ""
+                print(f" {mark}#{m['id']:<5} {(m['event_time'] or '')[:10]}  {proj}"
                       f"{(m.get('gist') or '')[:96]}{sib}")
             if len(chain) == args.depth:
                 print(f"--- stopped at --depth {args.depth}; "

@@ -242,6 +242,18 @@ def _is_host_memory_dir(path) -> bool:
     return bool(rel.parts) and rel.parts[0] in {".claude", ".codex", ".gemini"}
 
 
+def project_of_name(store, name: str | None) -> tuple[bool, str | None]:
+    """(held, project) for a write under `name`: whether a memory already holds
+    that name, and its project. A new edition with no project given keeps its
+    chain's (field note 2026-12-14: editions written from different folders
+    each took their folder's label, so one note changed project halfway)."""
+    if not name:
+        return False, None
+    row = store.conn.execute("SELECT project FROM memory WHERE name = ?",
+                             (name,)).fetchone()
+    return (row is not None), (row[0] if row else None)
+
+
 def project_for_write(store, gist: str | None, cwd: str | None = None) -> tuple[str | None, str]:
     """The project an unlabeled `store` call should be filed under, and why.
 
