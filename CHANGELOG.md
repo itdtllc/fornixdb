@@ -9,6 +9,19 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.21.2] - 2026-12-18
+
+*A moved store list stays where you put it.* The background sync timer starts
+without your shell's settings, so it carried a moved sync config on its command
+line but not a moved store list. Each timed sync then added the store to the
+default list as well.
+
+### Fixed
+- **The background sync timer honors `FORNIXDB_REGISTRY`.** The timer's command
+  now carries a moved (or `off`) store list, and `sync` applies it, and a moved
+  sync config, before the store opens, so the store is recorded only in the list
+  you chose. Timers already in place are rewritten at their next sync.
+
 ## [1.21.1] - 2026-12-17
 
 *Your say on the background timer.* 1.21.0 sets up the background sync timer at

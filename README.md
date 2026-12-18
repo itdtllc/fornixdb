@@ -8,11 +8,11 @@
 
 ## What's new
 
-**Say yes or no to the background timer when you set up sync (1.21.1).** Since 1.21.0, a computer that syncs gets a timer from its operating system that fetches notes every 10 minutes, even when no AI session is open. Now `fornixdb configure` explains it and asks, so you can turn it off before any scheduled task is created, or back on later.
+**A moved store list stays where you put it (1.21.2).** If you keep FornixDB's list of stores somewhere other than the usual place, the background sync timer now uses that list too. Before, each timed sync also added the store to a second list in the usual place, which created that file if you never had one.
 
-*For example:* on a computer where scheduled tasks need your approval, you answer `off` at the "background timer" question. Sync works as before, and notes arrive whenever a session syncs.
+*For example:* with `FORNIXDB_REGISTRY` pointing at a list on another drive, the timer's sync every 10 minutes now records the store in that list and nowhere else.
 
-Already on 1.19.0 or later? `fornixdb upgrade 1.21.1` gets this version. `fornixdb sync timer on|off` still works too. [How to upgrade](#upgrading).
+Already on 1.19.0 or later? `fornixdb upgrade 1.21.2` gets this version, and the timer picks up the change at its next sync. [How to upgrade](#upgrading).
 
 **[Earlier what's new](WHATS_NEW.md)** · [every change, in detail](CHANGELOG.md)
 
@@ -78,7 +78,7 @@ active development branch and can change through the day; for a stable checkout,
 install a tagged release instead:
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.21.1"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.21.2"
 ```
 
 Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
@@ -118,7 +118,7 @@ replaced that day. It applies to tags only; your branches and files stay.)
    first, or rename the file, which Windows allows while it runs. In the
    environment's `Scripts` folder: `Rename-Item fornixdb-mcp.exe fornixdb-mcp.old.exe`
    (if pip then fails, rename it back).
-3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.21.1"`
+3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.21.2"`
 4. Restart your AI apps, and delete the renamed file.
 
 ## Semantic recall (on by default)

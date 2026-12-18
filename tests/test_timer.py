@@ -248,3 +248,41 @@ class TestTimerCarriesTheConfig(TimerCase):
         self.assertEqual(r.returncode, 1, r.stderr)
         with MemoryStore(db_path=str(self.db)) as st:
             self.assertTrue(sy.status(st.conn, self.db)["last_error"])
+
+
+class TestTimerCarriesTheRegistry(TimerCase):
+    """A registry moved by FORNIXDB_REGISTRY must travel on the timer's command,
+    and the run must register the store THERE, not in the default registry."""
+
+    def test_moved_registry_travels_on_the_command(self):
+        reg = self.d / "elsewhere" / "stores.json"
+        with mock.patch.dict(os.environ, {"FORNIXDB_REGISTRY": str(reg)}):
+            cmd = tm.command(self.db)
+        self.assertEqual(cmd[cmd.index("--registry") + 1], str(reg.resolve()))
+
+    def test_registry_off_travels_too(self):
+        with mock.patch.dict(os.environ, {"FORNIXDB_REGISTRY": "off"}):
+            cmd = tm.command(self.db)
+        self.assertEqual(cmd[cmd.index("--registry") + 1], "off")
+
+    def test_default_registry_adds_nothing(self):
+        for raw in ("", "~/.fornixdb/fornix-stores.json"):
+            with mock.patch.dict(os.environ, {"FORNIXDB_REGISTRY": raw}):
+                self.assertNotIn("--registry", tm.command(self.db))
+
+    def test_the_run_registers_in_the_moved_registry_only(self):
+        import json
+        import tempfile as _tf
+        from fornixdb import cli
+        reg = self.d / "moved" / "stores.json"
+        default_reg = self.d / "default" / "fornix-stores.json"
+        # the store lives in a temp dir, which registration skips; point the
+        # skip elsewhere so this run registers for real
+        with mock.patch.object(_tf, "gettempdir", return_value=str(self.d / "not-tmp")), \
+             mock.patch.dict(os.environ, {"FORNIXDB_REGISTRY": str(default_reg),
+                                          "FORNIXDB_BACKGROUND_SYNC": "off"}):
+            rc = cli.main(["--db", str(self.db), "--no-shared", "sync", "status",
+                           "--registry", str(reg)])
+        self.assertEqual(rc, 0)
+        self.assertIn(str(self.db.resolve()), json.loads(reg.read_text()))
+        self.assertFalse(default_reg.exists())

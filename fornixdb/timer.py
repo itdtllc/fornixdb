@@ -68,7 +68,24 @@ def command(db_path) -> list[str]:
     cfg = config_path().resolve()
     if cfg != (Path.home() / ".fornixdb" / "sync.json").resolve():
         cmd += ["--config", str(cfg)]
+    reg = _registry_arg()
+    if reg is not None:
+        cmd += ["--registry", reg]
     return cmd
+
+
+def _registry_arg() -> str | None:
+    """FORNIXDB_REGISTRY as the timer must carry it, or None for the default.
+    Without it the timer's run would register the store in the default
+    registry, beside (or instead of) the one the owner moved it to."""
+    from .db import DEFAULT_REGISTRY, REGISTRY_ENV
+    raw = os.environ.get(REGISTRY_ENV, "").strip()
+    if not raw:
+        return None
+    if raw == "off":
+        return "off"
+    p = Path(raw).expanduser().resolve()
+    return None if p == Path(DEFAULT_REGISTRY).expanduser().resolve() else str(p)
 
 
 def _platform() -> str:

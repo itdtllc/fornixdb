@@ -18,7 +18,7 @@ from .consolidate import META_GC_KEEP_DAYS, mark_done
 from .consolidate import status as consolidate_status
 from .core import (AUTO_CAPTURE_SOURCES, DEFAULT_MAX_CHARS,
                    FrozenStoreError, GIST_MAX_CHARS, MemoryStore)
-from .db import DEFAULT_DB_ENV, KINDS, RELATIONS, default_db_path
+from .db import DEFAULT_DB_ENV, KINDS, RELATIONS, REGISTRY_ENV, default_db_path
 from .multistore import (CAPTURE_MODE_HELP, get_config, multi_brief, multi_recall,
                          multi_timeline, open_stores, resolve_ref, set_config,
                          shared_db_path)
@@ -787,6 +787,7 @@ def main(argv: list[str] | None = None) -> int:
     syp.add_argument("--quiet", action="store_true",
                      help="print nothing (background runs); errors go to `sync status`")
     syp.add_argument("--config", help=argparse.SUPPRESS)  # the timer's: where sync.json is
+    syp.add_argument("--registry", help=argparse.SUPPRESS)  # the timer's: a moved store registry
     rmp = sub.add_parser("remote", help="point this machine's Claude Code hooks at a "
                                         "FornixDB server (after `push`)")
     rsub = rmp.add_subparsers(dest="remote_cmd", required=True)
@@ -1073,6 +1074,16 @@ def main(argv: list[str] | None = None) -> int:
                   f"--db <path> / set ${DEFAULT_DB_ENV} / use --create.",
                   file=sys.stderr)
             return 0
+
+    # The timer's run carries a moved sync config and registry on its command
+    # line (a system timer has no shell environment). Apply them BEFORE the
+    # store opens: opening registers the store, and a late setting would put
+    # it in the default registry instead of the owner's.
+    if args.cmd == "sync":
+        if getattr(args, "config", None):
+            os.environ["FORNIXDB_SYNC_CONFIG"] = args.config
+        if getattr(args, "registry", None):
+            os.environ[REGISTRY_ENV] = args.registry
 
     stores: list = []
     try:

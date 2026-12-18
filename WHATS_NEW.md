@@ -3,6 +3,13 @@
 The short version, newest first. The latest is on the [main page](README.md#whats-new),
 and [CHANGELOG.md](CHANGELOG.md) has every change in detail.
 
+## 1.21.1: your say on the background timer (December 2026)
+
+`fornixdb configure` now explains the background sync timer and asks about it, so you can turn it
+off before any scheduled task is created, or back on later. For example, on a computer where
+scheduled tasks need your approval, you answer `off` at the "background timer" question and notes
+arrive whenever a session syncs.
+
 ## 1.21.0: notes arrive on their own (December 2026)
 
 A computer that syncs now fetches its notes every 10 minutes in the background, even when no AI
