@@ -3,6 +3,12 @@
 The short version, newest first. The latest is on the [main page](README.md#whats-new),
 and [CHANGELOG.md](CHANGELOG.md) has every change in detail.
 
+## 1.20.1: `upgrade` works behind a picky certificate check (December 2026)
+
+Some Windows installs of Python can't verify GitHub's certificate, so `fornixdb upgrade` couldn't
+find the newest version, even though installing it worked. It now asks git instead. And when a
+newer edition of a note says it's done but its title still says "IN PROGRESS", FornixDB tells you.
+
 ## 1.20.0: a note sent from another computer is easy to find (December 2026)
 
 Each computer numbers its memories in its own way, so a note that arrives by sync gets a new

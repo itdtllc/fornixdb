@@ -387,9 +387,25 @@ def _sync_rows(store) -> list[dict]:
     how = "pushes to" if st["mode"] == "push" else "syncs both ways with"
     msg = (f"{how} {st['url']}: last {st['last'] or 'never'}, "
            f"{st['pending']} memor{'y' if st['pending'] == 1 else 'ies'} waiting to send")
-    if st["last_error"]:
-        return [{"level": "warn", "msg": msg + f"; last error {st['last_error']}"}]
-    return [{"level": "ok", "msg": msg}]
+    rows = [{"level": "warn", "msg": msg + f"; last error {st['last_error']}"}
+            if st["last_error"] else {"level": "ok", "msg": msg}]
+    try:
+        from . import timer as tm
+        if tm.disabled_by_env():
+            pass
+        elif tm.turned_off(store.conn):
+            rows.append({"level": "info", "msg": "background sync timer is off: a session "
+                         "that gets no prompts fetches notes only when it reads memory "
+                         "(`fornixdb sync timer on`)"})
+        elif tm.installed(dbfile) != tm.command(dbfile):
+            rows.append({"level": "warn", "msg": "no working background sync timer yet: "
+                         "`fornixdb sync` sets it up (`sync timer off` if unwanted)"})
+        else:
+            rows.append({"level": "ok", "msg": f"background sync every {tm.INTERVAL_MIN} "
+                         f"minutes ({tm.where()})"})
+    except Exception:
+        pass
+    return rows
 
 
 def _store_dir(store) -> Path:

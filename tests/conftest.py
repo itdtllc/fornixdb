@@ -20,5 +20,8 @@ os.environ["FORNIXDB_REMOTE_CONFIG"] = os.path.join(
 
 _home = os.path.join(tempfile.gettempdir(), f"fornixdb-tests-home-{os.getpid()}")
 os.environ["FORNIXDB_HOME"] = _home
+# never install a real launchd agent / scheduled task / crontab line from a test
+os.environ["FORNIXDB_TIMER"] = "off"
+os.environ["FORNIXDB_BACKGROUND_SYNC"] = "off"
 os.environ["FORNIXDB_SHARED_DB"] = os.path.join(_home, "fornix-shared.db")
 os.environ["FORNIXDB_REGISTRY"] = os.path.join(_home, "fornix-stores.json")

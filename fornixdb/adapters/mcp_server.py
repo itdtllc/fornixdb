@@ -480,6 +480,35 @@ class FornixMCP:
                     return s, ref.split(":", 1)[1]
         return self.stores[0][1], ref
 
+    def _show_miss(self, target, ref: str) -> str:
+        """Not here: a syncing store asks its server (briefly) and says plainly
+        that the answer is the server's; otherwise, or offline, the hint."""
+        from .. import sync as sy
+        got = None
+        if target is self.stores[0][1]:
+            try:
+                got = sy.hosted_read(target.conn, "show", ref)
+            except Exception:
+                got = None
+        if got and "error" not in got:
+            if got["rc"] or not got["stdout"].strip():
+                return f"no memory: {ref} (not in this store, and not on {got['url']} either)"
+            out = [f"{ref} is not in this store; this is the server's ({got['url']}):",
+                   got["stdout"].rstrip()]
+            topic = sy.addressed_here(target.conn, got["stdout"])
+            if topic:
+                out.append(f"it is addressed to this computer ({topic}); the next sync "
+                           "brings it here")
+            return "\n".join(out)
+        try:
+            hint = sy.miss_hint(target.conn, ref)
+        except Exception:
+            hint = None
+        if got and "error" in got:
+            hint = (hint + " " if hint else "") + (f"(asked {got['url']} too, but it "
+                                                   f"didn't answer: {got['error']})")
+        return f"no memory: {ref}" + (f"\n{hint}" if hint else "")
+
     def show_memory(self, ref: str) -> str:
         target, inner = self._target(ref)
         note = None
@@ -491,12 +520,7 @@ class FornixMCP:
                 note = None
         mem = target.show(inner)
         if mem is None:
-            try:
-                from ..sync import miss_hint
-                hint = miss_hint(target.conn, str(ref))
-            except Exception:
-                hint = None
-            return f"no memory: {ref}" + (f"\n{hint}" if hint else "")
+            return self._show_miss(target, str(ref))
         out = ([f"note: {note}"] if note else []) + [_line(mem, self.writer)]
         if mem.get("name"):
             out.append(f"name: {mem['name']}")

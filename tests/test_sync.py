@@ -12,6 +12,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 os.environ["FORNIXDB_VECTORS"] = "off"
@@ -103,6 +104,22 @@ class SyncCase(unittest.TestCase):
         """Save through a connector; the new memory's id on the server."""
         out = self.web(name).remember(title, content, topics=list(topics))
         return int(re.match(r"stored #(\d+)", out).group(1))
+
+
+class TestBackgroundSyncSwitch(unittest.TestCase):
+    def test_off_never_starts_a_process(self):
+        with mock.patch.dict(os.environ, {"FORNIXDB_BACKGROUND_SYNC": "off"}), \
+                mock.patch.object(sy, "load", return_value={"url": "x"}), \
+                mock.patch.object(sy.subprocess, "Popen") as popen:
+            self.assertFalse(sy.spawn_background("/nowhere/fornix.db"))
+        popen.assert_not_called()
+
+    def test_otherwise_it_starts_one(self):
+        with mock.patch.dict(os.environ, {"FORNIXDB_BACKGROUND_SYNC": ""}), \
+                mock.patch.object(sy, "load", return_value={"url": "x"}), \
+                mock.patch.object(sy.subprocess, "Popen") as popen:
+            self.assertTrue(sy.spawn_background("/nowhere/fornix.db"))
+        popen.assert_called_once()
 
 
 class TestLocalOnlyIsUntouched(SyncCase):
@@ -835,6 +852,69 @@ class TestAutomaticInbox(SyncCase):
         self.assertEqual([x["gist"] for x in rep["arrived"]], ["v2"])
         # a number that is nowhere here points to the server
         self.assertIn("show --hosted 99999", sy.miss_hint(a.conn, "99999"))
+
+    def _cli(self, *argv):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from fornixdb.cli import main
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err), \
+                mock.patch.object(sy, "spawn_background", return_value=True) as bg:
+            rc = main(["--db", self.stores["laptop"]._db_path, "--no-shared", *argv])
+        return rc, out.getvalue(), err.getvalue(), bg
+
+    def test_a_miss_here_asks_the_server(self):
+        a = self.machine("laptop")
+        self.sync("laptop")                       # the server names its inbox
+        web = self.assistant()
+        web.remember("n", "a note not fetched yet", topics=["for-laptop"])
+        web.remember("o", "someone else's", topics=["for-desktop"])
+        with self.server() as s:
+            mine, other = (s.conn.execute("SELECT id FROM memory WHERE gist = ?", (g,))
+                           .fetchone()[0] for g in ("a note not fetched yet",
+                                                    "someone else's"))
+        for n in range(mine + other + 3):         # this store's own numbers differ
+            a.store(f"local {n}")
+        a.conn.execute("DELETE FROM memory WHERE id IN (?, ?)", (mine, other))
+        a.conn.commit()
+        rc, out, err, bg = self._cli("show", str(mine))
+        self.assertEqual(rc, 0)
+        self.assertIn("a note not fetched yet", out)
+        self.assertIn("this is the server's", err)
+        self.assertIn("addressed to this computer (for-laptop)", err)
+        rc, out, err, bg = self._cli("show", f"s{other}")
+        self.assertIn("someone else's", out)
+        self.assertNotIn("addressed", err)
+        rc, out, err, _ = self._cli("lineage", str(mine))
+        self.assertEqual(rc, 0)
+        self.assertIn("a note not fetched yet", out)
+        # --local never asks; nowhere at all says so
+        rc, out, err, _ = self._cli("show", str(mine), "--local")
+        self.assertEqual((rc, out), (1, ""))
+        self.assertIn("show --hosted", err)
+        rc, out, err, _ = self._cli("show", "987654")
+        self.assertEqual(rc, 1)
+        self.assertIn("not on " + self.url, err)
+        # the MCP tool does the same
+        from fornixdb.adapters.mcp_server import FornixMCP
+        srv = FornixMCP(db_path=a._db_path, shared=False)
+        try:
+            text = srv.show_memory(str(mine))
+        finally:
+            srv.store.close()
+        self.assertIn("this is the server's", text)
+        self.assertIn("addressed to this computer", text)
+
+    def test_an_offline_server_leaves_the_hint(self):
+        a = self.machine("laptop")
+        self.sync("laptop")
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.srv = mock.Mock()                    # tearDown closes it again
+        rc, out, err, _ = self._cli("show", "4242")
+        self.assertEqual(rc, 1)
+        self.assertIn("show --hosted 4242", err)
+        self.assertIn("didn't answer", err)
 
     def test_a_plain_number_that_clashes_says_which_is_which(self):
         a = self.machine("laptop")

@@ -9,6 +9,35 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.21.0] - 2026-12-17
+
+*Notes arrive on their own.* A computer that syncs only fetched its notes when
+something started a sync: a prompt, a memory read, a session end. A session that
+ran for hours without any of those never saw a note left for it. Now a system
+timer fetches them, and `show` reaches the server for anything not kept here.
+
+### Added
+- **Background sync timer.** A store that syncs gets a timer from the operating
+  system that runs `fornixdb sync --quiet` every 10 minutes, outside every AI
+  session: a launchd agent on macOS, a hidden Task Scheduler task on Windows, a
+  crontab line elsewhere. It writes nothing into any session, so it costs no
+  context. `sync set` and every sync put it in place (so an upgraded computer
+  gets it at its next sync, and a moved install is fixed); `sync off` removes it.
+  `fornixdb sync timer [on|off|status]` controls it, `sync status` and `doctor`
+  report it, and `FORNIXDB_TIMER=off` keeps FornixDB from touching the system
+  timer at all. A sync config moved with `FORNIXDB_HOME` travels with the
+  timer's command, since a system timer starts without your shell's settings.
+- **`show` and `lineage` ask the server when a memory isn't here.** For a store
+  that syncs, a miss asks the server for at most 5 seconds and prints its answer
+  marked as the server's. A note addressed to this computer also starts a sync
+  to bring it here. Offline, the hint from 1.20.0 is shown as before. `--local`
+  skips the server. The MCP `show_memory` tool does the same.
+
+### Fixed
+- **The CLI runs without a console** (pythonw), where printing used to fail.
+- `FORNIXDB_BACKGROUND_SYNC=off` stops the detached syncs that hooks and reads
+  start. The test suite sets it, so no test leaves a sync holding a store open.
+
 ## [1.20.1] - 2026-12-17
 
 *Small fixes from the first day on 1.20.0.* `upgrade` no longer needs a version

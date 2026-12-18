@@ -1029,6 +1029,65 @@ def resolve_server_ref(conn: sqlite3.Connection, ref: str) -> tuple[str, str | N
     return raw, None
 
 
+HOSTED_LOOKUP_TIMEOUT = 5.0
+
+
+def _cfg_of(conn: sqlite3.Connection) -> tuple[str | None, dict | None]:
+    try:
+        dbfile = next((f for _, n, f in conn.execute("PRAGMA database_list")
+                       if n == "main" and f), None)
+        return dbfile, (load(dbfile) if dbfile else None)
+    except Exception:
+        return None, None
+
+
+def _server_form(ref: str) -> str:
+    """'server:812' / 's812' name the server's #812, which the server calls 812."""
+    raw = str(ref).strip()
+    if raw.lower().startswith("server:"):
+        return raw.split(":", 1)[1].strip()
+    if len(raw) > 1 and raw[0] in "sS" and raw[1:].isdigit():
+        return raw[1:]
+    return raw
+
+
+def hosted_read(conn: sqlite3.Connection, verb: str, ref: str, extra=(), *,
+                timeout: float = HOSTED_LOOKUP_TIMEOUT) -> dict | None:
+    """Run a read (`show`/`lineage`) for `ref` on the server this store syncs
+    with, for a miss here. None when the store doesn't sync; else
+    {"url", "rc", "stdout", "stderr"} or {"url", "error"}. Sends only the
+    command line (the ref), to the owner's own server."""
+    _, cfg = _cfg_of(conn)
+    if not cfg:
+        return None
+    from . import remote as rm
+    url = base_url(cfg["url"])
+    try:
+        rc = rm.RemoteClient(cfg["url"], cfg["token"], ca_file=cfg.get("ca_file"),
+                             insecure_lan=bool(cfg.get("insecure_lan")))
+        out = rc.hook("/cli", {"argv": [verb, _server_form(ref), *extra],
+                               "cwd": os.getcwd()}, timeout=timeout)
+    except Exception as e:                     # offline, slow, refused: just say so
+        return {"url": url, "error": str(e) or type(e).__name__}
+    return {"url": url, "rc": int(out.get("rc") or 0),
+            "stdout": out.get("stdout", ""), "stderr": out.get("stderr", "")}
+
+
+def addressed_here(conn: sqlite3.Connection, shown: str) -> str | None:
+    """The inbox topic of this computer that a `show` printout carries, if any:
+    the note will arrive here at the next sync."""
+    _, cfg = _cfg_of(conn)
+    box = current_inbox(conn, cfg) if cfg else None
+    if not box:
+        return None
+    for line in shown.splitlines():
+        if line.startswith("topics:"):
+            have = {t.strip() for t in line.split(":", 1)[1].split(",")}
+            hit = [t for t in box["topics"] if t in have]
+            return hit[0] if hit else None
+    return None
+
+
 def miss_hint(conn: sqlite3.Connection, ref: str) -> str | None:
     """Why `show <ref>` found nothing and where to look, for a store that syncs.
     None for a store that does not."""
@@ -1127,7 +1186,11 @@ def due(conn: sqlite3.Connection, interval: float = SYNC_INTERVAL) -> bool:
 
 def spawn_background(db_path, conn: sqlite3.Connection | None = None) -> bool:
     """Start `fornixdb sync --quiet` detached, so a hook never waits on the
-    network. Returns False when this store does not sync."""
+    network. Returns False when this store does not sync, or when
+    FORNIXDB_BACKGROUND_SYNC=off (the test suite sets it: a detached sync
+    would hold a throwaway store open, and Windows cannot delete an open file)."""
+    if os.environ.get("FORNIXDB_BACKGROUND_SYNC", "").strip().lower() in ("off", "0", "no", "false"):
+        return False
     if not load(db_path):
         return False
     if conn is not None:

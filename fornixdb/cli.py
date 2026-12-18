@@ -226,6 +226,11 @@ _SYNC_ON_READ = frozenset({"brief", "recall", "timeline", "show", "lineage", "ta
 
 
 def main(argv: list[str] | None = None) -> int:
+    # pythonw (the hidden Windows timer) runs with no console: print() would
+    # raise, so anything said goes nowhere instead
+    for _name in ("stdout", "stderr"):
+        if getattr(sys, _name) is None:
+            setattr(sys, _name, open(os.devnull, "w", encoding="utf-8"))
     # Windows consoles default to legacy code pages (cp1252) that can't print
     # the CLI's own output (e.g. the → in link lines), let alone stored CJK or
     # emoji. The data layer is UTF-8 throughout; make the console match.
@@ -367,6 +372,8 @@ def main(argv: list[str] | None = None) -> int:
     hp.add_argument("--no-reinforce", action="store_true")
     hp.add_argument("--hosted", action="store_true",
                     help="ask the server this store syncs with, not the local store")
+    hp.add_argument("--local", action="store_true",
+                    help="only this store: don't ask the server when it isn't here")
 
     lgp = sub.add_parser("lineage", help="how a status memory got here — its "
                                          "supersede chain, newest first")
@@ -374,6 +381,8 @@ def main(argv: list[str] | None = None) -> int:
     lgp.add_argument("--depth", type=int, default=25, help="max editions to walk")
     lgp.add_argument("--hosted", action="store_true",
                     help="ask the server this store syncs with, not the local store")
+    lgp.add_argument("--local", action="store_true",
+                     help="only this store: don't ask the server when it isn't here")
 
     pjp = sub.add_parser("projects", help="project labels in the store, and which "
                                           "of them are spellings of one project")
@@ -759,10 +768,13 @@ def main(argv: list[str] | None = None) -> int:
                      help="with set: don't fetch the notes assistants leave for this "
                           "computer (keeps those already here)")
     syp.add_argument("action", nargs="?", default="now",
-                     choices=("now", "set", "status", "off"),
+                     choices=("now", "set", "status", "off", "timer"),
                      help="now (default): sync once. set: start syncing this store "
                           "with --to. status. off: stop syncing (the store keeps "
-                          "everything it has)")
+                          "everything it has). timer [on|off]: the background timer "
+                          "that syncs every few minutes outside any session")
+    syp.add_argument("timer_state", nargs="?", choices=("on", "off", "status"),
+                     help=argparse.SUPPRESS)
     syp.add_argument("--to", metavar="URL", help="with set: the server, e.g. "
                                                  "https://memory.example.com")
     syp.add_argument("--token-file", help="with set: file holding a token with "
@@ -774,6 +786,7 @@ def main(argv: list[str] | None = None) -> int:
                      help="with set: allow plain http to a non-loopback server")
     syp.add_argument("--quiet", action="store_true",
                      help="print nothing (background runs); errors go to `sync status`")
+    syp.add_argument("--config", help=argparse.SUPPRESS)  # the timer's: where sync.json is
     rmp = sub.add_parser("remote", help="point this machine's Claude Code hooks at a "
                                         "FornixDB server (after `push`)")
     rsub = rmp.add_subparsers(dest="remote_cmd", required=True)
@@ -1376,6 +1389,41 @@ def _server_aware_ref(stores, ref: str):
     return target, inner, note
 
 
+def _miss(target, stores, args, verb: str, extra: list) -> int:
+    """`show`/`lineage` found nothing here. A store that syncs keeps only this
+    computer's memories (push-only), so ask the server, briefly, and say
+    plainly that the answer came from there. Offline: the hint as before."""
+    if getattr(args, "local", False) or target is not stores[0][1]:
+        _no_memory(target, args.ref)
+        return 1
+    from . import sync as sy
+    got = sy.hosted_read(target.conn, verb, args.ref, extra)
+    if got is None:                       # this store doesn't sync
+        _no_memory(target, args.ref)
+        return 1
+    if "error" in got:
+        _no_memory(target, args.ref)
+        print(f"  (asked {got['url']} too, but it didn't answer: {got['error']})",
+              file=sys.stderr)
+        return 1
+    if got["rc"] or not got["stdout"].strip():
+        print(f"no memory: {args.ref} (not in this store, and not on "
+              f"{got['url']} either)", file=sys.stderr)
+        return 1
+    print(f"note: {args.ref} is not in this store; this is the server's "
+          f"({got['url']}):", file=sys.stderr)
+    sys.stdout.write(got["stdout"])
+    if verb == "show" and not args.json:
+        topic = sy.addressed_here(target.conn, got["stdout"])
+        if topic:
+            path = Path(args.db or default_db_path()).expanduser()
+            started = sy.spawn_background(path, target.conn)
+            print(f"note: it is addressed to this computer ({topic}); "
+                  + ("a sync is fetching it now" if started else
+                     "`fornixdb sync` fetches it now"), file=sys.stderr)
+    return 0
+
+
 def _no_memory(target, ref: str) -> None:
     print(f"no memory: {ref}", file=sys.stderr)
     try:
@@ -1490,10 +1538,25 @@ def _task_run(args, store) -> int:
     return 0
 
 
+def _timer_text(tm, path, conn) -> str:
+    if tm.disabled_by_env():
+        return "background timer: off here (FORNIXDB_TIMER=off)"
+    if tm.turned_off(conn):
+        return "background timer: off (`fornixdb sync timer on` to bring it back)"
+    have = tm.installed(path)
+    if have is None:
+        return "background timer: not set up yet (the next sync sets it up)"
+    if have != tm.command(path):
+        return "background timer: points at an old install (the next sync fixes it)"
+    return f"background timer: on, every {tm.INTERVAL_MIN} minutes ({tm.where()})"
+
+
 def _sync_cmd(args, store) -> int:
     import time
     from . import sync as sy
     from .push import PushError, read_token
+    if args.config:            # a system timer has no shell environment
+        os.environ["FORNIXDB_SYNC_CONFIG"] = args.config
     path = Path(args.db or default_db_path()).expanduser()
     conn = store.conn
     boxed = bool(args.inbox or args.inbox_from or args.no_inbox)
@@ -1501,6 +1564,31 @@ def _sync_cmd(args, store) -> int:
         print("--inbox, --inbox-from and --no-inbox go with `sync set`", file=sys.stderr)
         return 2
     auto = bool(args.inbox) and not any(t.strip() for t in args.inbox)
+    from . import timer as tm
+    if args.timer_state and args.action != "timer":
+        print(f"sync: '{args.timer_state}' goes with `sync timer`", file=sys.stderr)
+        return 2
+    if args.action == "timer":
+        if not sy.load(path):
+            print(f"{path} does not sync, so it has no timer: "
+                  "`fornixdb sync set --to URL` first", file=sys.stderr)
+            return 2
+        if args.timer_state == "off":
+            tm.set_off(conn, True)
+            gone = tm.remove(path)
+            print(("background sync timer removed" if gone else "no background sync timer "
+                   "was set up") + "; it stays off (`fornixdb sync timer on` brings it back)")
+            return 0
+        if args.timer_state == "on":
+            tm.set_off(conn, False)
+            if tm.disabled_by_env():
+                print("FORNIXDB_TIMER=off is set, so no timer is set up", file=sys.stderr)
+                return 1
+            msg = tm.ensure(path, conn)
+            print(msg or f"background sync timer already on ({tm.where()})")
+            return 1 if msg and msg.startswith("could not") else 0
+        print(_timer_text(tm, path, conn))
+        return 0
     if args.action == "set":
         have = sy.load(path)
         want = "both" if args.two_way else "push" if args.push_only else None
@@ -1565,9 +1653,13 @@ def _sync_cmd(args, store) -> int:
             print(f"  {_inbox_text(sy.inbox(now), sy.auto_inbox(now))}")
         if n:
             print(f"  {n} existing memories are queued: the first sync sends them all")
+        msg = tm.ensure(path, conn)
+        if msg:
+            print(f"  {msg}")
         print("  run `fornixdb sync` now, or let the next session end do it")
         return 0
     if args.action == "off":
+        tm.remove(path)
         had = sy.forget(path)
         sy.disable_journal(conn)
         print(f"{path} no longer syncs" if had else f"{path} was not syncing")
@@ -1585,6 +1677,7 @@ def _sync_cmd(args, store) -> int:
             print(f"  {_OLD_ORIGINS}")
         print(f"  last sync:  {st['last'] or 'never'}")
         print(f"  waiting to send: {st['pending']} memor{'y' if st['pending'] == 1 else 'ies'}")
+        print(f"  {_timer_text(tm, path, conn)}")
         if st["last_error"]:
             print(f"  last error: {st['last_error']}")
         return 0
@@ -1609,7 +1702,12 @@ def _sync_cmd(args, store) -> int:
         return 1
     finally:
         lock.unlink(missing_ok=True)
+    # a store that syncs keeps its background timer in place: this is how a
+    # computer that upgraded gets one, and how a moved venv gets fixed
+    timer_msg = tm.ensure(path, conn)
     if not args.quiet:
+        if timer_msg:
+            print(timer_msg, file=sys.stderr)
         back = (f"fetched {rep['fetched']} ({rep['inserted']} new here)"
                 if rep["mode"] == "both" else f"{rep['corrected']} corrected here")
         if rep["delivered"]:
@@ -2609,8 +2707,9 @@ def _dispatch(p, args, store, stores) -> int:
         target, ref, note = _server_aware_ref(stores, args.ref)
         mem = target.show(ref, reinforce=not args.no_reinforce)
         if mem is None:
-            _no_memory(target, args.ref)
-            return 1
+            return _miss(target, stores, args, "show",
+                         (["--json"] if args.json else [])
+                         + (["--no-reinforce"] if args.no_reinforce else []))
         if note:
             print(f"note: {note}", file=sys.stderr)
         if args.json:
@@ -2672,8 +2771,9 @@ def _dispatch(p, args, store, stores) -> int:
         target, ref, note = _server_aware_ref(stores, args.ref)
         chain = target.lineage(ref, depth=args.depth)
         if not chain:
-            _no_memory(target, args.ref)
-            return 1
+            return _miss(target, stores, args, "lineage",
+                         (["--json"] if args.json else [])
+                         + ["--depth", str(args.depth)])
         if note:
             print(f"note: {note}", file=sys.stderr)
         if args.json:
