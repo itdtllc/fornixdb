@@ -534,8 +534,14 @@ class FornixMCP:
         self._session_writes.append(new_id)
         if old:
             self.store.supersede(old["id"], new_id)
+            from ..consolidate import stale_status_note
+            stale = stale_status_note(title, content)
+            if stale:
+                stale = (stale.replace("the name still", "the title still")
+                         .replace("A name stays", "A title stays")
+                         .replace("out of names", "out of titles"))
             return [f"stored #{new_id} (supersedes #{old['id']}, history kept)",
-                    *self._delivery_notes(topics)]
+                    *self._delivery_notes(topics), *([stale] if stale else [])]
         out = [f"stored #{new_id}", *self._delivery_notes(topics)]
         linked = self.store.conn.execute(
             "SELECT related_id FROM memory_link WHERE memory_id = ? "

@@ -3,6 +3,16 @@
 The short version, newest first. The latest is on the [main page](README.md#whats-new),
 and [CHANGELOG.md](CHANGELOG.md) has every change in detail.
 
+## 1.20.0: a note sent from another computer is easy to find (December 2026)
+
+Each computer numbers its memories in its own way, so a note that arrives by sync gets a new
+number there. Now `fornixdb show` finds it by the number it had on the server, and each sync
+lists what arrived under both numbers. Sessions that get no messages, such as a background
+monitor, now fetch their notes too.
+
+*For example:* an assistant on the web leaves your PC a note that the server numbers #812. On
+the PC, `fornixdb show 812` opens it and says it is #5556 there.
+
 ## 1.19.0: upgrading is one command (December 2026)
 
 You no longer have to close your AI apps to get a new version, not even on Windows.

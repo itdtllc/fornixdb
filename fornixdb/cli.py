@@ -1872,6 +1872,11 @@ def _dispatch(p, args, store, stores) -> int:
                              here=REMOTE_WRITER.get() is not None)
         if hint:
             print(f"  note: {hint}", file=sys.stderr)
+        if held:
+            from .consolidate import stale_status_note
+            stale = stale_status_note(args.name, args.gist + "\n" + (args.detail or ""))
+            if stale:
+                print(f"  note: {stale}", file=sys.stderr)
         from .consolidate import supersede_suggestion
         sug = supersede_suggestion(target, mem_id, args.gist + " " + (args.detail or ""),
                                    args.kind)

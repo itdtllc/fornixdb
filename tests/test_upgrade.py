@@ -216,9 +216,24 @@ class TestPlan(unittest.TestCase):
                             return_value=io.BytesIO(json.dumps({"tag_name": tag}).encode())):
                 with self.assertRaises(up.UpgradeError):
                     up.latest_version()
-        with mock.patch("urllib.request.urlopen", side_effect=OSError("offline")):
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("offline")), \
+                mock.patch.object(up, "_latest_tag_from_git", return_value=None):
             with self.assertRaisesRegex(up.UpgradeError, "offline"):
                 up.latest_version()
+
+    def test_a_failed_certificate_check_asks_git_instead(self):
+        # field report 2026-12-17: a Windows Python failed CERTIFICATE_VERIFY_FAILED
+        # on the API while the git-based install itself worked
+        sha = "0" * 40
+        out = "\n".join(f"{sha}\trefs/tags/{t}" for t in
+                        ("v1.9.0", "v1.20.0", "v1.3.10", "v2.0.0rc1", "junk"))
+        done = subprocess.CompletedProcess([], 0, out, "")
+        with mock.patch("urllib.request.urlopen",
+                        side_effect=OSError("CERTIFICATE_VERIFY_FAILED")), \
+                mock.patch.object(up.subprocess, "run", return_value=done):
+            self.assertEqual(up.latest_version(), "1.20.0")
+        with mock.patch.object(up.subprocess, "run", side_effect=FileNotFoundError("git")):
+            self.assertIsNone(up._latest_tag_from_git())
 
     def test_what_it_will_not_touch(self):
         for have, source in (({}, None), (self.have(files=["/x/fornixdb.egg-info/PKG-INFO"]), None),

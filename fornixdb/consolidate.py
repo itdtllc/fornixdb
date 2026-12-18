@@ -71,6 +71,32 @@ _NEGATED_RE = re.compile(r"\b(not|no|never|isn't|aren't|wasn't|hasn't|haven't|"
                          r"didn't|won't|yet to)\W+(?:\w+\W+){0,2}$", re.I)
 
 
+# A status word in a NAME goes stale: the name stays with every edition while
+# the content moves on (field note 2026-12-14: "... (IN PROGRESS)" kept as the
+# title of the DONE edition).
+_OPEN_STATUS_RE = re.compile(r"\b(in[ -]progress|wip|to-?do|pending|draft|ongoing|"
+                             r"underway|not (?:yet )?(?:done|started|finished))\b", re.I)
+
+
+def stale_status(name: str | None, text: str | None) -> str | None:
+    """The open-status words in `name` when this edition's text reads as
+    closed, e.g. "IN PROGRESS"; else None."""
+    if not name or not text:
+        return None
+    m = _OPEN_STATUS_RE.search(name)
+    lede = text.strip().split("\n", 1)[0][:200]
+    return m.group(0) if m and _closes(lede) else None
+
+
+def stale_status_note(name: str | None, text: str | None) -> str | None:
+    word = stale_status(name, text)
+    if not word:
+        return None
+    return (f"the name still says \"{word}\" but this edition reads as finished. "
+            f"A name stays with every edition, so a status in it goes stale; "
+            f"keep the status in the text, and leave it out of names for new notes.")
+
+
 def _closes(text: str | None) -> bool:
     """True when `text` carries closure language that is not negated."""
     for m in _CLOSURE_RE.finditer(text or ""):

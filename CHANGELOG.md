@@ -9,6 +9,24 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.20.1] - 2026-12-17
+
+*Small fixes from the first day on 1.20.0.* `upgrade` no longer needs a version
+named on a computer whose Python can't check GitHub's certificate, and a status
+left in a note's title is pointed out when a newer edition says it's done.
+
+### Fixed
+- **`fornixdb upgrade` finds the newest version when Python can't verify GitHub's
+  certificate.** On a Windows Python missing an issuer certificate, the lookup
+  failed with CERTIFICATE_VERIFY_FAILED while the install itself, which goes
+  through git, worked. The lookup now falls back to `git ls-remote`.
+
+### Added
+- **A note when a title's status goes stale.** Storing a new edition under a name
+  or title that says "IN PROGRESS", "WIP", "TODO", "pending" or "draft", when the
+  edition itself reads as finished, now says the title still carries the old
+  status. `store` and the MCP `remember` tool both say it.
+
 ## [1.20.0] - 2026-12-17
 
 *A note keeps its number.* A note that reached a computer by sync got a new number

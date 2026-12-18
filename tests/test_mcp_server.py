@@ -110,6 +110,12 @@ class TestProtocol(unittest.TestCase):
                    project="videos")                     # an explicit project wins
         self.assertEqual(self._project_of("shared-task"), "videos")
 
+    def test_a_finished_edition_under_an_in_progress_title_is_flagged(self):
+        self._call("remember", title="rollout (IN PROGRESS)", content="started")
+        out = self._call("remember", title="rollout (IN PROGRESS)",
+                         content="DONE: rolled out everywhere")["content"][0]["text"]
+        self.assertIn('the title still says "IN PROGRESS"', out)
+
     def test_remember_many_batch_project_with_per_item_override(self):
         self._call("remember_many", project="videos", items=[
             {"title": "b1", "content": "batch one"},

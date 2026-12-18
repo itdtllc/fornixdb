@@ -116,12 +116,36 @@ def latest_version() -> str:
         with urllib.request.urlopen(req, timeout=20) as r:
             tag = str(json.loads(r.read(1_000_000)).get("tag_name") or "")
     except (OSError, ValueError) as e:
-        raise UpgradeError(f"could not ask GitHub for the newest version ({e}). Nothing was "
-                           "changed. You can name one: `fornixdb upgrade 1.19.0`") from e
+        # Python's own certificate check can fail where git's works (a Windows
+        # Python without the issuer certificate: CERTIFICATE_VERIFY_FAILED), and
+        # the install itself goes through git, so ask git for the tags instead.
+        tag = _latest_tag_from_git()
+        if tag is None:
+            raise UpgradeError(f"could not ask GitHub for the newest version ({e}). Nothing "
+                               "was changed. You can name one: `fornixdb upgrade 1.20.0`") from e
     m = _VERSION.fullmatch(tag)
     if not m:
         raise UpgradeError(f"GitHub's newest release has an unexpected name: {tag[:40]!r}")
     return m[1]
+
+
+def _latest_tag_from_git() -> str | None:
+    """The highest plain release tag (vX.Y.Z, no dev/rc) on the repository, read
+    with `git ls-remote`; None when git is missing or can't reach it."""
+    try:
+        r = subprocess.run(["git", "ls-remote", "--tags", "--refs", REPO + ".git"],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode:
+        return None
+    best = None
+    for line in r.stdout.splitlines():
+        m = re.fullmatch(r"[0-9a-f]{40}\s+refs/tags/v(\d+)\.(\d+)\.(\d+)", line.strip())
+        if m:
+            key = tuple(int(x) for x in m.groups())
+            best = max(best or key, key)
+    return "v" + ".".join(map(str, best)) if best else None
 
 
 def plan(have: dict, source: str | None) -> dict:

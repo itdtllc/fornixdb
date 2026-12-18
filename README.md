@@ -8,11 +8,11 @@
 
 ## What's new
 
-**A note sent from another computer is easy to find (1.20.0).** Each computer numbers its memories in its own way, so a note that arrives by sync gets a new number there. Now `fornixdb show` finds it by the number it had on the server, and each sync lists what arrived under both numbers. Sessions that get no messages, such as a background monitor, now fetch their notes too.
+**`fornixdb upgrade` works behind a picky certificate check, and a stale status in a title is flagged (1.20.1).** Some Windows installs of Python can't verify GitHub's certificate, so `upgrade` couldn't find the newest version, even though installing it worked. It now asks git instead. And when a newer edition of a note says it's done but its title still says "IN PROGRESS", FornixDB tells you.
 
-*For example:* an assistant on the web leaves your PC a note that the server numbers #812. On the PC, `fornixdb show 812` opens it and says it is #5556 there.
+*For example:* a note titled "Website move (IN PROGRESS)" gets a new edition that starts "DONE". Saving it prints a reminder that the title still says IN PROGRESS.
 
-Already on 1.19.0? `fornixdb upgrade` gets this version. [How to upgrade](#upgrading).
+Already on 1.19.0 or later? `fornixdb upgrade 1.20.1` gets this version. [How to upgrade](#upgrading).
 
 **[Earlier what's new](WHATS_NEW.md)** · [every change, in detail](CHANGELOG.md)
 
@@ -78,7 +78,7 @@ active development branch and can change through the day; for a stable checkout,
 install a tagged release instead:
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.20.0"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.20.1"
 ```
 
 Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
@@ -118,7 +118,7 @@ replaced that day. It applies to tags only; your branches and files stay.)
    first, or rename the file, which Windows allows while it runs. In the
    environment's `Scripts` folder: `Rename-Item fornixdb-mcp.exe fornixdb-mcp.old.exe`
    (if pip then fails, rename it back).
-3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.20.0"`
+3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.20.1"`
 4. Restart your AI apps, and delete the renamed file.
 
 ## Semantic recall (on by default)

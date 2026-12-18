@@ -255,3 +255,35 @@ class TestEditionKeepsProject(unittest.TestCase):
                 st.close()
             self.assertIsNone(proj["note"])            # kept the chain's (none)
             self.assertEqual(proj["fresh"], "Alpha")   # a new name still guesses
+
+
+class TestStaleStatusInName(unittest.TestCase):
+    """A status word in a name goes stale when a later edition is finished
+    (field note 2026-12-14)."""
+
+    def test_open_status_in_name_with_a_finished_edition(self):
+        from fornixdb.consolidate import stale_status, stale_status_note
+        name = "Shared task: compare the restart rule (IN PROGRESS)"
+        self.assertEqual(stale_status(name, "DONE at 22:30. All three agreed."),
+                         "IN PROGRESS")
+        self.assertIn("IN PROGRESS", stale_status_note(name, "fixed and shipped"))
+        self.assertIsNone(stale_status(name, "still working on it"))
+        self.assertIsNone(stale_status(name, "NOT done yet"))
+        self.assertIsNone(stale_status("Shared task: restart rule", "DONE"))
+        self.assertEqual(stale_status("wip: parser", "parser done"), "wip")
+
+    def test_cli_warns_only_on_a_new_edition(self):
+        import io
+        from contextlib import redirect_stderr
+        from fornixdb.cli import main
+        with tempfile.TemporaryDirectory() as d:
+            db = os.path.join(d, "m.db")
+            base = ["--db", db, "--no-shared", "store", "--project", "",
+                    "--name", "task (IN PROGRESS)"]
+            first, second = io.StringIO(), io.StringIO()
+            with redirect_stderr(first):
+                main(base + ["--gist", "DONE already on first write"])
+            with redirect_stderr(second):
+                main(base + ["--gist", "DONE: finished at 22:30"])
+            self.assertNotIn("still says", first.getvalue())
+            self.assertIn('still says "IN PROGRESS"', second.getvalue())
