@@ -9,6 +9,16 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.21.1] - 2026-12-17
+
+*Your say on the background timer.* 1.21.0 sets up the background sync timer at
+a computer's first sync. Where a scheduled task needs the owner's approval, that
+choice belongs in setup, so the wizard now asks.
+
+### Added
+- **`fornixdb configure` asks about the background sync timer** for a store
+  that syncs, so you can say no before any scheduled task is created.
+
 ## [1.21.0] - 2026-12-17
 
 *Notes arrive on their own.* A computer that syncs only fetched its notes when

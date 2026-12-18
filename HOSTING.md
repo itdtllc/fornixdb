@@ -27,7 +27,7 @@ it yourself, on a machine you control. There is no FornixDB cloud.
 ## 1. Install on the server machine
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.21.0"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.21.1"
 ```
 
 Use the same Python version you use elsewhere. The core needs nothing beyond
@@ -157,6 +157,12 @@ fornixdb sync
   machine both need 1.15.0.
   An inbox set by hand in 1.14.0 (`--inbox TOPIC`, `--inbox-from NAME`) keeps
   working as it was; `sync set --inbox` switches it to the automatic one.
+- **A background timer fetches notes** (machines on 1.21.0 or later). A machine
+  that syncs gets a timer from its operating system (a launchd agent on macOS, a
+  hidden Task Scheduler task on Windows, a crontab line elsewhere) that runs a
+  quiet sync every 10 minutes, so notes arrive even when no AI session is open.
+  The first sync sets it up. `fornixdb sync timer off` removes it and keeps it
+  off, `sync timer on` brings it back, and `fornixdb configure` asks too (1.21.1).
 - **Shared tasks live on the server** (server and machines on 1.18.0 or later). A
   machine that syncs hands over the tasks it already had. From then on
   `fornixdb task list` and the `list_tasks` and `update_task` tools show every

@@ -340,6 +340,38 @@ class TestWizardSyncStep(unittest.TestCase):
         self.assertEqual(plan, [])
         self.assertIn("insecure-lan", sc.text())
 
+    def test_background_timer_off_at_setup_and_back_on(self):
+        import os
+        from unittest import mock
+        from fornixdb import sync as sy, timer as tm
+        with mock.patch.dict(os.environ, {"FORNIXDB_TIMER": ""}), \
+                mock.patch.object(tm, "remove", return_value=False) as rm, \
+                mock.patch.object(tm, "ensure", return_value="set up") as en:
+            # a new setup: URL, token, mode, notes, then "off" for the timer
+            plan, sc = self._plan("https://memory.example.com", str(self.tok), "", "", "off")
+            self.assertIn("quiet sync every 10 minutes", sc.text())
+            self.assertEqual([(c["label"], c["new"]) for c in plan][-1],
+                             ("background timer", "off"))
+            for c in plan:
+                c["apply"]()
+            self.assertTrue(tm.turned_off(self.s.conn))
+            rm.assert_called_once()
+            self.assertEqual(self._plan("", "", "", "")[0], [])   # Enter keeps it off
+            plan, _ = self._plan("", "", "", "on")
+            self.assertEqual([(c["label"], c["old"], c["new"]) for c in plan],
+                             [("background timer", "off", "on")])
+            plan[0]["apply"]()
+            self.assertFalse(tm.turned_off(self.s.conn))
+            en.assert_called_once()
+            self.assertEqual(sy.load(self.db)["url"], "https://memory.example.com")
+
+    def test_background_timer_blocked_by_the_environment_is_not_asked(self):
+        from fornixdb import sync as sy
+        sy.save(self.db, "https://memory.example.com", "tok-123")
+        plan, sc = self._plan("", "", "")          # no answer left for a timer question
+        self.assertEqual(plan, [])
+        self.assertIn("background timer: off here (FORNIXDB_TIMER=off)", sc.text())
+
     def test_the_full_wizard_skips_the_step_without_a_store_path(self):
         s = MemoryStore(db_path=":memory:")
         try:

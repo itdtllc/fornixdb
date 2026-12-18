@@ -3,6 +3,14 @@
 The short version, newest first. The latest is on the [main page](README.md#whats-new),
 and [CHANGELOG.md](CHANGELOG.md) has every change in detail.
 
+## 1.21.0: notes arrive on their own (December 2026)
+
+A computer that syncs now fetches its notes every 10 minutes in the background, even when no AI
+session is running or asking. And when `fornixdb show` can't find a memory on this computer, it asks
+your server and shows the answer there, clearly marked as the server's. For example, a note left for
+a monitor's computer at noon is in its memory by 12:10, and `fornixdb show 812` opens a note that
+only the server has.
+
 ## 1.20.1: `upgrade` works behind a picky certificate check (December 2026)
 
 Some Windows installs of Python can't verify GitHub's certificate, so `fornixdb upgrade` couldn't

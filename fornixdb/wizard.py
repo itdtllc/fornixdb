@@ -240,6 +240,32 @@ def _inbox_step(plan, ask, out, db_path, cfg, new_mode: str) -> None:
     plan.append({"label": "receive notes", "old": cur, "new": new, "apply": apply})
 
 
+def _timer_step(plan, store, ask, out, db_path) -> None:
+    """The background timer that syncs every few minutes outside any session.
+    On by default: the first sync sets it up. Asked here so an owner who wants
+    no scheduled task can say so before one exists."""
+    from . import timer as tm
+    if tm.disabled_by_env():
+        out("  background timer: off here (FORNIXDB_TIMER=off)")
+        return
+    cur = "off" if tm.turned_off(store.conn) else "on"
+    out(f"  background timer: {tm.where()} runs a quiet sync every "
+        f"{tm.INTERVAL_MIN} minutes,")
+    out("  so notes arrive even when no AI session is open. Off = they arrive when")
+    out("  a session syncs.")
+    new = _ask_keep(ask, out, "background timer", cur, ("on", "off"))
+    if new == cur:
+        return
+
+    def apply():
+        tm.set_off(store.conn, new == "off")
+        if new == "off":
+            tm.remove(db_path)
+        else:
+            tm.ensure(db_path, store.conn)   # a store that doesn't sync yet: its first sync
+    plan.append({"label": "background timer", "old": cur, "new": new, "apply": apply})
+
+
 def _sync_step(plan, store, ask, out, db_path) -> None:
     from . import sync as sy
     from .push import PushError, base_url, check_transport, read_token
@@ -259,6 +285,7 @@ def _sync_step(plan, store, ask, out, db_path) -> None:
                     plan.append({"label": "sync mode", "old": cur_mode, "new": new,
                                  "apply": lambda: sy.set_mode(db_path, store.conn, new)})
                 _inbox_step(plan, ask, out, db_path, cfg, new)
+                _timer_step(plan, store, ask, out, db_path)
             return
         if ans.lower() == "off":
             if cfg:
@@ -287,8 +314,10 @@ def _sync_step(plan, store, ask, out, db_path) -> None:
             sy.enable_journal(store.conn)
         plan.append({"label": "sync", "old": cur, "new": f"{url} ({m})", "apply": apply})
         _inbox_step(plan, ask, out, db_path, cfg, m)
+        _timer_step(plan, store, ask, out, db_path)
         out("  (after applying, run `fornixdb sync` once, or let the next "
-            "session end do it)")
+            "session end do it; that first sync also sets up the background "
+            "timer, unless you turned it off)")
         return
 
 

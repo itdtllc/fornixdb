@@ -8,11 +8,11 @@
 
 ## What's new
 
-**Notes arrive on their own, and any memory is one `show` away (1.21.0).** A computer that syncs now fetches its notes every 10 minutes in the background, even when no AI session is running or asking. And when `fornixdb show` can't find a memory on this computer, it asks your server and shows the answer there, clearly marked as the server's. Neither puts anything into an AI's context until a session asks.
+**Say yes or no to the background timer when you set up sync (1.21.1).** Since 1.21.0, a computer that syncs gets a timer from its operating system that fetches notes every 10 minutes, even when no AI session is open. Now `fornixdb configure` explains it and asks, so you can turn it off before any scheduled task is created, or back on later.
 
-*For example:* a monitor session has been running for hours without a message. A note left for its computer at noon is in its memory by 12:10, and `fornixdb show 812` opens a note that only the server has, without a second command.
+*For example:* on a computer where scheduled tasks need your approval, you answer `off` at the "background timer" question. Sync works as before, and notes arrive whenever a session syncs.
 
-Already on 1.19.0 or later? `fornixdb upgrade 1.21.0` gets this version, and the timer turns on at the first sync. `fornixdb sync timer off` turns it off. [How to upgrade](#upgrading).
+Already on 1.19.0 or later? `fornixdb upgrade 1.21.1` gets this version. `fornixdb sync timer on|off` still works too. [How to upgrade](#upgrading).
 
 **[Earlier what's new](WHATS_NEW.md)** · [every change, in detail](CHANGELOG.md)
 
@@ -78,7 +78,7 @@ active development branch and can change through the day; for a stable checkout,
 install a tagged release instead:
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.21.0"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.21.1"
 ```
 
 Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
@@ -118,7 +118,7 @@ replaced that day. It applies to tags only; your branches and files stay.)
    first, or rename the file, which Windows allows while it runs. In the
    environment's `Scripts` folder: `Rename-Item fornixdb-mcp.exe fornixdb-mcp.old.exe`
    (if pip then fails, rename it back).
-3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.21.0"`
+3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.21.1"`
 4. Restart your AI apps, and delete the renamed file.
 
 ## Semantic recall (on by default)
@@ -276,7 +276,7 @@ fornixdb task list
 
 With a server there is one copy, on the server, so a step marked on one computer shows as done on all of them, with who did it and when. Claude Code sessions with the prompt hook see their project's open tasks at the first message and hear about steps others finish at the next one. If the server can't be reached, the change is sent later. Without a server it works the same way for the sessions on one computer.
 
-**[HOSTING.md](HOSTING.md)** walks through it end to end: installing and running the server behind your own proxy, the owner login and authenticator, tokens for your machines, connecting a web connector, day-to-day admin, and troubleshooting. `fornixdb configure` can turn sync on or off for a store, choose its mode, and say whether the computer receives notes.
+**[HOSTING.md](HOSTING.md)** walks through it end to end: installing and running the server behind your own proxy, the owner login and authenticator, tokens for your machines, connecting a web connector, day-to-day admin, and troubleshooting. `fornixdb configure` can turn sync on or off for a store, choose its mode, say whether the computer receives notes, and turn the background sync timer on or off.
 
 ## Long-running agents and loops
 
