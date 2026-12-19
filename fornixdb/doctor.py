@@ -109,6 +109,8 @@ def config_overview(store) -> list[tuple[str, str]]:
         ("project_scoped_pulse", "off" if proj_scope in _OFF else "on"),
         ("cross_pulse_dedup", "off" if dedup in _OFF else "on"),
         ("writeback_hint", "off" if writeback in _OFF else "on"),
+        ("registry_pointer", "off" if (get_config(store, "registry_pointer", "on") or "on")
+         in _OFF else "on"),
         ("parallel_dissent", "off" if dissent in _OFF else "on"),
         ("parallel_domains", _parallel_domains_view(store)),
         ("parallel_limit", (get_config(store, "parallel_limit", "") or "").strip()
@@ -142,6 +144,8 @@ CONFIG_DEFAULTS: dict[str, str] = {
     "writeback_hint": "on (one line per session telling the agent how to WRITE "
                       "to the store — without it, a host with no MCP server "
                       "registered leaves the agent concluding it is read-only)",
+    "registry_pointer": "on (the writeback line also names `registry map`, only "
+                        "once the capability registry has a member the owner admitted)",
     "parallel_dissent": "off",
     "parallel_domains": "all 7 (trim via a comma list of domain ids; "
                         "'off' clears)",

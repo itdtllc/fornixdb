@@ -169,6 +169,10 @@ def main(argv=None) -> int:
         else:
             with MemoryStore(db_path=args.db) as store:
                 block = recall_block(store, prompt, session_id, project, said=said)
+                # capability registry: this session is running here (a no-op
+                # when this computer has no registry; never raises)
+                from .claude_code_sessions import on_prompt
+                on_prompt(store.conn, session_id, cwd)
                 # local-first sync (opt-in): fetch other machines' memories now
                 # and then, in the background — this prompt never waits on it
                 from ..sync import maybe_background

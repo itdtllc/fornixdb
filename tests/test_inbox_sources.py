@@ -9,6 +9,7 @@ import json
 import os
 import sqlite3
 import sys
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -573,8 +574,15 @@ class TestAppLog(ConnectorCase):
             headers={"Authorization": "Bearer " + self.web_token, "X-Extra": "hidden",
                      "Content-Type": "application/json", "Mcp-Session-Id": sid})
         urllib.request.urlopen(r).read()
-        text = self.hub.log_path.read_text()
-        init, call = [json.loads(ln) for ln in text.splitlines()][-2:]
+        # the server logs a call just after answering it, and the set-up's
+        # background sync and registry calls log too, at their own pace
+        for _ in range(200):
+            text = self.hub.log_path.read_text()
+            mcp = [r for r in map(json.loads, text.splitlines()) if r.get("path") == "/mcp"]
+            if len(mcp) >= 2:
+                break
+            time.sleep(0.01)
+        init, call = mcp[-2:]
         self.assertEqual((init["app"], init["caps"]), ("an-app 9", ["roots"]))
         self.assertEqual((call["app"], call["meta"], call["hdr"]),
                          ("an-app 9", ["some/key"], ["x-extra"]))

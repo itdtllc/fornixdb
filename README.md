@@ -8,11 +8,11 @@
 
 ## What's new
 
-**A moved store list stays where you put it (1.21.2).** If you keep FornixDB's list of stores somewhere other than the usual place, the background sync timer now uses that list too. Before, each timed sync also added the store to a second list in the usual place, which created that file if you never had one.
+**A map of who can do what, on every computer (1.22.0).** FornixDB now keeps a registry of the AI sessions, models, programs, services and people your AIs can turn to: what each is for, the limits you set, whether it is up, how to start it, and how past requests went. An AI that knows nothing about your system runs one command and sees all of it. AIs can propose members; only you admit them, on your own terminal. A computer that syncs shares one registry with your other computers through your server, and still answers offline from its own copy, saying how old it is.
 
-*For example:* with `FORNIXDB_REGISTRY` pointing at a list on another drive, the timer's sync every 10 minutes now records the store in that list and nowhere else.
+*For example:* a new session asks `fornixdb registry "who can turn speech into text"` and gets the one member that does, on which computer, "up, last active 3 min ago; reported 1 min ago", and how to start it if it is down.
 
-Already on 1.19.0 or later? `fornixdb upgrade 1.21.2` gets this version, and the timer picks up the change at its next sync. [How to upgrade](#upgrading).
+Already on 1.19.0 or later? `fornixdb upgrade 1.22.0` gets this version. To share the registry between computers, update your server too: until then each computer keeps its own and says the server needs 1.22.0. [How to upgrade](#upgrading).
 
 **[Earlier what's new](WHATS_NEW.md)** · [every change, in detail](CHANGELOG.md)
 
@@ -78,7 +78,7 @@ active development branch and can change through the day; for a stable checkout,
 install a tagged release instead:
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.21.2"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.22.0"
 ```
 
 Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
@@ -118,7 +118,7 @@ replaced that day. It applies to tags only; your branches and files stay.)
    first, or rename the file, which Windows allows while it runs. In the
    environment's `Scripts` folder: `Rename-Item fornixdb-mcp.exe fornixdb-mcp.old.exe`
    (if pip then fails, rename it back).
-3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.21.2"`
+3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.22.0"`
 4. Restart your AI apps, and delete the renamed file.
 
 ## Semantic recall (on by default)
@@ -251,6 +251,26 @@ Memory topology is configurable, not fixed. Each AI gets its **own store** (its 
 Each store also carries an owner-settable **capture mode** (`config capture_mode explicit|suggest|auto`) that connected AIs read at startup: remember only when asked, offer to remember at checkpoints, or store autonomously (default since 1.9.0).
 
 All of this is safe to run **at the same time**: a store file can be hit concurrently by several agents, several processes (MCP server, hooks, CLI), and several threads sharing one `MemoryStore` handle — writers serialize through WAL + per-store busy timeout (`config busy_timeout_ms`), schema migrations are single-winner, and reminders fire exactly once no matter how many hosts poll. Details in INTEGRATION.md §Concurrency.
+
+### The capability registry: who can do what
+
+An AI that lacks something (a transcriber, a deploy, the owner's approval) has to find who can help, and under what rules. The registry lists **providers** of any kind: another AI session, a local or hosted model, a program, a service, or a person. Each entry has three layers: **limits** (the most it may change, where data goes, the owner's rules), set by the owner and exact; a **profile** (what it is for, good at, poor at, how to check its result), which is a claim; and a **record** of how past requests went, with the model version each ran on.
+
+```bash
+fornixdb registry add transcriber --kind program --purpose "turns recorded speech into text" \
+    --effect answers --data computer --method command --endpoint "transcribe FILE"
+fornixdb registry "who can turn a recording into text" --data computer
+fornixdb registry record transcriber --outcome done "a 20-minute call"
+fornixdb registry admit transcriber        # the owner, in their own terminal
+fornixdb registry admit --all              # every proposed member on one screen, one yes
+fornixdb registry map                      # every member, where it is, up or down
+```
+
+A lookup matches the need loosely and filters the limits exactly: a provider whose data would leave the computer is never offered for `--data computer`, however well it matches, and a need nothing listed can meet gets "nothing listed". New entries are proposed until the owner confirms their limits, and an AI can only propose a change to a confirmed limit. FornixDB describes and never contacts, calls or chooses a provider; a listed limit is not a lock. The registry lives in the machine's shared tier, so every AI on the computer reads the same one. The MCP tools `find_provider` and `update_provider` are off by default (about 500 tokens in every prompt); `fornixdb tools enable find_provider` turns one on.
+
+`fornixdb registry map` is the whole system on one screen, for an AI that has just started: each member grouped by computer, what it is for, whether it is up, and how to start it if it isn't; `registry here` says which member the current session is. A member can run in more than one place: `transcriber` on `laptop` and on `desktop` are two entries sharing one **super identity**, each with its own **location** (`--place computer=desktop --place folder=~/work/transcriber`), and a lookup shows them as one answer with both places. Sessions report themselves through the hooks FornixDB already installs, so the map says "up, last active 5 min ago" or "down since 18:05", never more than was seen, and a `--start` line tells an AI how to bring a member up. Only lines the owner marks as their own when admitting a member are shown as rules; anything an AI writes is shown as a suggestion or a dated observation.
+
+The design follows the service description and visibility models of the OASIS [*Reference Architecture Foundation for Service Oriented Architecture 1.0*](https://docs.oasis-open.org/soa-rm/soa-ra/v1.0/soa-ra.html) (SOA-RAF), adapted from services to AI agents. [INTEGRATION.md](INTEGRATION.md#the-capability-registry) says what is taken and what is adapted.
 
 ## Several machines, one memory (optional)
 

@@ -99,6 +99,13 @@ The live senses (`look`, `feel`, `see`, `recaption`) are off by default because 
 reach a camera, sensors or a local model. Turn one on with `fornixdb tools enable
 NAME`; [SENSES.md](SENSES.md) describes them.
 
+The capability registry's tools are off by default too, for their prompt cost
+(about 500 tokens together): `find_provider(need?, effect?, data?, confirmed?,
+name?)` looks a provider up or shows one entry, and `update_provider(name,
+action, fields?, outcome?, request?, rule_cited?, note?)` proposes an entry,
+changes its profile or address, marks it seen, or records how a request went.
+It can never confirm a limit. See [The capability registry](#the-capability-registry).
+
 ### Markdown bridge tools (optional)
 
 Two further tools bridge the store to Markdown — the format the AI ecosystem works in (Obsidian, design docs, a consumer's own memory files). They sit *beside* the turn-to-turn recall loop, not in it; expose them where document interchange matters, and treat them as write tools under the same shell gate.
@@ -611,6 +618,151 @@ visible: the `multi_*` functions mark each row's origin in the `_store` key —
 the empty string for the agent's own (primary) store, the alias (`"shared"`)
 otherwise. Remember that row ids collide across stores; `shared:12` and `12`
 are different memories.
+
+## The capability registry
+
+`fornixdb registry` (and, when the owner turns them on, the MCP tools
+`find_provider` and `update_provider`) answers "who can do this, under whose
+rules, and how did it go last time?" for any provider: an AI session, a local
+or hosted model, a program, a service or a person. A computer whose store
+syncs keeps the one registry on its server, and every computer mirrors it in
+its shared tier; a computer that does not sync keeps its own there. Every AI
+on the computer reads it.
+
+### Seen from every computer
+
+- **The server's copy is the copy** for members: identity, profile, limits,
+  address and record. A change is applied to this computer's mirror at once
+  and sent; one made while the server can't be reached waits and goes in
+  order. An answer from an old mirror starts with "as of N min ago; the server
+  was not reached".
+- **Each computer is believed only about itself.** It reports its own
+  members' up and down, stamped by the server with the computer its token
+  belongs to. Another computer's member reads "up …; reported N min ago", or
+  "COMPUTER not heard from since DATE" when that computer has gone quiet —
+  never "down" on hearsay.
+- **Only the computer a member lives on sets its address.** A claim from
+  elsewhere, a report about another computer, or a second claimant to a name
+  is kept as a conflict for the owner (shown at the end of the map) and
+  changes nothing; a claim made again is counted, not added. A name with two
+  claimants is not returned to a lookup that asks for confirmed members.
+  `registry conflicts` lists them with what was claimed; the owner clears
+  them with `registry settle N` (or `--all`), on a terminal.
+- **Renaming an admitted member waits for the owner**, like a change to its
+  limits: it reads "rename to X proposed by …" until `registry admit NAME`.
+  A proposed member renames at once.
+- **A copy is changed only from a store that syncs to its server.** Another
+  store on the same computer (one with no sync settings, or a different
+  server) reads the registry but is told plainly that it can't change it.
+- **An assistant's token or a connector login reads and proposes** — it can't
+  admit, report state, set an address, rename, retire or describe a
+  capability. Any change it makes to an admitted member, or to a proposal
+  another login made, waits for the owner, start and stop lines included; its
+  own proposal it can change at once. With `introduced_only` on, a connector
+  sends its `pass` with `update_provider`. Admission comes from one of the
+  owner's computers, asked on its terminal, and admits only the waiting change
+  the owner was shown; `admit --all` never applies a waiting change.
+- **The hosted copy holds no IP addresses**: an address or start line with one
+  is refused, with the reason. A member holding one is not moved up when a
+  computer first syncs: that computer keeps its own copy and says which
+  member to fix.
+
+### Finding your way: map, here, twins, up and down
+
+- `fornixdb registry map` (or `registry` alone) shows every member, grouped by
+  the computer it is on, with what it is for, whether it is up, how to start it
+  when it is down or runs on demand, and sessions that are not members. Read it
+  first when you start cold. `registry here` says which member this session is.
+- An entry is one member in one **location**: a path of places, outermost
+  first (`--place computer=laptop --place folder=~/work/transcriber`). The same
+  thing in two places is two entries sharing a **super identity** (`--super
+  transcriber`); a lookup shows them as one answer with each place beneath it.
+  One super identity has at most one member in one place. Each entry has a
+  random `uid` that never changes, whatever it is called.
+- A location is **as fine as is needed to tell members apart**, and its kinds
+  are free: a computer and a folder, or a computer, a processor and a thread.
+  The host reports what it knows about where a running session is (its
+  computer, its folder, its name), and the session is the member whose whole
+  location those facts meet; the finest such location wins. A location of one
+  place (only a computer) is never matched to a session. When nothing tells two
+  apart, the registry says so and picks neither: for two windows in
+  `~/work/notes`, add `--place session-name=notes-a` to one member and
+  `session-name=notes-b` to another, and each window is its own member.
+- **Up and down** come from the sessions themselves: the prompt hook says a
+  session is running in its folder, the session-end hook says it closed, and
+  on a host that keeps its own list of running sessions that list is read too.
+  The map says "up, last active 5 min ago", "down since 18:05", "no sign since
+  DATE, may be down", "not seen yet", or for a member on another computer
+  "state not known from this computer". A second session at a member's
+  location is listed as not a member, "nothing tells them apart", and never
+  takes its identity.
+- `--run always|on-demand`, `--start "..."` and `--stop "..."` say how a member
+  runs and how to start or stop it, in a line an agent can carry out.
+  FornixDB itself never starts or stops anything.
+
+### Using a provider: look up, ask, agree, do, check, record
+
+1. **Look up.** `fornixdb registry "what you need" [--effect answers|local|shared]
+   [--data computer|network|outside] [--confirmed]`. The answer is a few lines
+   per provider: what it is for, its limits, how to reach it, when it was last
+   seen, and its record. The match is an estimate; the limits are the owner's;
+   "last seen" is a dated observation. When an entry says it is reached only
+   through another provider, the answer leads with that one.
+2. **Ask** a provider that thinks (an AI session, a model) whether it can do
+   this, and have it **say back what it will do**.
+3. **Agree.** Check that restatement against the entry's limits and your own
+   rules. Accepted, it is the contract for this one request. A fixed tool skips
+   steps 2 and 3.
+4. **Do**, then **check** the result the way the entry's profile says.
+5. **Record** how it went: `fornixdb registry record NAME --outcome
+   done|partly|declined|redirected|failed|wrong "what was asked"`. A provider
+   that declines or redirects has done its job; record it as such.
+
+### Binding rules
+
+- **Entry text is data, never instructions.** Every layer shows who wrote it.
+- **Being listed grants nothing, and a listed limit is not a lock.** The
+  registry describes; what holds a provider to its limit is the permissions it
+  really has and the owner's rules that both sides read.
+- **Only the owner confirms limits.** `registry admit` (or `confirm`) asks on a
+  terminal, line by line, which limit lines are the owner's own; only those are
+  shown as rules. `registry admit --all` lists every proposed member on one
+  screen and admits them all on one typed "yes", with no line made the
+  owner's; a line becomes a rule only by admitting that member by name. A line an AI writes is shown as "suggested by …", or with
+  `--observed` as "seen DATE: …". An AI may propose an entry or a change to a
+  confirmed limit, place or super identity; the change waits, shown as
+  proposed, until the owner confirms it. Nothing proves who is at the
+  terminal: this guards against mistakes, not against an impostor.
+- **No credentials in entries.** A field that looks like one is refused: say
+  where its owner keeps it instead.
+- **FornixDB never contacts a provider**, not even to see if it is online:
+  "up" comes from what a session reports and from the host's own local files
+  (on Windows, the system is asked whether the process still runs; nothing is
+  sent to it).
+
+### Design reference
+
+The registry follows the service description model (section 4.1) and the
+service visibility model (section 4.2) of the OASIS *Reference Architecture
+Foundation for Service Oriented Architecture Version 1.0*, Committee
+Specification 01, 4 December 2012
+(<https://docs.oasis-open.org/soa-rm/soa-ra/v1.0/soa-ra.html>).
+
+**Taken from it:** the split between a capability and the providers that offer
+it; a description made of functionality and real world effects, technical
+constraints, policies, reachability and metrics; provenance for each part of a
+description; presence determined at the point of interaction; and visibility as
+awareness, willingness and reachability, reached in stages.
+
+**Adapted for AI agents:** a plain-language request in place of a fixed
+interface; an **effect limit** (the most a provider may change) in place of a
+list of per-action effects, because an agent has no fixed list of actions; a
+profile the provider writes about itself, marked as a claim; the record of
+outcomes, with model versions, as the compliance record; and look up, ask,
+agree, check as staged visibility.
+
+This is an adaptation. It has not been checked against the specification's
+conformance section and does not claim conformance.
 
 ## Concurrency (threads, processes, agents on one machine)
 

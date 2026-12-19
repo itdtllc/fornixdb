@@ -56,10 +56,12 @@ class TestProtocol(unittest.TestCase):
         self.assertIn("recall_timeline", r["instructions"])
         tools = self.srv.handle(req(2, "tools/list"))["result"]["tools"]
         names = {t["name"] for t in tools}
-        # tools/list advertises the default-on set: the live senses ship off, so
-        # they are defined in TOOLS but not advertised until a store opts in.
+        # tools/list advertises the default-on set: the live senses and the
+        # capability registry's tools ship off, so they are defined in TOOLS but
+        # not advertised until a store opts in.
         self.assertEqual({t["name"] for t in TOOLS} - names,
-                         {"look", "feel", "see", "recaption"})
+                         {"look", "feel", "see", "recaption",
+                          "find_provider", "update_provider"})
         self.assertEqual(len(tools), 24)
 
     def test_remember_recall_show_forget_cycle(self):

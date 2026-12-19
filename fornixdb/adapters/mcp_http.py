@@ -83,7 +83,8 @@ REMOTE_DENIED = frozenset({"import_markdown", "export_markdown", "look", "feel",
                            "see", "recaption", "shrink_memory"})
 READ_TOOLS = frozenset({"recall_memory", "recall_timeline", "show_memory",
                         "list_memories", "recent_writes", "memory_usage",
-                        "memory_value", "startup_context", "list_tasks"})
+                        "memory_value", "startup_context", "list_tasks",
+                        "find_provider"})
 ADMIN_TOOLS = frozenset({"dream"})
 # Offered to connector logins only (see Hub.introduce): the owner's introduction.
 INTRODUCE_TOOL = {
@@ -97,7 +98,7 @@ INTRODUCE_TOOL = {
                     "required": ["code"]}}
 PASS_PARAM = {"type": "string", "description": "Only if the server's owner introduced you: "
                                                "the pass `introduce` returned."}
-PASSED_TOOLS = frozenset({"remember", "remember_many", "update_task"})
+PASSED_TOOLS = frozenset({"remember", "remember_many", "update_task", "update_provider"})
 # Everything else (remember, supersede, forget_memory, …) needs memory.write.
 
 
@@ -210,7 +211,7 @@ class Hub:
             return {"store_uuid": store_uuid(c),
                     "label": urlsplit(self.auth.public_url).hostname or "server",
                     "features": ["corrections", "inbox", "forgets", "origins",
-                                 "tasks"]}
+                                 "tasks", "registry"]}
         finally:
             c.close()
 
@@ -1001,8 +1002,9 @@ class Handler(BaseHTTPRequestHandler):
                                           if not (k == "pass" and name in PASSED_TOOLS)}):
                 return say("refused: the text contains a sender's pass. Nothing was saved. "
                            "Send it only as `pass`, and leave it out of the text.")
-            if name == "update_task":
-                why = self._task_sender(p, args.pop("pass", None))
+            if name in ("update_task", "update_provider"):
+                why = self._task_sender(p, args.pop("pass", None),
+                                        "task" if name == "update_task" else "registry")
                 if why:
                     return say("refused: " + why)
             from ..origin import SAVE_TOOLS
@@ -1163,14 +1165,15 @@ class Handler(BaseHTTPRequestHandler):
                                              "scope": sorted(p.scope)})
 
     # ---- shared tasks: the one copy lives here (see tasks.py)
-    def _task_sender(self, p: Principal, given=None) -> str | None:
-        """Why this login may not change tasks, or None. Task text is shown to
-        sessions on the owner's computers, so it follows the inbox's rule."""
+    def _task_sender(self, p: Principal, given=None, what: str = "task") -> str | None:
+        """Why this login may not change tasks (or the registry), or None. That
+        text is shown to sessions on the owner's computers, so it follows the
+        inbox's rule."""
         if p.kind != "oauth" or not self.hub.auth.introduced_only():
             return None
         if isinstance(given, str) and self.hub.auth.check_pass(given, p.client_id):
             return None
-        return ("this server takes task changes only from senders its owner introduced: "
+        return (f"this server takes {what} changes only from senders its owner introduced: "
                 "send your `pass`")
 
     def h_tasks(self):
@@ -1207,6 +1210,43 @@ class Handler(BaseHTTPRequestHandler):
             self._json(409, {"error": str(e)})
         except (KeyError, TypeError, ValueError) as e:
             self._json(400, {"error": f"bad task request ({type(e).__name__})"})
+        except RuntimeError as e:            # FrozenStoreError and kin
+            self._json(409, {"error": str(e)})
+
+    # ---- the capability registry: the one copy lives here (see registry_sync.py)
+    def h_registry(self):
+        from .. import registry_sync as rs
+        p = self._scoped("memory.read")
+        if p is None:
+            return
+        if self._limited("mcp", p.client_id):
+            return
+        d = self._json_body()
+        if d is None:
+            return
+        self._rec["client"] = p.name
+        self._rec["hook"] = "registry"
+        conn = self.hub.mcp_for(p).store.conn
+        try:
+            if d.get("list"):
+                return self._json(200, rs.snapshot(conn))
+            if "memory.write" not in p.scope:
+                return self._json(403, {"error": "changing the registry needs memory.write"})
+            why = self._task_sender(p, what="registry")
+            if why:
+                return self._json(403, {"error": why})
+            c, op = d["change"], d["op_id"]
+            if not isinstance(c, dict) or not (isinstance(op, str) and 8 <= len(op) <= 64):
+                raise TypeError("change")
+            given = _short(d.get("by"), 60)
+            by = f"{given} [{p.name}]" if given else p.name
+            out = rs.server_change(conn, c, by=by, op_id=op, age=float(d.get("age") or 0),
+                                   computer=rs.computer_of(p.name, p.kind, p.assistant))
+            self._json(200, out)
+        except rs.Refused as e:
+            self._json(e.status, {"error": str(e)})
+        except (KeyError, TypeError, ValueError) as e:
+            self._json(400, {"error": f"bad registry request ({type(e).__name__})"})
         except RuntimeError as e:            # FrozenStoreError and kin
             self._json(409, {"error": str(e)})
 
@@ -1461,6 +1501,7 @@ class Handler(BaseHTTPRequestHandler):
         ("POST", "/hook/ping"): h_hook_ping,
         ("POST", "/report"): h_report,
         ("POST", "/tasks"): h_tasks,
+        ("POST", "/registry"): h_registry,
         ("POST", "/cli"): h_cli,
     }
 

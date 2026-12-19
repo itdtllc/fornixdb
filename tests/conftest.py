@@ -25,3 +25,6 @@ os.environ["FORNIXDB_TIMER"] = "off"
 os.environ["FORNIXDB_BACKGROUND_SYNC"] = "off"
 os.environ["FORNIXDB_SHARED_DB"] = os.path.join(_home, "fornix-shared.db")
 os.environ["FORNIXDB_REGISTRY"] = os.path.join(_home, "fornix-stores.json")
+# the registry's host adapter reads Claude Code's running-session files: never
+# this computer's real ones from a test
+os.environ["CLAUDE_CONFIG_DIR"] = os.path.join(_home, "claude-config")

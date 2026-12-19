@@ -162,6 +162,10 @@ def main(argv=None) -> int:
                   file=sys.stderr)
             return 0
         with MemoryStore(db_path=args.db) as store:
+            # capability registry: this session's member is down now (a
+            # no-op without a registry; never raises)
+            from .claude_code_sessions import on_end
+            on_end(store.conn, session_id)
             print(f"fornixdb session-end: "
                   f"{capture_session(store, transcript, session_id)}",
                   file=sys.stderr)

@@ -939,6 +939,9 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
     if "tasks" in features:                 # task changes made while offline
         from .tasks import background
         background(conn, cfg)
+    if "registry" in features:              # the registry both ways, and this computer's state
+        from .registry_sync import background as registry_background
+        registry_background(conn, cfg)
     return rep
 
 

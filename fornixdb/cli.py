@@ -367,6 +367,62 @@ def main(argv: list[str] | None = None) -> int:
     tsk.add_argument("--project", help="default: from the working directory ('' = none)")
     tsk.add_argument("--all", action="store_true", help="list finished tasks too")
 
+    rgp = sub.add_parser(
+        "registry", help="capability registry: who can do what, under the owner's limits. "
+                         "`registry \"who can turn speech into text\"` looks one up")
+    rgp.add_argument("words", nargs="*", metavar="NEED or ACTION NAME ...",
+                     help="a need to look up (the default), or one of: map, here, list, show, "
+                          "add, set, address, seen, record, admit (or confirm), retire, "
+                          "rename, capability, conflicts, settle. With nothing: the map")
+    rgp.add_argument("--kind", help="session, local-model, hosted-model, program, service, "
+                                    "person (a filter when looking up)")
+    rgp.add_argument("--nature", help="fixed, fuzzy or mixed")
+    rgp.add_argument("--purpose", help="what it is for, in one line")
+    rgp.add_argument("--effect", help="answers, local or shared: the most it may change "
+                                      "(a filter when looking up: this much or less)")
+    rgp.add_argument("--effect-note", help="one line on the effect, such as 'can deploy'")
+    rgp.add_argument("--data", help="computer, network or outside: where data goes "
+                                    "(a filter when looking up: this far or less)")
+    rgp.add_argument("--rule", action="append",
+                     help="a limit line (repeatable): a suggestion until the owner, admitting "
+                          "the member, marks it as their own; with --observed, something "
+                          "seen to happen")
+    rgp.add_argument("--observed", action="store_true",
+                     help="the --rule lines are things seen to happen, dated now")
+    rgp.add_argument("--super", help="its super identity: the one name its twins in other "
+                                     "places share (default: its own name)")
+    rgp.add_argument("--place", action="append", metavar="KIND=VALUE",
+                     help="where it is, outermost first (repeatable): computer=laptop "
+                          "--place folder=~/work/notes. --place '' clears it. Give another "
+                          "computer's folder in full: ~ means this computer's home")
+    rgp.add_argument("--run", help="always or on-demand ('' = doesn't apply)")
+    rgp.add_argument("--start", help="how to start it, in one line an agent can carry out")
+    rgp.add_argument("--stop", help="how to stop it, in one line")
+    rgp.add_argument("--via", help="it is reached only through this provider ('' = not)")
+    rgp.add_argument("--needs-ok", choices=["yes", "no"], help="the owner's OK first?")
+    rgp.add_argument("--good-at", help="what it does well")
+    rgp.add_argument("--poor-at", help="what it does badly or not at all")
+    rgp.add_argument("--example", action="append", help="an example request (repeatable)")
+    rgp.add_argument("--check", help="how to check its result")
+    rgp.add_argument("--describe-at", help="where to ask it what it offers, if it can say")
+    rgp.add_argument("--model", help="the model behind it")
+    rgp.add_argument("--model-version", help="that model's version")
+    rgp.add_argument("--capability", action="append", help="a capability it offers (repeatable)")
+    rgp.add_argument("--computer", help="its computer (a filter when looking up)")
+    rgp.add_argument("--method", help="address: message, mcp, http, command, folder, in-person")
+    rgp.add_argument("--endpoint", help="address: session name, URL, command or path")
+    rgp.add_argument("--outcome", help="record: done, partly, declined, redirected, failed, wrong")
+    rgp.add_argument("--rule-cited", action="store_true", help="record: it cited a rule")
+    rgp.add_argument("--note", help="record: a line more")
+    rgp.add_argument("--memory", type=int, help="record: a memory id with the detail")
+    rgp.add_argument("--what-for", help="capability: what it is for")
+    rgp.add_argument("--not-for", help="capability: what it is not for")
+    rgp.add_argument("--confirmed", action="store_true",
+                     help="looking up: only providers whose limits the owner confirmed")
+    rgp.add_argument("--all", action="store_true", help="list: retired ones too; admit --all: every proposed member, "
+                          "one yes on your terminal; settle --all: every conflict")
+    rgp.add_argument("--by", help="who is writing (default: this store's label and session)")
+
     hp = sub.add_parser("show", help="full detail of one memory (reinforces it)")
     hp.add_argument("ref", help="memory id or name")
     hp.add_argument("--no-reinforce", action="store_true")
@@ -1028,6 +1084,9 @@ def main(argv: list[str] | None = None) -> int:
                          "(optional FILE path, else <out_dir>/FornixDB-export.md)")
 
     args, rest = p.parse_known_args(argv)
+    if rest and args.cmd == "registry" and not any(w.startswith("-") for w in rest):
+        args.words = [*args.words, *rest]
+        rest = []
     if rest and not (args.cmd == "task" and _task_words(args, rest)):
         p.error("unrecognized arguments: " + " ".join(rest))
 
@@ -1546,6 +1605,291 @@ def _task_run(args, store) -> int:
                        if r["waiting"] else ""))
     if r["task"]:
         print("\n".join(tasks.describe(r["task"])))
+    return 0
+
+
+_REG_ACTIONS = ("map", "here", "list", "show", "add", "set", "address", "seen", "record",
+                "confirm", "admit", "retire", "rename", "capability", "conflicts", "settle")
+_REG_WRITES = ("add", "set", "address", "seen", "record", "confirm", "admit", "retire",
+               "rename", "capability", "settle")
+
+
+def _registry_by(args, store) -> str:
+    if args.by:
+        return args.by
+    from .tasks import session_id
+    sid = session_id()
+    label = REMOTE_WRITER.get() or _agent_label(store)
+    return f"{label} session {sid[:8]}" if sid else label
+
+
+def _registry_fields(args) -> dict:
+    f = {"kind": args.kind, "nature": args.nature, "purpose": args.purpose,
+         "effect": args.effect, "effect_note": args.effect_note, "data_goes": args.data,
+         "rules": args.rule, "via": args.via, "needs_ok": args.needs_ok,
+         "good_at": args.good_at, "poor_at": args.poor_at, "examples": args.example,
+         "check_how": args.check, "describe_at": args.describe_at, "model": args.model,
+         "model_version": args.model_version, "capabilities": args.capability,
+         "super": args.super, "run": args.run, "start_how": args.start,
+         "stop_how": args.stop}
+    if args.place is not None:
+        f["location"] = [x for x in args.place if x.strip()]
+    return {k: v for k, v in f.items() if v is not None}
+
+
+def _registry_admit(cap, conn, name: str, send=None, fresh=None) -> int:
+    """Admission, on the owner's terminal: which limit lines are the owner's
+    own, one new line if they want, then yes. Only this makes a rule. The
+    waiting change shown goes with the yes: the server admits only that one."""
+    if fresh:
+        stale = fresh()
+        if stale:
+            print(stale)
+    p = cap.get(conn, name)
+    seen = (p.get("pending") or {}).get("changes")
+    print("\n".join(cap.show_lines(p)))
+    items = [i for i in cap.rule_items(p) if i["as"] != "root"]
+    own = []
+    if items:
+        print("\nOnly a line you say is your own becomes a rule. The others stay as they are.")
+    for i in items:
+        ans = input(f"  {cap.rule_line(i)}\n  Is this your own rule? [y/N]: ").strip().lower()
+        if ans in ("y", "yes"):
+            own.append(i["text"])
+    extra = input("A rule of your own to add (one line, Enter for none): ").strip()
+    if input(f"\nAdmit {p['name']} with these limits? Type yes: ").strip().lower() != "yes":
+        print("not admitted")
+        return 1
+    c = {"op": "admit", "name": name, "own": own, "add": [extra] if extra else [],
+         "seen": seen}
+    p, note = send(c, "owner") if send else (cap.confirm(conn, name, by="owner", own=own,
+                                                         add=c["add"]), None)
+    print(f"admitted {p['name']}" + (f"; {len(own) + bool(extra)} rule(s) of yours"
+                                     if own or extra else ""))
+    if note:
+        print(note, file=sys.stderr)
+    return 0
+
+
+def _owner_terminal(action: str) -> bool:
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        return True
+    print(f"registry {action} is the owner's, and asks on a terminal: run it in "
+          "your own Terminal window. (A guard against mistakes, not a lock: "
+          "nothing here proves who is typing.)", file=sys.stderr)
+    return False
+
+
+def _registry_admit_all(cap, conn, action: str, send=None) -> int:
+    """`registry admit --all`: every proposed member on one screen, one yes.
+    No limit line becomes the owner's rule this way."""
+    if not _owner_terminal(f"{action} --all"):
+        return 2
+    plan = cap.admit_all_plan(conn)
+    waiting = plan["waiting"]
+    note = (f"{len(waiting)} member(s) have changes waiting ({', '.join(waiting)}): "
+            "admit --all does not apply them; admit each by name to see and apply its "
+            "change." if waiting else "")
+    if not plan["proposed"]:
+        print("nothing proposed: every member is already admitted"
+              + (f". {note}" if note else ""))
+        return 0
+    print("\n".join(cap.admit_all_lines(plan)))
+    print("\nSuggested limits stay suggestions; none becomes your rule. To make a line "
+          "your rule, admit that member by name.")
+    if note:
+        print(note)
+    n = len(plan["proposed"])
+    if input(f"\nAdmit these {n} members? Type yes: ").strip().lower() != "yes":
+        print("none admitted")
+        return 1
+    c = {"op": "admit_all", "names": [p["name"] for p in plan["proposed"]]}
+    res, note = send(c, "owner") if send else (cap.confirm_all(conn, c["names"], by="owner"),
+                                               None)
+    print(f"admitted {len(res['admitted'])} members")
+    if note:
+        print(note, file=sys.stderr)
+    for name, err in res["failed"]:
+        print(f"  not admitted: {name}: {err}", file=sys.stderr)
+    return 0 if not res["failed"] else 1
+
+
+def _registry_cmd(args, store, stores) -> int:
+    from . import capability as cap
+    reg = cap.registry_store(stores)
+    conn = reg.conn
+    words = list(args.words)
+    action = words.pop(0) if words and words[0] in _REG_ACTIONS else None
+    by = _registry_by(args, store)
+    from . import registry_sync as rs
+    cfg = rs.server_of(store.conn)          # a store that syncs keeps it on the server
+    here_comp = cap.this_computer(conn, *(st.conn for _, st in stores))
+    if action in (None, "map", "here", "show") and cap.has_registry(conn):
+        # bring up and down up to date from the host's own list of sessions
+        from .adapters.claude_code_sessions import observe_now
+        observe_now(conn, *(st.conn for _, st in stores))
+    if action in (None, "map", "here", "show", "list", "conflicts", "settle"):
+        stale = rs.refresh(conn, cfg, here=here_comp)
+        if stale and not args.json:
+            print(stale)
+    if action in _REG_WRITES:
+        try:                                # before any question on the terminal
+            rs.check_writable(conn, cfg)
+        except cap.RegistryError as e:
+            print(f"registry: {e}", file=sys.stderr)
+            return 2
+    for r in rs.refused(conn):
+        print(f"registry: the server refused a change made earlier "
+              f"({r['change'].get('op')} {r['change'].get('name') or ''}): {r['why']}",
+              file=sys.stderr)
+
+    def send(c, who=None):
+        return rs.change(conn, cfg, c, by=who or by, here=here_comp)
+    note = None
+    try:
+        if action in ("map", "here"):
+            comp = cap.this_computer(conn, *(st.conn for _, st in stores))
+            if action == "map":
+                print(json.dumps({"members": cap.all_providers(conn),
+                                  "unlisted": cap.unlisted(conn)}, indent=2, default=str)
+                      if args.json else "\n".join(cap.map_lines(conn, comp)))
+                return 0
+            from .tasks import session_id
+            from .adapters.claude_code_sessions import session_facts
+            sid = session_id()
+            res = cap.here(conn, session_facts(sid, os.getcwd(), comp), sid)
+            print(json.dumps(res, indent=2, default=str) if args.json
+                  else "\n".join(cap.here_lines(res)))
+            return 0 if res.get("member") else 1
+        if action is None:
+            if not words:
+                print("\n".join(cap.map_lines(conn, cap.this_computer(
+                    conn, *(st.conn for _, st in stores)))))
+                return 0
+            else:
+                res = cap.find(conn, " ".join(words), embedder=reg._auto_resolve_embedder(),
+                               effect=args.effect, data=args.data, kind=args.kind,
+                               computer=args.computer, confirmed=args.confirmed)
+                if args.json:
+                    print(json.dumps(res, indent=2, default=str))
+                else:
+                    print("\n".join(cap.answer_lines(res, here=cap.this_computer(
+                        conn, *(st.conn for _, st in stores)))))
+                return 0 if res["providers"] else 1
+        if action == "list":
+            rows = cap.all_providers(conn, retired=args.all)
+            print(json.dumps(rows, indent=2, default=str) if args.json
+                  else "\n".join(cap.list_lines(rows)))
+            return 0
+        if action in ("confirm", "admit") and args.all and not words:
+            return _registry_admit_all(cap, conn, action, send)
+        if action == "conflicts":
+            print("\n".join(rs.conflicts_full(conn)))
+            return 0
+        if action == "settle":
+            ids = [w.lstrip("#") for w in words]
+            if not args.all and (not ids or not all(i.isdigit() for i in ids)):
+                print("`registry settle N` (the number `registry conflicts` shows) "
+                      "or `registry settle --all`", file=sys.stderr)
+                return 2
+            if not _owner_terminal("settle"):
+                return 2
+            if args.all:                    # the ones this copy shows, not any newer
+                ids = [r[0] for r in conn.execute("SELECT id FROM reg_conflict")] \
+                    if rs._has(conn, "reg_conflict") else []
+                if not ids:
+                    print("no conflicts")
+                    return 0
+            res, note = send({"op": "settle", "ids": [int(i) for i in ids]}, "owner")
+            print(f"{res['settled']} conflict(s) settled")
+            if note:
+                print(note, file=sys.stderr)
+            return 0
+        if not words:
+            print(f"which provider? `registry {action} NAME`", file=sys.stderr)
+            return 2
+        name, more = words[0], words[1:]
+        if action == "show":
+            p = cap.get(conn, name)
+            print(json.dumps({**p, "records": cap.records(conn, name)}, indent=2, default=str)
+                  if args.json else "\n".join(cap.show_lines(
+                      p, cap.records(conn, name),
+                      here=cap.this_computer(conn, *(st.conn for _, st in stores)))))
+            return 0
+        if action == "add":
+            f = _registry_fields(args)
+            if more and "purpose" not in f:
+                f["purpose"] = " ".join(more)
+            c = {"op": "add", "name": name, "fields": f, "observed": args.observed}
+            if args.method:
+                c["address"] = {"method": args.method, "computer": args.computer,
+                                "endpoint": args.endpoint}
+            p, note = send(c)
+            said = f"listed {p['name']} (proposed: the owner confirms its limits)"
+        elif action == "set":
+            p, note = send({"op": "set", "name": name, "observed": args.observed,
+                            "fields": _registry_fields(args)})
+            said = f"changed {p['name']}"
+            if p.get("pending_proposed"):
+                said += ("; its limits are confirmed, so the change to them waits "
+                         "for the owner (`registry confirm " + p["name"] + "`)")
+        elif action == "address":
+            if not args.method:
+                print("an address needs --method (message, mcp, http, command, folder, "
+                      "in-person)", file=sys.stderr)
+                return 2
+            p, note = send({"op": "address", "name": name, "method": args.method,
+                            "computer": args.computer, "endpoint": args.endpoint})
+            said = f"address set for {p['name']}"
+        elif action == "seen":
+            p, note = send({"op": "seen", "name": name, "method": args.method})
+            said = f"{p['name']} marked as seen just now"
+        elif action == "record":
+            if not args.outcome or not more:
+                print('`registry record NAME --outcome done "what was asked, in one line"`',
+                      file=sys.stderr)
+                return 2
+            p, note = send({"op": "record", "name": name, "outcome": args.outcome,
+                            "request": " ".join(more), "rule_cited": args.rule_cited,
+                            "note": args.note, "memory_id": args.memory})
+            said = f"recorded for {p['name']}: {args.outcome}"
+        elif action in ("confirm", "admit"):
+            cap.get(conn, name)
+            if not _owner_terminal(action):
+                return 2
+            return _registry_admit(cap, conn, name, send, fresh=(lambda: rs.refresh(
+                conn, cfg, here=here_comp, force=True)) if cfg else None)
+        elif action == "retire":
+            p, note = send({"op": "retire", "name": name})
+            said = f"retired {p['name']}: no longer found by lookups"
+        elif action == "rename":
+            if not more:
+                print("`registry rename OLD NEW`", file=sys.stderr)
+                return 2
+            p, note = send({"op": "rename", "name": name, "new": more[0]})
+            if p.get("rename_proposed"):
+                said = (f"rename of {p['name']} to {p['rename_proposed']} proposed; it waits "
+                        f"for the owner (`registry admit {p['name']}`)")
+            else:
+                said = f"renamed to {p['name']}; '{name}' still finds it"
+        else:  # capability
+            c, note = send({"op": "capability", "name": name,
+                            "what_for": args.what_for or (" ".join(more) or None),
+                            "not_for": args.not_for})
+            print(f"capability {c['name']}: {c['what_for'] or 'no description'}"
+                  + (f" (not for: {c['not_for']})" if c["not_for"] else ""))
+            if note:
+                print(note, file=sys.stderr)
+            return 0
+    except cap.RegistryError as e:
+        print(f"registry: {e}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(p, indent=2, default=str))
+    else:
+        print(said)
+    if note:
+        print(note, file=sys.stderr)
     return 0
 
 
@@ -2086,6 +2430,9 @@ def _dispatch(p, args, store, stores) -> int:
 
     elif args.cmd == "task":
         return _task_cmd(args, store)
+
+    elif args.cmd == "registry":
+        return _registry_cmd(args, store, stores)
 
     elif args.cmd == "brief":
         active = None

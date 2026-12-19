@@ -9,6 +9,89 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.22.0] - 2026-12-19
+
+*A map of who can do what, on every computer.* FornixDB now keeps a registry
+of the AI sessions, models, programs, services and people an AI can turn to,
+each with the owner's limits and a record of how past requests went. An AI
+that knows nothing about the system runs `fornixdb registry map` and sees every
+member, where it lives, whether it is up and how to start it. A store that
+syncs keeps one registry on its server, so every computer sees the same map.
+Only the owner admits a member, on a terminal; an AI proposes.
+
+### Added
+- **Capability registry** (`fornixdb registry`): who can do what, under the
+  owner's limits, and how past requests went. A provider may be an AI session,
+  a local or hosted model, a program, a service or a person. Each entry has
+  exact limits set by the owner, a profile that is marked as a claim, an
+  address kept apart, and a record of outcomes with the model version each ran
+  on. Lookups match loosely and filter exactly, follow "only through X", and
+  answer "nothing listed" rather than the nearest unrelated entry. New entries
+  stay proposed until the owner confirms them (`registry confirm`, on a
+  terminal); an AI can only propose a change to a confirmed limit. Credentials
+  are refused. Kept in the shared tier; never copied by merge or the memory
+  sync. MCP tools `find_provider` and `update_provider`, off by
+  default. Design adapted from the OASIS SOA Reference Architecture Foundation
+  1.0 (sections 4.1 and 4.2); see INTEGRATION.md.
+- **Registry map, identities and up/down.** `fornixdb registry map` shows the
+  whole system on one screen: every member grouped by computer, what it is
+  for, whether it is up, how to start it, and sessions that are not members.
+  `registry here` says which member this session is. An entry now has a
+  random uid that never changes, a **super identity** that twins in other
+  places share (a lookup shows twins as one answer, with each place beneath
+  it), and a **location**: a path of places such as a computer and a folder on
+  it. Sessions report themselves through the hooks FornixDB already installs,
+  so the map shows "up, last active 5 min ago", "down since 18:05" or "not
+  seen yet", never more than was seen. A location is as fine as is needed to
+  tell members apart, with kinds of your choosing; a session is the member
+  whose whole location what its host reports about it meets, the finest
+  winning, and when nothing tells two apart the registry says so and picks
+  neither. New `add`/`set` options:
+  `--super`, `--place KIND=VALUE`, `--run`, `--start`, `--stop`, `--observed`.
+- **Limit lines say where they came from.** Only a line the owner marks as
+  their own at admission (`registry admit`, the new name for `confirm`, which
+  asks line by line on a terminal) is shown as a rule; an AI's line is shown
+  as "suggested by …", or with `--observed` as "seen DATE: …". A registry
+  from before is upgraded in place on first use and keeps every row.
+- **`registry admit --all`** shows every proposed member on one screen,
+  grouped by computer, and admits them all on one typed "yes". Suggested
+  limits stay suggestions. A change waiting on a member is never applied this
+  way (admit that member by name to see it); retired members are left alone.
+  Admitting by name fetches the server's copy first, and the server admits
+  only the waiting change the owner was shown.
+- **Another computer's folder is kept as written.** A Windows folder entered
+  on a Mac (or a `/…` folder entered on Windows) was resolved as a path on
+  this computer and could never match; it is now stored as given and compared
+  the way its own computer compares folders.
+- Once the registry has a member the owner admitted, the one-line "how to
+  write to me" note at the start of a session also names `registry map`
+  (about 15 tokens, once per session; `config registry_pointer off`).
+- **One registry, seen from every computer.** A store that syncs keeps its
+  registry on the server, the way shared tasks are kept; one that does not
+  keeps it locally, as before. Each computer keeps a mirror in its own
+  registry tables, so lookups work offline, and says "as of 10 min ago; the
+  server was not reached" when it answers from it. Changes made offline wait
+  and go in order; sent twice does nothing, and a change that waited never
+  overrides a newer one. Each computer reports only its own members' up and
+  down, stamped by the server with the computer its token belongs to; another
+  computer's members read "up, last active 3 min ago; reported 1 min ago",
+  or "not heard from since DATE". Only the computer a member lives on sets its
+  address, two claims to one name are kept as a conflict for the owner, an
+  assistant's or connector's login can read and propose but not admit (any
+  change it makes to an admitted member, or to another login's proposal,
+  waits for the owner; with `introduced_only` on, a connector sends its
+  `pass`), and the hosted copy refuses IP addresses. The first computer to sync moves its
+  registry up as it is; later ones offer what the server lacks as proposals.
+  `registry conflicts` lists the conflicts and `registry settle N` clears
+  them. Renaming an admitted member now waits for the owner's admission.
+  Needs the server and the computers on this version; an older one says
+  which side needs the update.
+- A member that is not running but has a start line now reads "not running;
+  can be started" followed by how, instead of "down since" or "not seen yet".
+- On Windows the registry now sees which Claude Code sessions are running
+  (the process is asked for its exit code; nothing is sent to it), so a
+  window closed without its end hook no longer stays "up".
+
 ## [1.21.2] - 2026-12-18
 
 *A moved store list stays where you put it.* The background sync timer starts

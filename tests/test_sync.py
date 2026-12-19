@@ -43,9 +43,22 @@ class SyncCase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.d = Path(self.tmp.name)
-        self._env = {k: os.environ.get(k) for k in ("FORNIXDB_HOME", "FORNIXDB_SYNC_CONFIG",
-                                                     "FORNIXDB_SYNC")}
+        self._env = {k: os.environ.get(k) for k in (
+            "FORNIXDB_HOME", "FORNIXDB_SYNC_CONFIG", "FORNIXDB_SYNC", "FORNIXDB_SHARED_DB",
+            "FORNIXDB_REGISTRY", "FORNIXDB_TIMER", "FORNIXDB_BACKGROUND_SYNC",
+            "CLAUDE_CONFIG_DIR")}
         os.environ["FORNIXDB_HOME"] = str(self.d / "home")
+        # its own shared tier, store list and host files, also when this case is
+        # run without conftest.py (plain unittest): a sync moves the shared
+        # tier's registry up to the test server, and it must never be the real one
+        tmp = os.path.realpath(tempfile.gettempdir())
+        if not os.path.realpath(os.environ.get("FORNIXDB_SHARED_DB") or "/").startswith(tmp):
+            os.environ["FORNIXDB_SHARED_DB"] = str(self.d / "home" / "fornix-shared.db")
+        # (conftest.py sets these for the whole run; plain unittest does not)
+        os.environ.setdefault("FORNIXDB_REGISTRY", str(self.d / "home" / "fornix-stores.json"))
+        os.environ.setdefault("CLAUDE_CONFIG_DIR", str(self.d / "home" / "claude-config"))
+        os.environ.setdefault("FORNIXDB_TIMER", "off")
+        os.environ.setdefault("FORNIXDB_BACKGROUND_SYNC", "off")
         os.environ.pop("FORNIXDB_SYNC_CONFIG", None)
         os.environ.pop("FORNIXDB_SYNC", None)
         self.server_db = str(self.d / "server" / "fornix.db")

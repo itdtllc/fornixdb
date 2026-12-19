@@ -3,6 +3,12 @@
 The short version, newest first. The latest is on the [main page](README.md#whats-new),
 and [CHANGELOG.md](CHANGELOG.md) has every change in detail.
 
+## 1.21.2: a moved store list stays where you put it (December 2026)
+
+If you keep FornixDB's list of stores somewhere other than the usual place, the background sync
+timer now uses that list too. For example, with `FORNIXDB_REGISTRY` pointing at a list on another
+drive, the timer's sync every 10 minutes records the store in that list and nowhere else.
+
 ## 1.21.1: your say on the background timer (December 2026)
 
 `fornixdb configure` now explains the background sync timer and asks about it, so you can turn it

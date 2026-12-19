@@ -181,7 +181,30 @@ def writeback_hint(store: MemoryStore, session_id: str | None) -> str | None:
             f"`{WRITE_CMD.get() or f'{sys.executable} -m fornixdb --db {db}'} "
             f"store --gist \"…\" "
             f"[--kind semantic|episodic|feedback|reference]`; "
-            f"also `recall`, `timeline`, `jot`. Run with --help for the rest.]")
+            f"also `recall`, `timeline`, `jot`.{registry_pointer(store)} "
+            f"Run with --help for the rest.]")
+
+
+REGISTRY_POINTER = " `registry map` shows what agents and tools this system has."
+
+
+def registry_pointer(store: MemoryStore) -> str:
+    """A few words naming `registry map`, only when this computer's registry
+    has an admitted member. `config registry_pointer off` turns it off."""
+    try:
+        if get_config(store, "registry_pointer", "on") in ("off", "0", "false"):
+            return ""
+        if WRITE_CMD.get():     # answering another machine: its registry isn't here
+            return ""
+        from .capability import admitted_count, open_registry
+        conn, mine = open_registry(store.conn)
+        try:
+            return REGISTRY_POINTER if admitted_count(conn) else ""
+        finally:
+            if mine:
+                conn.close()
+    except Exception:
+        return ""
 
 
 def _injected_key(session_id: str) -> str:
