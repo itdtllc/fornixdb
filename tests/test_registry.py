@@ -486,6 +486,39 @@ class CliTest(RegCase):
         self.assertNotIn("x", [p["name"] for p in cap.all_providers(self.conn)])
 
 
+class WritersTest(unittest.TestCase):
+    def test_the_writer_list_keeps_its_separator_and_its_size(self):
+        w = None
+        for n in ["a;b", "c", "d", "e", "f", "g", "h"]:
+            w = cap._writers(w, n)
+        names = w.split(cap.WRITERS_SEP)
+        self.assertEqual(names, ["a,b", "c", "d", "e", "h"])
+
+
+class ServerStoreTest(RegCase):
+    """A server's own store: hooks on its computer leave it alone, and its map
+    shows no sessions of its own."""
+
+    def setUp(self):
+        super().setUp()
+        from fornixdb import registry_sync as rs
+        self.add("tx", "turns speech into text")
+        rs._ensure(self.conn, rs._SERVER_SCHEMA)     # as a server's first answer makes
+
+    def test_a_hook_does_not_write_into_a_server_store(self):
+        with mock.patch.dict(os.environ, {"FORNIXDB_SHARED_DB": str(
+                Path(self.dir.name) / "absent.db")}):
+            self.assertEqual(cap.open_registry(self.conn), (None, False))
+
+    def test_its_map_shows_no_sessions_of_its_own(self):
+        cap.observe(self.conn, "box", [{"session_id": "s1", "facts": {"folder": "/w"},
+                                        "started": time.time()}], reach="claude-code")
+        self.assertTrue(cap.unlisted(self.conn))            # left by an older hook
+        text = "\n".join(cap.map_lines(self.conn, cap.HOSTED))
+        self.assertNotIn("sessions that are not members", text)
+        self.assertIn("tx", text)
+
+
 class McpTest(RegCase):
     def test_tools_listed_and_working(self):
         names = {t["name"] for t in TOOLS}

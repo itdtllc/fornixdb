@@ -102,6 +102,11 @@ _SERVER_SCHEMA = (
         computer TEXT PRIMARY KEY,
         at       REAL NOT NULL
     )""",
+    # the login that listed each member, by its id: names can repeat or change
+    """CREATE TABLE IF NOT EXISTS reg_login (
+        uid   TEXT PRIMARY KEY,
+        login TEXT NOT NULL
+    )""",
 )
 _CLIENT_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS reg_outbox (
@@ -153,10 +158,7 @@ def is_server_copy(conn) -> bool:
     """This store is a server's own registry: one a server has answered from
     (only a server makes its op table). On the server's computer, that is the
     copy to read, not the computer's shared tier."""
-    try:
-        return cap.has_registry(conn) and _has(conn, "reg_op")
-    except sqlite3.Error:
-        return False
+    return cap.is_server_store(conn)
 
 
 def _ensure(conn, *schemas) -> None:
@@ -318,9 +320,10 @@ def dispatch(conn, c: dict, by: str | None, *, hold: bool = False) -> dict:
 
 
 def server_change(conn, c: dict, *, by: str, computer: str | None, op_id: str,
-                  age: float = 0.0) -> dict:
+                  age: float = 0.0, login: str | None = None) -> dict:
     """Apply one change sent to the server. `computer` is the server's verdict
-    on which computer sent it (None: an assistant or a connector login).
+    on which computer sent it (None: an assistant or a connector login);
+    `login` is the id of the login that sent it, kept with what it lists.
     Returns {"said": ...}; raises Refused for a final no."""
     _ensure(conn, _SERVER_SCHEMA)
     if not isinstance(c, dict):
@@ -347,7 +350,8 @@ def server_change(conn, c: dict, *, by: str, computer: str | None, op_id: str,
     c = _kept_as_written(c)
     made = time.time() - min(max(float(age or 0), 0.0), AGE_MAX)
     try:
-        answer = _server_apply(conn, c, op, by=by, computer=computer, made=made)
+        answer = _server_apply(conn, c, op, by=by, computer=computer, made=made,
+                               login=login)
     except cap.RegistryError as e:
         raise Refused(str(e), 409) from e
     with conn:
@@ -375,7 +379,7 @@ def _made(conn, uid, made: float) -> None:
                          "DO UPDATE SET made_at = MAX(made_at, excluded.made_at)", (uid, made))
 
 
-def _server_apply(conn, c: dict, op: str, *, by, computer, made) -> dict:
+def _server_apply(conn, c: dict, op: str, *, by, computer, made, login=None) -> dict:
     name = c.get("name")
     if op == "adopt":
         return adopt(conn, c, computer=computer, by=by)
@@ -400,6 +404,13 @@ def _server_apply(conn, c: dict, op: str, *, by, computer, made) -> dict:
                           "both are kept as a conflict for the owner", 409)
         p = dispatch(conn, c, by)
         _made(conn, p.get("uid"), made)
+        # a computer's token has a login id too: what one of the owner's
+        # computers lists is the computer's, never a login's
+        mark = _COMPUTER + computer if computer else (str(login) if login else None)
+        if mark and p.get("uid"):
+            with conn:
+                conn.execute("INSERT OR REPLACE INTO reg_login(uid, login) VALUES (?, ?)",
+                             (p["uid"], mark))
         return {"said": f"listed {p['name']}" + (dropped or ""),
                 **({"address_dropped": True} if dropped else {})}
     if op in ("set", "address", "seen", "record", "admit", "retire", "rename",
@@ -433,7 +444,7 @@ def _server_apply(conn, c: dict, op: str, *, by, computer, made) -> dict:
     # not one of the owner's computers: on an admitted member, or a proposed one
     # another login made, every field waits for the owner (start lines included)
     hold = op == "set" and computer is None and (
-        row["status"] == "confirmed" or _login(row["created_by"]) != _login(by))
+        row["status"] == "confirmed" or not _same_login(conn, row, by, login))
     p = dispatch(conn, c, by, hold=hold)
     if hold:
         return {"said": "proposed: the change waits for the owner's admission",
@@ -449,6 +460,25 @@ def _server_apply(conn, c: dict, op: str, *, by, computer, made) -> dict:
     if row is not None and op != "decline":    # a decline changes nothing on it
         _made(conn, row["uid"], made)
     return {"said": "done", "name": p.get("name")}
+
+
+_COMPUTER = "computer:"     # reg_login's mark for a member one of the owner's computers listed
+
+
+def _same_login(conn, row, by, login) -> bool:
+    """Did the login sending this change list the member? By the login's id
+    when the server kept it; a member a computer listed belongs to no login;
+    only for a member listed before the server kept either, by the name in
+    the writer stamps."""
+    r = conn.execute("SELECT login FROM reg_login WHERE uid = ?", (row["uid"],)).fetchone()
+    if r is not None:
+        return login is not None and not r[0].startswith(_COMPUTER) and r[0] == str(login)
+    return _login(row["created_by"]) == _login(by)
+
+
+def _by_a_computer(conn, uid) -> bool:
+    r = conn.execute("SELECT login FROM reg_login WHERE uid = ?", (uid,)).fetchone()
+    return bool(r and r[0].startswith(_COMPUTER))
 
 
 def _login(by) -> str:
@@ -634,6 +664,42 @@ def local_tables(conn) -> dict:
     return {t: _rows(conn, t) for t in MIRRORED} if cap.has_registry(conn) else {}
 
 
+def _move_aside(conn, name: str, computer: str, by: str) -> str | None:
+    """On a first move-up, a member the owner admitted on that computer keeps
+    its name over a mere proposal a connector made before the move: the
+    proposal stays, under NAME-proposed, and a conflict tells the owner. Never
+    an admitted member, never one known by that name only as an alias, and
+    never a proposal one of the owner's computers made. Returns the name it
+    moved to. Does not commit."""
+    r = conn.execute("SELECT id, uid FROM reg_provider WHERE name = ? AND status = 'proposed'",
+                     (name,)).fetchone()
+    if r is None or _by_a_computer(conn, r[1]):
+        return None
+    new = None
+    for i in range(1, 100):
+        suffix = "-proposed" + (f"-{i}" if i > 1 else "")
+        cand = name[:cap.NAME_MAX - len(suffix)] + suffix
+        if cand == name:
+            continue
+        taken = conn.execute("SELECT 1 FROM reg_provider WHERE name = ? UNION ALL "
+                             "SELECT 1 FROM reg_alias WHERE alias = ?",
+                             (cand, cand)).fetchone()
+        if not taken:
+            new = cand
+            break
+    if new is None:
+        return None                         # left as it is: the name stays a conflict
+    conn.execute("UPDATE reg_provider SET name = ? WHERE id = ?", (new, r[0]))
+    cap._reindex(conn, r[0])
+    cap._event(conn, r[0], f"renamed from {name}: the member the owner admitted on "
+                           f"{computer} holds that name", by)
+    # an earlier try's claim on the name is answered now
+    conn.execute("DELETE FROM reg_conflict WHERE kind = 'name' AND name = ? "
+                 "AND IFNULL(computer, '') = IFNULL(?, '')", (name, computer))
+    _conflict_row(conn, "aside", new, computer, {"was": name, "now": new}, by)
+    return new
+
+
 def adopt(conn, c: dict, *, computer: str | None, by: str) -> dict:
     """A computer's own registry arrives. To a server with no members it moves
     up as it is: admitted members stay admitted, recorded as admitted on that
@@ -647,13 +713,13 @@ def adopt(conn, c: dict, *, computer: str | None, by: str) -> dict:
         raise Refused(f"this token belongs to {computer}, not {named}", 409)
     tables = c.get("tables") or {}
     _ensure(conn, _SERVER_SCHEMA)
-    # first: no computer has moved up and nothing on the server is admitted
-    # (a proposal from a connector doesn't count), or every move so far was
-    # this computer's own (it comes back after fixing a refused member)
+    # first: no other computer has moved up (this one may come back after
+    # fixing a refused member). What the owner admitted on the server before
+    # any move was admitted on one of the owner's computers too, so it does not
+    # turn this computer's admitted members into proposals; a connector's
+    # proposal never counts
     moved_from = {r[0] for r in conn.execute("SELECT computer FROM reg_moved")}
-    admitted = conn.execute("SELECT 1 FROM reg_provider WHERE status = 'confirmed' "
-                            "LIMIT 1").fetchone() is not None
-    first = (not moved_from and not admitted) or moved_from == {computer}
+    first = moved_from <= {computer}
 
     def rows(t):
         got = tables.get(t) or {}
@@ -683,8 +749,13 @@ def adopt(conn, c: dict, *, computer: str | None, by: str) -> dict:
                     any(ip_in(a.get("endpoint")) for a in addrs):
                 out["refused"].append(f"{p.get('name')}: holds an IP address")
                 continue
-            if cap._pid(conn, cap.clean_name(p.get("name"))) is not None:
-                _conflict_row(conn, "name", cap.clean_name(p.get("name")), computer, p, by)
+            n = cap.clean_name(p.get("name"))
+            if first and p.get("status") == "confirmed":
+                aside = _move_aside(conn, n, computer, by)
+                if aside:
+                    out["aside"] = out.get("aside", 0) + 1
+            if cap._pid(conn, n) is not None:
+                _conflict_row(conn, "name", n, computer, p, by)
                 out["conflicts"] += 1
                 continue
             vals = {k: v for k, v in p.items() if k in prov_cols}
@@ -707,6 +778,9 @@ def adopt(conn, c: dict, *, computer: str | None, by: str) -> dict:
             pid = conn.execute(f"INSERT INTO reg_provider({', '.join(ks)}) "
                                f"VALUES ({', '.join('?' * len(ks))})",
                                [vals[k] for k in ks]).lastrowid
+            if vals.get("uid"):
+                conn.execute("INSERT OR REPLACE INTO reg_login(uid, login) VALUES (?, ?)",
+                             (vals["uid"], _COMPUTER + computer))
             for a in child_rows("reg_alias", old):
                 conn.execute("INSERT OR IGNORE INTO reg_alias(alias, provider_id) VALUES (?, ?)",
                              (a.get("alias"), pid))
@@ -739,7 +813,9 @@ def adopt(conn, c: dict, *, computer: str | None, by: str) -> dict:
             cap._event(conn, pid, f"moved up from {computer}", by)
             cap._reindex(conn, pid)
     out["said"] = (f"{out['moved']} moved up as they were, {out['proposed']} offered as "
-                   f"proposals, {out['conflicts']} kept as conflicts")
+                   f"proposals, {out['conflicts']} kept as conflicts"
+                   + (f", {out['aside']} proposal(s) renamed to make way"
+                      if out.get("aside") else ""))
     return out
 
 
@@ -1134,6 +1210,7 @@ def conflict_lines(conn) -> list[str]:
 
 
 _CONFLICT_WORDS = {"name": "two claimants to one name",
+                   "aside": "a proposal renamed: an admitted member moved up holds its name",
                    "address": "an address set from another computer",
                    "state": "a state report about another computer"}
 

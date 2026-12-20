@@ -9,6 +9,36 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.23.1] - 2026-12-19
+
+*Registry fixes on a shared server.* Follow-ups to 1.23.0 from review: who
+proposed a change and which login or computer listed a member are now kept
+exactly, a first move-up no longer collides with a connector's proposal, and
+the hosted server holds its own store apart.
+
+### Fixed
+- A change held on a member keeps the name of everyone whose change waits in
+  it, not only the last writer; a decline records them all.
+- The server knows the login that listed a member by its id, not its name:
+  two connector logins with similar names cannot change each other's
+  proposals unheld, and a member one of the owner's computers listed or moved
+  up belongs to no connector login. A proposal listed before 1.23.1 is still
+  known by the name in its writer stamp.
+- On a computer's first move-up, a connector's proposal with the same name as
+  a member the owner admitted on that computer now makes way: it stays, as
+  NAME-proposed, and a conflict tells the owner. A proposal one of the
+  owner's computers made never makes way. Names near the length limit work.
+- The hosted server refuses a call to a tool that is off by default and not
+  turned on, even from a client that knows the tool's name. The refusal names
+  `fornixdb tools enable NAME`.
+- The server's map no longer lists leftover session rows a hook wrote into the
+  store it serves.
+
+### Changed
+- On the server's computer, hooks no longer write session state into the
+  store the server serves. A self-hoster whose daily store is the served one,
+  with no shared tier, gets no session state from hooks there.
+
 ## [1.23.0] - 2026-12-19
 
 *Turn down a change you don't want.* The owner can now decline a change held

@@ -996,6 +996,12 @@ class Handler(BaseHTTPRequestHandler):
                     "content": [{"type": "text", "text": text}], "isError": err}}
             if name == "introduce" and p.kind == "oauth":
                 return say(*self.hub.introduce(p, args))
+            # a tool that is off unless the owner turns it on stays off for a
+            # client that knows its name: hiding it from the list is not enough
+            from .mcp_server import DEFAULT_OFF_TOOLS, tools_disabled
+            if name in DEFAULT_OFF_TOOLS and name in tools_disabled(mcp.store):
+                return say(f"refused: {name} is off on this server. The owner turns it on "
+                           f"with `fornixdb tools enable {name}` on the server.")
             # A pass belongs in its own field. Anywhere else it would be stored,
             # or logged with a query, where others can read it.
             if PASS_PREFIX in json.dumps({k: v for k, v in args.items()
@@ -1241,7 +1247,8 @@ class Handler(BaseHTTPRequestHandler):
             given = _short(d.get("by"), 60)
             by = f"{given} [{p.name}]" if given else p.name
             out = rs.server_change(conn, c, by=by, op_id=op, age=float(d.get("age") or 0),
-                                   computer=rs.computer_of(p.name, p.kind, p.assistant))
+                                   computer=rs.computer_of(p.name, p.kind, p.assistant),
+                                   login=p.client_id)
             self._json(200, out)
         except rs.Refused as e:
             self._json(e.status, {"error": str(e)})

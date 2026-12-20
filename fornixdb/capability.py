@@ -351,11 +351,21 @@ def open_registry(store_conn: sqlite3.Connection | None = None):
             pass
     if store_conn is not None:
         try:
-            if has_registry(store_conn):
+            # a server's own store holds what every computer reported: a
+            # session on the server's computer reports through its client
+            if has_registry(store_conn) and not is_server_store(store_conn):
                 return store_conn, False
         except sqlite3.Error:
             pass
     return None, False
+
+
+def is_server_store(conn) -> bool:
+    """A store a sync server answers from: only a server makes `reg_op`."""
+    try:
+        return has_registry(conn) and _has_table(conn, "reg_op")
+    except sqlite3.Error:
+        return False
 
 
 def admitted_count(conn) -> int:
@@ -767,14 +777,15 @@ def set_fields(conn, name: str, *, by: str | None = None, owner: bool = False,
         rest = {} if hold else {k: v for k, v in f.items() if k not in guarded}
         pending = None
         if limits and (status == "confirmed" or hold) and not owner:
-            old = conn.execute("SELECT changes FROM reg_pending WHERE provider_id = ?",
+            old = conn.execute("SELECT changes, by FROM reg_pending WHERE provider_id = ?",
                                (pid,)).fetchone()
             before = json.loads(old[0]) if old else {}
             merged = {**before, **limits}
             if "rules" in before and "rules" in limits:
                 merged["rules"] = _merge_rules(before["rules"], limits["rules"])
             conn.execute("INSERT OR REPLACE INTO reg_pending VALUES (?, ?, ?, ?)",
-                         (pid, json.dumps(merged), by, now))
+                         (pid, json.dumps(merged), _writers(old[1] if old else None, by),
+                          now))
             _event(conn, pid, ("proposed: " if hold else "limits proposed: ")
                    + ", ".join(sorted(limits)), by)
             pending = merged
@@ -905,7 +916,7 @@ def decline(conn, name: str, *, by: str = "owner") -> dict:
             raise RegistryError(f"no change is waiting on {name}")
         conn.execute("DELETE FROM reg_pending WHERE provider_id = ?", (pid,))
         _event(conn, pid, "declined: " + ", ".join(sorted(json.loads(row[0])))
-               + f" (proposed by {row[1]})", by)
+               + f" (proposed by {_whos(row[1])})", by)
     return get(conn, name)
 
 
@@ -942,11 +953,12 @@ def rename(conn, old: str, new: str, *, by: str | None = None, owner: bool = Fal
         _rename_ok(conn, pid, n)
         status = conn.execute("SELECT status FROM reg_provider WHERE id = ?", (pid,)).fetchone()[0]
         if status == "confirmed" and not owner:
-            old_p = conn.execute("SELECT changes FROM reg_pending WHERE provider_id = ?",
+            old_p = conn.execute("SELECT changes, by FROM reg_pending WHERE provider_id = ?",
                                  (pid,)).fetchone()
             merged = {**(json.loads(old_p[0]) if old_p else {}), "rename": n}
             conn.execute("INSERT OR REPLACE INTO reg_pending VALUES (?, ?, ?, ?)",
-                         (pid, json.dumps(merged), by, time.time()))
+                         (pid, json.dumps(merged), _writers(old_p[1] if old_p else None, by),
+                          time.time()))
             _event(conn, pid, f"rename to {n} proposed", by)
             proposed = n
         else:
@@ -1531,6 +1543,27 @@ def _who(by) -> str:
     return _line(by, 40) if by else "unknown"
 
 
+WRITERS_SEP = "; "
+WRITERS_MAX = 5
+
+
+def _writers(before, by) -> str | None:
+    """Everyone whose change waits in one held change, oldest first: a second
+    writer adds a name, never takes the first one's place."""
+    names = [n for n in (before or "").split(WRITERS_SEP) if n]
+    by = str(by).replace(";", ",") if by else by     # the separator stays one
+    if by and by not in names:
+        names.append(by)
+    if len(names) > WRITERS_MAX:                    # the first and the newest stay
+        names = names[:WRITERS_MAX - 1] + names[-1:]
+    return WRITERS_SEP.join(names) or by
+
+
+def _whos(by) -> str:
+    names = [n for n in (by or "").split(WRITERS_SEP) if n]
+    return " and ".join(_who(n) for n in names) if names else "unknown"
+
+
 def _limits_line(p: dict) -> str:
     eff = EFFECT_WORDS.get(p["effect"], "effect not stated")
     if p.get("effect_note"):
@@ -1663,7 +1696,7 @@ def _rule_lines(p: dict, most: int | None = None) -> list[str]:
 def _pending_lines(pe: dict, full: bool = False) -> list[str]:
     """What waits for the owner's admission: a rename, a proposed change."""
     ch = dict(pe["changes"])
-    who = f"proposed by {_who(pe['by'])} {_ago(pe['at'])}"
+    who = f"proposed by {_whos(pe['by'])} {_ago(pe['at'])}"
     L = []
     new = ch.pop("rename", None)
     if new:
@@ -1852,7 +1885,7 @@ def map_lines(conn, computer: str | None = None, now: float | None = None) -> li
     """The whole system on one screen, for an agent that knows nothing: grouped
     by outermost place, one line per member, unlisted sessions last."""
     rows = all_providers(conn)
-    if not rows and not unlisted(conn):
+    if not rows and (is_server_store(conn) or not unlisted(conn)):
         return ["the registry is empty (`registry add NAME --purpose \"...\"` lists one)"]
     now = now or time.time()
     supers: dict[str, int] = {}
@@ -1886,7 +1919,9 @@ def map_lines(conn, computer: str | None = None, now: float | None = None) -> li
             sl = _start_line(p, now, here)
             if sl:
                 L.append(f"    {sl}")
-    un = unlisted(conn)
+    # a server's store has no sessions of its own: what one shows was left
+    # there by a hook before the computer's client took over
+    un = [] if is_server_store(conn) else unlisted(conn)
     if un:
         L.append("sessions that are not members:")
         for u in un[:MAP_UNLISTED_MAX]:

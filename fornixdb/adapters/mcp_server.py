@@ -368,9 +368,9 @@ CORE_TOOLS = frozenset({"recall_memory", "recall_timeline", "remember",
 # The live senses are optional AND ship OFF by default: they reach hardware (a
 # camera, the battery) and a local model, so a store opts INTO them (owner turns
 # them on via `fornixdb configure` / `fornixdb tools enable <name>`), unlike the
-# memory tools which are on out of the box. A disabled tool stays *callable* if a
-# client already knows its name; default-off only keeps it out of tools/list (the
-# prefill), so an owner-enabled deployment advertises it and others never see it.
+# memory tools which are on out of the box. Default-off keeps it out of tools/list
+# (the prefill), so an owner-enabled deployment advertises it and others never see
+# it; the hosted server also refuses a call to one that is off (mcp_http).
 SENSE_TOOLS = frozenset({"look", "feel", "see", "recaption"})
 # The capability registry's tools also ship OFF: about 500 tokens in every
 # session's prompt is a cost the owner turns on (`fornixdb tools enable
@@ -1035,7 +1035,7 @@ class FornixMCP:
                               if o.get("via") == "token" else "oauth", False)
         try:
             out = rs.server_change(reg.conn, c, by=by, computer=comp,
-                                   op_id=uuid.uuid4().hex)
+                                   op_id=uuid.uuid4().hex, login=o.get("client_id"))
         except rs.Refused as e:
             raise cap.RegistryError(str(e)) from e
         try:

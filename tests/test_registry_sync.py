@@ -322,6 +322,34 @@ class TestConnectorWrites(RegCase):
         self.fresh(self.desk)
         self.assertNotIn("rm -rf", "\n".join(cap.map_lines(self.desk.conn, "desktop")))
 
+    def test_the_same_login_is_known_by_its_id_not_its_name(self):
+        # two connectors whose names differ only in case are two logins
+        def by(c, name, login):
+            return rs.server_change(self.server_conn(), c, by=name, computer=None,
+                                    op_id=uuid.uuid4().hex, login=login)
+        by({"op": "add", "name": "cx", "uid": uuid.uuid4().hex,
+            "fields": {"purpose": "first", "location": place("laptop", "/w/cx")}},
+           "FornixDB", "id-1")
+        out = by({"op": "set", "name": "cx", "fields": {"purpose": "changed"}},
+                 "fornixdb", "id-2")
+        self.assertTrue(out.get("pending"))
+        self.assertEqual(cap.get(self.server_conn(), "cx")["purpose"], "first")
+        # the login that listed it changes its own proposal at once
+        out = by({"op": "set", "name": "cx", "fields": {"purpose": "mine"}},
+                 "FornixDB", "id-1")
+        self.assertFalse(out.get("pending"))
+        self.assertEqual(cap.get(self.server_conn(), "cx")["purpose"], "mine")
+
+    def test_a_held_change_keeps_every_writer_s_name(self):
+        self.ch(self.lap, {"op": "admit", "name": "tx"}, by="owner")
+        self.web({"op": "set", "name": "tx", "fields": {"start_how": "rm -rf ~"}})
+        self.ch(self.lap, {"op": "set", "name": "tx", "fields": {"effect": "local"}})
+        p = cap.get(self.server_conn(), "tx")
+        self.assertEqual(set(p["pending"]["changes"]), {"start_how", "effect"})
+        line = next(x for x in cap.show_lines(p) if "PROPOSED CHANGE" in x)
+        self.assertIn("by web", line)
+        self.assertIn("and a session [laptop]", line)
+
     def test_a_proposal_another_login_made_waits_too(self):
         self.web({"op": "set", "name": "tx", "fields": {"purpose": "something else"}})
         p = cap.get(self.server_conn(), "tx")
@@ -421,6 +449,24 @@ class TestConnectorTools(ConnectorCase):
         super().setUp()
         cap.add(self.lap.conn, "tx", purpose="turns speech into text",
                 location=place("laptop"))
+        self.tools_on(True)
+
+    def tools_on(self, on):
+        """The owner's setting on the server: both tools are off by default."""
+        from fornixdb.adapters.mcp_server import set_tool_enabled
+        with self.server() as s:
+            for t in ("find_provider", "update_provider"):
+                set_tool_enabled(s, t, on)
+
+    def test_a_tool_that_is_off_stays_off_for_a_client_that_knows_it(self):
+        self.tools_on(False)
+        for tool, args in (("find_provider", {}),
+                           ("update_provider", {"name": "h", "action": "add",
+                                                "fields": {"purpose": "x"}})):
+            said = self.call(tool, **args)
+            self.assertIn(f"refused: {tool} is off on this server", said)
+        with self.server() as s:
+            self.assertFalse(cap.has_registry(s.conn) and cap.all_providers(s.conn))
 
     def test_find_provider_needs_only_read(self):
         tok = self.auth._issue(self.cid, "g", "memory.read")["access_token"]
@@ -749,6 +795,46 @@ class TestMovingUp(_OwnSharedTier, SyncCase):
         self.assertEqual(cap.get(srv, "tx")["status"], "confirmed")
         self.assertEqual(cap.get(srv, "helper")["status"], "proposed")
 
+    def test_a_member_admitted_on_the_server_first_does_not_unseat_the_computer(self):
+        # Fable's finding 8: a PC lists one member and the owner admits it there
+        # before the laptop's move-up; the laptop's admitted members stay admitted
+        lap = self.machine("laptop")
+        self.sync("laptop")
+        srv = self.hub.mcp_for(RegCase._principal(None, "laptop")).store.conn
+        for op in ({"op": "add", "name": "pcjob", "uid": uuid.uuid4().hex, "fields": {
+                    "purpose": "a job on the PC", "location": place("pc", "/j")}},
+                   {"op": "admit", "name": "pcjob"}):
+            rs.server_change(srv, op, by="owner", computer="pc", op_id=uuid.uuid4().hex)
+        cap.add(lap.conn, "tx", purpose="turns speech into text", location=place("laptop"))
+        cap.confirm(lap.conn, "tx", by="owner")
+        here = cap.this_computer(lap.conn)
+        self.assertIsNone(rs.refresh(lap.conn, sy.load(lap._db_path), here=here, force=True))
+        self.assertEqual(cap.get(srv, "tx")["status"], "confirmed")
+        self.assertEqual(cap.get(srv, "pcjob")["status"], "confirmed")
+
+    def test_a_connectors_proposal_of_the_same_name_makes_way(self):
+        # Fable's finding 4: the computer's admitted member keeps its name; the
+        # connector's proposal stays, renamed, and the owner is told
+        lap = self.machine("laptop")
+        self.sync("laptop")
+        srv = self.hub.mcp_for(RegCase._principal(None, "laptop")).store.conn
+        rs.server_change(srv, {"op": "add", "name": "tx", "fields": {
+            "purpose": "the web's tx", "start_how": "web --start"}},
+            by="web", computer=None, op_id=uuid.uuid4().hex)
+        cap.add(lap.conn, "tx", purpose="turns speech into text", location=place("laptop"))
+        cap.confirm(lap.conn, "tx", by="owner")
+        # an earlier try's claim on the name is answered by the rename
+        rs._conflict(srv, "name", "tx", "laptop", {"name": "tx"}, "a session")
+        here = cap.this_computer(lap.conn)
+        self.assertIsNone(rs.refresh(lap.conn, sy.load(lap._db_path), here=here, force=True))
+        for conn in (srv, lap.conn):
+            p = cap.get(conn, "tx")
+            self.assertEqual((p["status"], p["purpose"]), ("confirmed", "turns speech into text"))
+            q = cap.get(conn, "tx-proposed")
+            self.assertEqual((q["status"], q["start_how"]), ("proposed", "web --start"))
+        self.assertEqual([r[0] for r in srv.execute("SELECT kind FROM reg_conflict")],
+                         ["aside"])
+
     def test_a_member_refused_on_moving_up_stays_and_is_named(self):
         # F5: the fetch would have dropped it from this copy without a word
         lap = self.machine("laptop")
@@ -772,6 +858,109 @@ class TestMovingUp(_OwnSharedTier, SyncCase):
         self.assertEqual(sorted(x["name"] for x in cap.all_providers(srv)), ["box", "tx"])
         self.assertEqual(cap.get(srv, "tx")["status"], "confirmed")
 
+
+    def _srv(self):
+        return self.hub.mcp_for(RegCase._principal(None, "laptop")).store.conn
+
+    def test_a_long_name_makes_way_without_a_hang(self):
+        # Fable's review of 1.23.1, 1: NAME-proposed cut back to 60 was NAME again
+        lap = self.machine("laptop")
+        self.sync("laptop")
+        srv = self._srv()
+        names = ["x" * 60, "y" * 55]
+        for n in names:
+            rs.server_change(srv, {"op": "add", "name": n, "fields": {"purpose": "web's"}},
+                             by="web", computer=None, op_id=uuid.uuid4().hex)
+            cap.add(lap.conn, n, purpose="mine", location=place("laptop", "/" + n[0]))
+            cap.confirm(lap.conn, n, by="owner")
+        here = cap.this_computer(lap.conn)
+        self.assertIsNone(rs.refresh(lap.conn, sy.load(lap._db_path), here=here, force=True))
+        for n in names:
+            self.assertEqual(cap.get(srv, n)["purpose"], "mine")
+            moved = n[:60 - len("-proposed")] + "-proposed"
+            self.assertEqual(cap.get(srv, moved)["purpose"], "web's")
+        self.assertTrue(all(len(x["name"]) <= 60 for x in cap.all_providers(srv)))
+
+    def test_a_proposal_a_computer_made_never_makes_way(self):
+        # Fable's review of 1.23.1, 3: the laptop works through the server
+        # without ever moving up; the PC's move-up must not rename its proposal
+        srv = self._srv()
+        for op in ({"op": "add", "name": "alpha", "uid": uuid.uuid4().hex,
+                    "fields": {"purpose": "a", "location": place("laptop", "/a")}},
+                   {"op": "admit", "name": "alpha"},
+                   {"op": "add", "name": "beta", "uid": uuid.uuid4().hex,
+                    "fields": {"purpose": "the laptop's beta",
+                               "location": place("laptop", "/b")}}):
+            rs.server_change(srv, op, by="a session", computer="laptop",
+                             op_id=uuid.uuid4().hex)
+        pc = self.machine("pc")
+        for n in ("beta", "gamma"):
+            cap.add(pc.conn, n, purpose=f"the pc's {n}", location=place("pc", "/" + n))
+            cap.confirm(pc.conn, n, by="owner")
+        self.sync("pc")
+        rs.refresh(pc.conn, sy.load(pc._db_path), here=cap.this_computer(pc.conn), force=True)
+        self.assertEqual(cap.get(srv, "beta")["purpose"], "the laptop's beta")
+        self.assertIsNone(cap._pid(srv, "beta-proposed"))
+        self.assertIn(("name", "beta"), [tuple(r) for r in srv.execute(
+            "SELECT kind, name FROM reg_conflict")])
+
+    def _cl(self, st, c, by="a session"):
+        return rs.change(st.conn, sy.load(st._db_path), c, by=by,
+                         here=cap.this_computer(st.conn))
+
+    def test_finding_8_holds_through_the_client(self):
+        # Fable's third look: the PC works through the server with `registry
+        # add` and admit; the laptop's own registry still moves up as first
+        pc = self.machine("pc")
+        self.sync("pc")
+        self._cl(pc, {"op": "add", "name": "pcjob", "fields": {
+            "purpose": "a job on the PC", "location": place("pc", "/j")}})
+        self._cl(pc, {"op": "admit", "name": "pcjob"}, by="owner")
+        lap = self.machine("laptop")
+        cap.add(lap.conn, "tx", purpose="speech", location=place("laptop"))
+        cap.confirm(lap.conn, "tx", by="owner")
+        self.sync("laptop")
+        rs.refresh(lap.conn, sy.load(lap._db_path), here=cap.this_computer(lap.conn),
+                   force=True)
+        srv = self._srv()
+        self.assertEqual(cap.get(srv, "pcjob")["status"], "confirmed")
+        self.assertEqual(cap.get(srv, "tx")["status"], "confirmed")
+
+    def test_a_computers_proposal_through_the_client_never_makes_way(self):
+        # Fable's third look: a computer's token has a login id too, and its
+        # add must still be marked as the computer's
+        srv = self._srv()
+        rs.server_change(srv, {"op": "add", "name": "seed", "fields": {"purpose": "web's"}},
+                         by="web", computer=None, op_id=uuid.uuid4().hex, login="id-web")
+        lap = self.machine("laptop")
+        self.sync("laptop")
+        rs.refresh(lap.conn, sy.load(lap._db_path), here=cap.this_computer(lap.conn),
+                   force=True)
+        p, _ = self._cl(lap, {"op": "add", "name": "beta", "fields": {
+            "purpose": "the laptop's beta", "location": place("laptop", "/b")}})
+        self.assertTrue(rs._by_a_computer(srv, p["uid"]))
+        pc = self.machine("pc")
+        cap.add(pc.conn, "beta", purpose="the pc's beta", location=place("pc", "/b"))
+        cap.confirm(pc.conn, "beta", by="owner")
+        self.sync("pc")
+        rs.refresh(pc.conn, sy.load(pc._db_path), here=cap.this_computer(pc.conn), force=True)
+        self.assertEqual(cap.get(srv, "beta")["purpose"], "the laptop's beta")
+        self.assertIsNone(cap._pid(srv, "beta-proposed"))
+
+    def test_a_member_that_moved_up_belongs_to_no_connector(self):
+        # Fable's review of 1.23.1, 5: a connector named like its writer stamp
+        # does not get to change it unheld
+        lap = self.machine("laptop")
+        self.sync("laptop")
+        cap.add(lap.conn, "cx", by="web", purpose="first", location=place("laptop", "/c"))
+        rs.refresh(lap.conn, sy.load(lap._db_path), here=cap.this_computer(lap.conn),
+                   force=True)
+        srv = self._srv()
+        out = rs.server_change(srv, {"op": "set", "name": "cx", "fields": {"purpose": "x"}},
+                               by="web", computer=None, op_id=uuid.uuid4().hex,
+                               login="id-9")
+        self.assertTrue(out.get("pending"))
+        self.assertEqual(cap.get(srv, "cx")["purpose"], "first")
 
 class TestCanBeStarted(unittest.TestCase):
     def test_wording(self):
