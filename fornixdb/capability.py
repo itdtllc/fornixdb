@@ -893,6 +893,22 @@ def confirm(conn, name: str, *, by: str = "owner", own=(), add=(),
     return get(conn, clean_name(renamed) if renamed else name)
 
 
+def decline(conn, name: str, *, by: str = "owner") -> dict:
+    """The owner turns down the change waiting on a member: nothing of it is
+    applied, and the event says whose it was. The member stays as it is,
+    admitted or proposed. The caller makes sure it is the owner."""
+    pid = _need(conn, name)
+    with _writing(conn):
+        row = conn.execute("SELECT changes, by FROM reg_pending WHERE provider_id = ?",
+                           (pid,)).fetchone()
+        if not row:
+            raise RegistryError(f"no change is waiting on {name}")
+        conn.execute("DELETE FROM reg_pending WHERE provider_id = ?", (pid,))
+        _event(conn, pid, "declined: " + ", ".join(sorted(json.loads(row[0])))
+               + f" (proposed by {row[1]})", by)
+    return get(conn, name)
+
+
 def retire(conn, name: str, *, by: str | None = None) -> dict:
     pid = _need(conn, name)
     with _writing(conn):
@@ -1809,6 +1825,11 @@ def admit_all_lines(plan: dict) -> list[str]:
             n = sum(1 for i in rule_items(p) if i["as"] != "root")
             L.append(f"    limits: {_limits_line(p)}"
                      + (f"; {n} suggested line{'s' if n != 1 else ''}" if n else ""))
+            # what an agent would carry out: shown whole, never admitted unseen
+            for label, key in (("start", "start_how"), ("stop", "stop_how"),
+                               ("check", "check_how")):
+                if p.get(key):
+                    L.append(f"    {label}: {p[key]}")
     return L
 
 

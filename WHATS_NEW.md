@@ -3,6 +3,14 @@
 The short version, newest first. The latest is on the [main page](README.md#whats-new),
 and [CHANGELOG.md](CHANGELOG.md) has every change in detail.
 
+## 1.22.0: a map of who can do what, on every computer (December 2026)
+
+FornixDB now keeps a registry of the AI sessions, models, programs, services and people your AIs
+can turn to: what each is for, the limits you set, whether it is up, how to start it, and how past
+requests went. AIs can propose members; only you admit them, on your own terminal. For example, a
+new session asks `fornixdb registry "who can turn speech into text"` and gets the one member that
+does, on which computer, whether it is up, and how to start it if it is down.
+
 ## 1.21.2: a moved store list stays where you put it (December 2026)
 
 If you keep FornixDB's list of stores somewhere other than the usual place, the background sync

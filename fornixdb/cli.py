@@ -372,7 +372,7 @@ def main(argv: list[str] | None = None) -> int:
                          "`registry \"who can turn speech into text\"` looks one up")
     rgp.add_argument("words", nargs="*", metavar="NEED or ACTION NAME ...",
                      help="a need to look up (the default), or one of: map, here, list, show, "
-                          "add, set, address, seen, record, admit (or confirm), retire, "
+                          "add, set, address, seen, record, admit (or confirm), decline, retire, "
                           "rename, capability, conflicts, settle. With nothing: the map")
     rgp.add_argument("--kind", help="session, local-model, hosted-model, program, service, "
                                     "person (a filter when looking up)")
@@ -1084,6 +1084,9 @@ def main(argv: list[str] | None = None) -> int:
                          "(optional FILE path, else <out_dir>/FornixDB-export.md)")
 
     args, rest = p.parse_known_args(argv)
+    if args.cmd == "registry" and "--json" in rest:   # `registry show NAME --json`
+        args.json = True
+        rest = [w for w in rest if w != "--json"]
     if rest and args.cmd == "registry" and not any(w.startswith("-") for w in rest):
         args.words = [*args.words, *rest]
         rest = []
@@ -1609,9 +1612,10 @@ def _task_run(args, store) -> int:
 
 
 _REG_ACTIONS = ("map", "here", "list", "show", "add", "set", "address", "seen", "record",
-                "confirm", "admit", "retire", "rename", "capability", "conflicts", "settle")
+                "confirm", "admit", "retire", "rename", "capability", "conflicts", "settle",
+                "decline")
 _REG_WRITES = ("add", "set", "address", "seen", "record", "confirm", "admit", "retire",
-               "rename", "capability", "settle")
+               "rename", "capability", "settle", "decline")
 
 
 def _registry_by(args, store) -> str:
@@ -1664,10 +1668,43 @@ def _registry_admit(cap, conn, name: str, send=None, fresh=None) -> int:
          "seen": seen}
     p, note = send(c, "owner") if send else (cap.confirm(conn, name, by="owner", own=own,
                                                          add=c["add"]), None)
+    if note and note.startswith("the server refused"):
+        print(f"not admitted: {note}", file=sys.stderr)
+        return 1
     print(f"admitted {p['name']}" + (f"; {len(own) + bool(extra)} rule(s) of yours"
                                      if own or extra else ""))
     if note:
         print(note, file=sys.stderr)
+    return 0
+
+
+def _registry_decline(cap, conn, name: str, send=None, fresh=None) -> int:
+    """The owner turns down the change waiting on a member, on a terminal,
+    after seeing it in full. The server declines only the change shown."""
+    if fresh:
+        stale = fresh()
+        if stale:
+            print(stale)
+    p = cap.get(conn, name)
+    pe = p.get("pending")
+    if not pe:
+        print(f"no change is waiting on {p['name']}")
+        return 1
+    print("\n".join(cap._pending_lines(pe, full=True)))
+    if input(f"\nDecline this change to {p['name']}? Nothing of it is applied. "
+             "Type yes: ").strip().lower() != "yes":
+        print("not declined: the change still waits")
+        return 1
+    c = {"op": "decline", "name": name, "seen": pe["changes"]}
+    p, note = send(c, "owner") if send else (cap.decline(conn, name, by="owner"), None)
+    if note and note.startswith("the server refused"):
+        print(f"not declined: {note}", file=sys.stderr)
+        return 1
+    if note:                                # offline: it waits to be sent
+        print(f"declined the change to {p['name']} on this computer; the server "
+              f"decides when it answers ({note})")
+        return 0
+    print(f"declined the change to {p['name']}")
     return 0
 
 
@@ -1689,7 +1726,7 @@ def _registry_admit_all(cap, conn, action: str, send=None) -> int:
     waiting = plan["waiting"]
     note = (f"{len(waiting)} member(s) have changes waiting ({', '.join(waiting)}): "
             "admit --all does not apply them; admit each by name to see and apply its "
-            "change." if waiting else "")
+            "change, or `registry decline NAME` to turn it down." if waiting else "")
     if not plan["proposed"]:
         print("nothing proposed: every member is already admitted"
               + (f". {note}" if note else ""))
@@ -1714,22 +1751,55 @@ def _registry_admit_all(cap, conn, action: str, send=None) -> int:
     return 0 if not res["failed"] else 1
 
 
-def _registry_cmd(args, store, stores) -> int:
+def _registry_ready(conn, cfg, action, here_comp, stores) -> str | None:
+    """Before a read: mark up and down from this computer's own list of
+    sessions, fetch the server's copy, then mark again. Before, so the fetch
+    reports what runs now; after, because a fetch can bring members this
+    computer has not seen yet (its first one brings them all), and they must
+    not show as not running when their session is up. Returns the line that
+    says the copy is old, if any."""
     from . import capability as cap
-    reg = cap.registry_store(stores)
-    conn = reg.conn
-    words = list(args.words)
-    action = words.pop(0) if words and words[0] in _REG_ACTIONS else None
-    by = _registry_by(args, store)
     from . import registry_sync as rs
-    cfg = rs.server_of(store.conn)          # a store that syncs keeps it on the server
-    here_comp = cap.this_computer(conn, *(st.conn for _, st in stores))
-    if action in (None, "map", "here", "show") and cap.has_registry(conn):
-        # bring up and down up to date from the host's own list of sessions
-        from .adapters.claude_code_sessions import observe_now
+    from .adapters.claude_code_sessions import observe_now
+    look = action in (None, "map", "here", "show")
+    if look and cap.has_registry(conn):     # so the fetch reports what runs now
         observe_now(conn, *(st.conn for _, st in stores))
+    stale = None
     if action in (None, "map", "here", "show", "list", "conflicts", "settle"):
         stale = rs.refresh(conn, cfg, here=here_comp)
+    if look and cap.has_registry(conn):     # and members the fetch just brought
+        observe_now(conn, *(st.conn for _, st in stores))
+    return stale
+
+
+def _registry_cmd(args, store, stores) -> int:
+    from . import capability as cap
+    from . import registry_sync as rs
+    words = list(args.words)
+    action = words.pop(0) if words and words[0] in _REG_ACTIONS else None
+    if rs.is_server_copy(store.conn):
+        # the server's own store, on the server's computer: read the registry
+        # it serves, never this computer's shared tier, and say so
+        if action in _REG_WRITES:
+            print("registry: this store is the server's own registry: make changes from "
+                  "one of the owner's computers, so the server checks and records them",
+                  file=sys.stderr)
+            return 2
+        reg, server_copy = store, True
+    else:
+        reg, server_copy = cap.registry_store(stores), False
+    conn = reg.conn
+    by = _registry_by(args, store)
+    cfg = rs.server_of(store.conn)          # a store that syncs keeps it on the server
+    # on the server's copy every computer is another one: their states are
+    # what each reported, never this computer's own sessions
+    here_comp = cap.HOSTED if server_copy else \
+        cap.this_computer(conn, *(st.conn for _, st in stores))
+    if server_copy:
+        if not args.json:
+            print("the server's own registry, read from its store")
+    else:
+        stale = _registry_ready(conn, cfg, action, here_comp, stores)
         if stale and not args.json:
             print(stale)
     if action in _REG_WRITES:
@@ -1752,7 +1822,7 @@ def _registry_cmd(args, store, stores) -> int:
             if action == "map":
                 print(json.dumps({"members": cap.all_providers(conn),
                                   "unlisted": cap.unlisted(conn)}, indent=2, default=str)
-                      if args.json else "\n".join(cap.map_lines(conn, comp)))
+                      if args.json else "\n".join(cap.map_lines(conn, here_comp)))
                 return 0
             from .tasks import session_id
             from .adapters.claude_code_sessions import session_facts
@@ -1763,8 +1833,7 @@ def _registry_cmd(args, store, stores) -> int:
             return 0 if res.get("member") else 1
         if action is None:
             if not words:
-                print("\n".join(cap.map_lines(conn, cap.this_computer(
-                    conn, *(st.conn for _, st in stores)))))
+                print("\n".join(cap.map_lines(conn, here_comp)))
                 return 0
             else:
                 res = cap.find(conn, " ".join(words), embedder=reg._auto_resolve_embedder(),
@@ -1773,8 +1842,7 @@ def _registry_cmd(args, store, stores) -> int:
                 if args.json:
                     print(json.dumps(res, indent=2, default=str))
                 else:
-                    print("\n".join(cap.answer_lines(res, here=cap.this_computer(
-                        conn, *(st.conn for _, st in stores)))))
+                    print("\n".join(cap.answer_lines(res, here=here_comp)))
                 return 0 if res["providers"] else 1
         if action == "list":
             rows = cap.all_providers(conn, retired=args.all)
@@ -1814,7 +1882,7 @@ def _registry_cmd(args, store, stores) -> int:
             print(json.dumps({**p, "records": cap.records(conn, name)}, indent=2, default=str)
                   if args.json else "\n".join(cap.show_lines(
                       p, cap.records(conn, name),
-                      here=cap.this_computer(conn, *(st.conn for _, st in stores)))))
+                      here=here_comp)))
             return 0
         if action == "add":
             f = _registry_fields(args)
@@ -1858,6 +1926,12 @@ def _registry_cmd(args, store, stores) -> int:
             if not _owner_terminal(action):
                 return 2
             return _registry_admit(cap, conn, name, send, fresh=(lambda: rs.refresh(
+                conn, cfg, here=here_comp, force=True)) if cfg else None)
+        elif action == "decline":
+            cap.get(conn, name)
+            if not _owner_terminal(action):
+                return 2
+            return _registry_decline(cap, conn, name, send, fresh=(lambda: rs.refresh(
                 conn, cfg, here=here_comp, force=True)) if cfg else None)
         elif action == "retire":
             p, note = send({"op": "retire", "name": name})

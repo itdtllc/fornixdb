@@ -9,6 +9,38 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.23.0] - 2026-12-19
+
+*Turn down a change you don't want.* The owner can now decline a change held
+on a registry member, as well as admit it, and the map is right on a
+computer's first look at a shared registry. Declining is the owner's, on a
+terminal, and answers only the change the owner was shown.
+
+### Added
+- **`registry decline NAME`**: shows the change waiting on a member in full,
+  asks once, and drops it; the member stays as it is, admitted or proposed,
+  and its history records whose change was declined. The server declines only
+  the change the owner's screen showed: one that came in since still waits,
+  and a decline that does not name the change it answers is refused. Only one
+  of the owner's computers may decline; an assistant or a connector login is
+  refused. A decline does not make other computers' queued changes late.
+- `registry admit --all` lists each member's start, stop and check lines, so
+  nothing an agent would carry out is admitted unseen.
+- `registry show NAME --json` works with `--json` after the name.
+
+### Fixed
+- On a computer's first fetch of a shared registry, `registry map` showed that
+  computer's running sessions as "not running; can be started" until the next
+  run. Up and down are now marked after the fetch as well as before it, and the
+  fetch reports the sessions running at that moment.
+- On the server's computer, `fornixdb --db <the server's store> registry`
+  read the computer's shared tier instead of the registry the server serves.
+  It now reads the server's copy, says so, shows every computer's state as
+  that computer reported it, and refuses changes there: they go through one
+  of the owner's computers, so the server checks and records them.
+- `registry admit` and `registry decline` exit 1 and say "not admitted" or
+  "not declined" when the server refuses the change.
+
 ## [1.22.0] - 2026-12-19
 
 *A map of who can do what, on every computer.* FornixDB now keeps a registry

@@ -418,6 +418,12 @@ class CliTest(RegCase):
         self.assertEqual(rc, 1)
         self.assertIn("nothing listed", out)
 
+    def test_json_may_come_last(self):
+        self.run_cli("add", "tx", "--purpose", "turns speech into text")
+        rc, out, err = self.run_cli("show", "tx", "--json")
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual(json.loads(out)["name"], "tx")
+
     def test_errors_are_plain(self):
         rc, _, err = self.run_cli("show", "nobody")
         self.assertEqual(rc, 2)
@@ -438,6 +444,46 @@ class CliTest(RegCase):
             self.assertEqual(c.execute("SELECT name FROM reg_provider").fetchall(), [("tx",)])
         finally:
             c.close()
+
+
+    def test_the_server_store_reads_its_own_registry(self):
+        # on the server's computer, --db the server's store with the computer's
+        # shared tier open: the answer is the registry the server serves
+        from fornixdb import registry_sync as rs
+        self.add("tx", "turns speech into text")
+        sess = self.add("sess", "a session on the desktop", kind="session",
+                        location=["computer=desktop", "folder=/work/s"])
+        rs._ensure(self.conn, rs._SERVER_SCHEMA)     # as a server's first answer makes
+        now = time.time()
+        rs.server_change(self.conn, {"op": "state", "computer": "desktop", "now": now,
+                                     "rows": [{"uid": sess["uid"], "session_id": "s1",
+                                               "reach": "claude-code", "started_at": now,
+                                               "last_active": now, "checked_at": now,
+                                               "ended_at": None}]},
+                         by="desktop", computer="desktop", op_id="o1")
+        with self.conn:                              # the server runs on the desktop
+            self.conn.execute("INSERT OR REPLACE INTO meta(key, value) "
+                              "VALUES ('registry_computer', 'desktop')")
+        shared = Path(self.dir.name) / "shared.db"
+        sh = MemoryStore(db_path=shared)
+        cap.add(sh.conn, "other", purpose="the computer's own copy", by="tester")
+        sh.close()
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"FORNIXDB_SHARED_DB": str(shared)}), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli_main(["--db", str(self.path), "registry", "map"])
+            self.assertEqual(rc, 0)
+            self.assertIn("the server's own registry", out.getvalue())
+            self.assertIn("tx", out.getvalue())
+            self.assertNotIn("other", out.getvalue())
+            # what the desktop reported, even on the desktop itself
+            line = next(x for x in out.getvalue().splitlines() if x.strip().startswith("sess"))
+            self.assertIn("up, last active just now; reported", line)
+            rc = cli_main(["--db", str(self.path), "registry", "add", "x",
+                           "--purpose", "y"])
+        self.assertEqual(rc, 2)
+        self.assertIn("make changes from one of the owner's computers", err.getvalue())
+        self.assertNotIn("x", [p["name"] for p in cap.all_providers(self.conn)])
 
 
 class McpTest(RegCase):
@@ -711,6 +757,44 @@ class RuleSourceTest(StepACase):
         self.assertEqual(self.status("old"), "retired")
         self.assertIsNotNone(cap.get(self.conn, "ok")["pending"])
         self.assertEqual(cap.get(self.conn, "ok")["location"][0]["value"], self.comp)
+
+    def test_admit_all_shows_start_stop_and_check_lines(self):
+        self.member(start_how="cd ~/tx && ./serve", stop_how="press Ctrl+C",
+                    check_how="open the log")
+        _, out, _ = self.admit_all(["y"])
+        for line in ("start: cd ~/tx && ./serve", "stop: press Ctrl+C", "check: open the log"):
+            self.assertIn(line, out)
+
+    def decline(self, answers, name="tx"):
+        tty = io.StringIO("")
+        tty.isatty = lambda: True
+        out, err = io.StringIO(), io.StringIO()
+        out.isatty = lambda: True
+        with mock.patch("sys.stdin", tty), mock.patch("sys.stdout", out), \
+                mock.patch("sys.stderr", err), \
+                mock.patch("builtins.input", side_effect=answers):
+            rc = cli_main(["--db", str(self.path), "--no-shared", "registry", "decline", name])
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_decline_turns_a_waiting_change_down(self):
+        self.member(start_how="cd ~/tx && ./serve")
+        cap.confirm(self.conn, "tx")
+        cap.set_fields(self.conn, "tx", by="agent", location=["computer=elsewhere"])
+        rc, out, _ = self.decline(["no"])
+        self.assertEqual(rc, 1)
+        self.assertIn("PROPOSED CHANGE", out)
+        self.assertIsNotNone(cap.get(self.conn, "tx")["pending"])
+        rc, out, _ = self.decline(["yes"])
+        self.assertEqual(rc, 0)
+        p = cap.get(self.conn, "tx")
+        self.assertEqual((p["pending"], p["status"]), (None, "confirmed"))
+        self.assertEqual(p["location"][0]["value"], self.comp)
+        rc, out, _ = self.decline([])
+        self.assertEqual(rc, 1)
+        self.assertIn("no change is waiting", out)
+        events = [r[0] for r in self.conn.execute("SELECT what FROM reg_event")]
+        self.assertTrue(any(e.startswith("declined: location (proposed by agent)")
+                            for e in events), events)
 
     def test_admit_all_with_nothing_proposed(self):
         self.member()

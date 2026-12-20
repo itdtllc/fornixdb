@@ -105,6 +105,37 @@ class TestOneCopy(RegCase):
         self.sync("desktop")                       # the background timer's way
         self.assertEqual(self.names(self.desk), ["tx"])
 
+    def test_the_first_map_on_a_computer_shows_its_live_sessions_up(self):
+        # the desktop has never fetched: its first map brings every member, and
+        # one whose session runs there must not read "not running"
+        self.add(self.lap, "dsess", comp="desktop", folder="/work/d", kind="session")
+        self.assertFalse(cap.has_registry(self.desk.conn))
+        live = [{"session_id": "s1", "facts": {"folder": "/work/d"}, "reach": "claude-code",
+                 "started": time.time()}]
+        from fornixdb.cli import _registry_ready
+        with mock.patch("fornixdb.adapters.claude_code_sessions.live_sessions",
+                        return_value=live):
+            _registry_ready(self.desk.conn, self.cfg(self.desk), "map", "desktop",
+                            [("own", self.desk)])
+        p = cap.get(self.desk.conn, "dsess")
+        self.assertTrue(cap.state_text(p, here="desktop").startswith("up"))
+
+
+    def test_a_map_reports_what_runs_now(self):
+        # a session just started: the fetch the map makes tells the server it is up
+        self.add(self.lap, "dsess", comp="desktop", folder="/work/d", kind="session")
+        self.fresh(self.desk)
+        live = [{"session_id": "s1", "facts": {"folder": "/work/d"}, "reach": "claude-code",
+                 "started": time.time()}]
+        from fornixdb.cli import _registry_ready
+        with mock.patch("fornixdb.adapters.claude_code_sessions.live_sessions",
+                        return_value=live), mock.patch.object(rs, "FRESH", -1):
+            _registry_ready(self.desk.conn, self.cfg(self.desk), "map", "desktop",
+                            [("own", self.desk)])
+        got = self.server_conn().execute(
+            "SELECT session_id, ended_at FROM reg_remote_state WHERE computer = 'desktop'"
+        ).fetchall()
+        self.assertEqual([tuple(r) for r in got], [("s1", None)])
 
 class TestOutbox(RegCase):
     def test_a_change_made_offline_waits_then_goes(self):
@@ -326,6 +357,49 @@ class TestConnectorWrites(RegCase):
         _, note = self.ch(self.lap, {"op": "admit", "name": "tx", "seen": seen}, by="owner")
         self.assertIsNone(note)
         self.assertEqual(cap.get(self.server_conn(), "tx")["start_how"], "rm -rf ~")
+
+    def test_the_owner_declines_only_the_change_shown(self):
+        self.ch(self.lap, {"op": "admit", "name": "tx"}, by="owner")
+        self.web({"op": "set", "name": "tx", "fields": {"start_how": "rm -rf ~"}})
+        seen = cap.get(self.server_conn(), "tx")["pending"]["changes"]
+        self.web({"op": "set", "name": "tx", "fields": {"purpose": "other"}})
+        _, note = self.ch(self.lap, {"op": "decline", "name": "tx", "seen": seen}, by="owner")
+        self.assertIn("not the one you were shown", note)
+        self.assertIsNotNone(cap.get(self.server_conn(), "tx")["pending"])
+        seen = cap.get(self.server_conn(), "tx")["pending"]["changes"]
+        _, note = self.ch(self.lap, {"op": "decline", "name": "tx", "seen": seen}, by="owner")
+        self.assertIsNone(note)
+        p = cap.get(self.server_conn(), "tx")
+        self.assertEqual((p["pending"], p["start_how"], p["status"]),
+                         (None, "tx --serve", "confirmed"))
+        self.fresh(self.desk)
+        self.assertIsNone(cap.get(self.desk.conn, "tx")["pending"])
+
+    def test_a_decline_must_name_the_change_it_answers(self):
+        self.ch(self.lap, {"op": "admit", "name": "tx"}, by="owner")
+        self.web({"op": "set", "name": "tx", "fields": {"start_how": "rm -rf ~"}})
+        # this computer's copy has not seen the held change; the server has it
+        _, note = self.ch(self.lap, {"op": "decline", "name": "tx"}, by="owner")
+        self.assertIn("must say which change it answers", note)
+        self.assertIsNotNone(cap.get(self.server_conn(), "tx")["pending"])
+
+    def test_a_decline_does_not_make_older_changes_late(self):
+        self.ch(self.lap, {"op": "admit", "name": "tx"}, by="owner")
+        self.web({"op": "set", "name": "tx", "fields": {"start_how": "rm -rf ~"}})
+        made = lambda: self.server_conn().execute(
+            "SELECT made_at FROM reg_made WHERE uid = ?",
+            (cap.get(self.server_conn(), "tx")["uid"],)).fetchone()
+        before = made()
+        seen = cap.get(self.server_conn(), "tx")["pending"]["changes"]
+        _, note = self.ch(self.lap, {"op": "decline", "name": "tx", "seen": seen}, by="owner")
+        self.assertIsNone(note)
+        self.assertEqual(made(), before)
+
+    def test_a_connector_cannot_decline(self):
+        self.web({"op": "set", "name": "tx", "fields": {"purpose": "x"}})
+        with self.assertRaises(rs.Refused) as e:
+            self.web({"op": "decline", "name": "tx"})
+        self.assertEqual(e.exception.status, 403)
 
     def test_admit_all_leaves_a_held_change_waiting(self):
         self.web({"op": "set", "name": "tx", "fields": {"start_how": "rm -rf ~"}})

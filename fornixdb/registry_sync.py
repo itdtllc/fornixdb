@@ -54,10 +54,10 @@ MIRRORED = ("reg_super", "reg_capability", "reg_provider", "reg_alias", "reg_off
             "reg_address", "reg_record", "reg_pending")
 
 OPS = ("add", "set", "address", "seen", "record", "admit", "admit_all", "retire",
-       "rename", "capability", "state", "adopt", "settle")
+       "rename", "capability", "state", "adopt", "settle", "decline")
 # only a computer's own token: not an assistant's, not a connector login
 COMPUTER_ONLY = frozenset({"admit", "admit_all", "retire", "rename", "address", "state",
-                           "adopt", "settle", "capability"})
+                           "adopt", "settle", "capability", "decline"})
 
 _SHARED_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS reg_remote_state (
@@ -147,6 +147,16 @@ class WrongServer(Unreachable):
 def _has(conn, table: str) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
                         (table,)).fetchone() is not None
+
+
+def is_server_copy(conn) -> bool:
+    """This store is a server's own registry: one a server has answered from
+    (only a server makes its op table). On the server's computer, that is the
+    copy to read, not the computer's shared tier."""
+    try:
+        return cap.has_registry(conn) and _has(conn, "reg_op")
+    except sqlite3.Error:
+        return False
 
 
 def _ensure(conn, *schemas) -> None:
@@ -292,6 +302,8 @@ def dispatch(conn, c: dict, by: str | None, *, hold: bool = False) -> dict:
                            add=c.get("add") or ())
     if op == "admit_all":
         return cap.confirm_all(conn, list(c.get("names") or []), by=by or "owner")
+    if op == "decline":
+        return cap.decline(conn, name, by=by or "owner")
     if op == "retire":
         return cap.retire(conn, name, by=by)
     if op == "rename":
@@ -325,6 +337,8 @@ def server_change(conn, c: dict, *, by: str, computer: str | None, op_id: str,
     c = {k: v for k, v in c.items() if k != "owner"}   # not on the wire: see dispatch
     if computer is None and op in COMPUTER_ONLY:
         raise Refused({"admit": "only the owner admits, on one of the owner's computers",
+                       "decline": "only the owner declines a change, on one of the owner's "
+                                  "computers",
                        "admit_all": "only the owner admits, on one of the owner's computers",
                        "address": "only the computer a member lives on sets its address",
                        }.get(op, f"'{op}' needs one of the owner's computers, not an "
@@ -388,7 +402,8 @@ def _server_apply(conn, c: dict, op: str, *, by, computer, made) -> dict:
         _made(conn, p.get("uid"), made)
         return {"said": f"listed {p['name']}" + (dropped or ""),
                 **({"address_dropped": True} if dropped else {})}
-    if op in ("set", "address", "seen", "record", "admit", "retire", "rename") and row is None:
+    if op in ("set", "address", "seen", "record", "admit", "retire", "rename",
+              "decline") and row is None:
         raise Refused(f"no member named '{cap.clean_name(name)}' on the server", 409)
     if op == "address":
         home = _home(row)
@@ -396,19 +411,24 @@ def _server_apply(conn, c: dict, op: str, *, by, computer, made) -> dict:
             _conflict(conn, "address", row["name"], computer, c, by)
             raise Refused(f"only {home}, where {row['name']} lives, sets its address: this "
                           "claim is kept as a conflict for the owner", 409)
-    if op in ("set", "address", "admit", "retire", "rename"):
+    if op in ("set", "address", "admit", "retire", "rename", "decline"):
         _newer_first(conn, row, made)
     if op == "admit_all":
         for n in c.get("names") or []:
             _newer_first(conn, _member(conn, n), made)
-    if op == "admit" and "seen" in c:
-        # the owner said yes to what their screen showed: a change that came
-        # in since is not admitted with it
+    if op == "decline" and "seen" not in c:
+        # a decline answers what the owner was shown: without it, it could
+        # turn down a change nobody saw
+        raise Refused(f"a decline must say which change it answers: run `registry decline "
+                      f"{row['name']}` on one of the owner's computers", 400)
+    if op in ("admit", "decline") and "seen" in c:
+        # the owner answered what their screen showed: a change that came in
+        # since is neither admitted nor declined with it
         cur = (cap.get(conn, row["name"]).get("pending") or {}).get("changes")
         if (cur or None) != (c.get("seen") or None):
             raise Refused(f"the change waiting on {row['name']} is not the one you were "
-                          f"shown: run `registry admit {row['name']}` again to see it", 409)
-    if op in ("admit", "admit_all"):
+                          f"shown: run `registry {op} {row['name']}` again to see it", 409)
+    if op in ("admit", "admit_all", "decline"):
         by = f"owner, on {computer}"
     # not one of the owner's computers: on an admitted member, or a proposed one
     # another login made, every field waits for the owner (start lines included)
@@ -426,7 +446,7 @@ def _server_apply(conn, c: dict, op: str, *, by, computer, made) -> dict:
         for n in p.get("admitted", []):
             _settled(conn, n)
         return {"said": f"admitted {len(p['admitted'])}", "failed": p.get("failed")}
-    if row is not None:
+    if row is not None and op != "decline":    # a decline changes nothing on it
         _made(conn, row["uid"], made)
     return {"said": "done", "name": p.get("name")}
 
@@ -859,7 +879,14 @@ def change(conn, cfg: dict | None, c: dict, *, by: str | None,
         c = {**c, "uid": uuid.uuid4().hex}   # one identity on every copy
     c = fixed_places(c)
     check_writable(conn, cfg)
-    res = dispatch(conn, c, by)
+    try:
+        res = dispatch(conn, c, by)
+    except cap.RegistryError:
+        # a change held on the server may not have reached this copy yet: the
+        # server decides whether one is waiting, and the next fetch shows it
+        if c.get("op") != "decline" or cfg is None:
+            raise
+        res = cap.get(conn, c.get("name") or "")
     if cfg is None:
         return res, None
     _ensure(conn, _CLIENT_SCHEMA)

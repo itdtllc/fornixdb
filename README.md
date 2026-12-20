@@ -8,11 +8,11 @@
 
 ## What's new
 
-**A map of who can do what, on every computer (1.22.0).** FornixDB now keeps a registry of the AI sessions, models, programs, services and people your AIs can turn to: what each is for, the limits you set, whether it is up, how to start it, and how past requests went. An AI that knows nothing about your system runs one command and sees all of it. AIs can propose members; only you admit them, on your own terminal. A computer that syncs shares one registry with your other computers through your server, and still answers offline from its own copy, saying how old it is.
+**Turn down a change you don't want (1.23.0).** When an AI or a connector proposes a change to a registry member you have already admitted, the change waits for you. You can now say no to it as well as yes: `fornixdb registry decline NAME` shows the whole change, asks once, and drops it, and the member stays as it was. Only you can decline, on your own terminal, and only the change your screen showed. A change that came in after it still waits for you. This release also fixes the map on a computer's first look at a shared registry: sessions running on that computer now show as up straight away.
 
-*For example:* a new session asks `fornixdb registry "who can turn speech into text"` and gets the one member that does, on which computer, "up, last active 3 min ago; reported 1 min ago", and how to start it if it is down.
+*For example:* a web chat suggests a new start line for one of your sessions. `fornixdb registry decline my-assistant` shows the suggested line, you type `yes`, and the session keeps the start line you admitted.
 
-Already on 1.19.0 or later? `fornixdb upgrade 1.22.0` gets this version. To share the registry between computers, update your server too: until then each computer keeps its own and says the server needs 1.22.0. [How to upgrade](#upgrading).
+Already on 1.19.0 or later? `fornixdb upgrade 1.23.0` gets this version. Update your server too: declining a change goes through it. [How to upgrade](#upgrading).
 
 **[Earlier what's new](WHATS_NEW.md)** · [every change, in detail](CHANGELOG.md)
 
@@ -78,7 +78,7 @@ active development branch and can change through the day; for a stable checkout,
 install a tagged release instead:
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.22.0"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.23.0"
 ```
 
 Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
@@ -118,7 +118,7 @@ replaced that day. It applies to tags only; your branches and files stay.)
    first, or rename the file, which Windows allows while it runs. In the
    environment's `Scripts` folder: `Rename-Item fornixdb-mcp.exe fornixdb-mcp.old.exe`
    (if pip then fails, rename it back).
-3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.22.0"`
+3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.23.0"`
 4. Restart your AI apps, and delete the renamed file.
 
 ## Semantic recall (on by default)
