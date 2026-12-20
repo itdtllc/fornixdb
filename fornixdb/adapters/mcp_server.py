@@ -451,6 +451,19 @@ def _line(m: dict, reader: str | None = None) -> str:
     return out
 
 
+
+def _cut(cap, given: dict, p: dict) -> str:
+    cut = cap.cut_fields(given, p)
+    return (f"; cut to fit, so check it with find_provider(name=\"{p['name']}\"): "
+            + ", ".join(cut)) if cut else ""
+
+
+def _when_hint(when: str) -> str:
+    """A time phrase it can't read: say so, with ones it can, never an error."""
+    return (f"(couldn't read the time phrase {when!r} — try e.g. 'today', "
+            "'earlier today', 'past 2 hours', 'yesterday', 'last week', 'june 5', "
+            "'december', 'since june 5')")
+
 class FornixMCP:
     inboxes = None                # a server sets this: () -> AuthStore.inboxes()
     origin: dict | None = None    # ...and this: {via, client_id, client}, who writes
@@ -490,27 +503,39 @@ class FornixMCP:
                       max_chars: int = DEFAULT_MAX_CHARS) -> str:
         since = until = None
         if when:
-            s, e = parse_when(when)
+            try:
+                s, e = parse_when(when)
+            except ValueError:
+                return _when_hint(when)
             since, until = s.isoformat(), e.isoformat()
         rows = multi_recall(self.stores, query, limit=int(limit),
                             since=since, until=until, related=bool(include_related))
         answered = recall_has_answer(rows)
         from ..proactive import log_pull_decisions
         log_pull_decisions(self.store, query, rows, abstained=not answered)
+        pointer = self._registry_pointer(query)
         if not answered:
             # honest, tool-agnostic: nothing relevant is stored. Don't pose noise
             # as an answer — the caller acts / answers from its own knowledge.
-            return f"Nothing relevant is stored about '{query}'."
-        return self._fit(rows, max_chars, "(no memories found)")
+            return (pointer + "\n" if pointer else "") + \
+                f"Nothing relevant is stored about '{query}'."
+        out = self._fit(rows, max_chars, "(no memories found)")
+        return pointer + "\n" + out if pointer else out
+
+    def _registry_pointer(self, query: str) -> str | None:
+        """Never lets the registry break a recall."""
+        try:
+            cap, reg = self._registry()
+            return cap.recall_pointer(reg.conn, query, mcp=True)
+        except Exception:
+            return None
 
     def recall_timeline(self, when: str,
                         max_chars: int = DEFAULT_MAX_CHARS) -> str:
         try:
             start, end = parse_when(when)
         except ValueError:
-            return (f"(couldn't read the time phrase {when!r} — try e.g. "
-                    "'today', 'earlier today', 'past 2 hours', 'yesterday', "
-                    "'last week', 'june 5')")
+            return _when_hint(when)
         rows = multi_timeline(self.stores, start.isoformat(), end.isoformat())
         return self._fit(rows, max_chars, f"(nothing in '{when}')")
 
@@ -1094,11 +1119,14 @@ class FornixMCP:
                 if addr.get("method"):
                     c["address"] = addr
                 p, w = send(c)
+                w = _cut(cap, f, p) + w
                 return (f"listed {p['name']} (proposed: the owner confirms its limits)"
                         + ("; its address was not set: only the computer it lives on "
                            "sets one" if p.get("address_dropped") and not w else "") + w)
             if action == "set":
                 p, w = send({"op": "set", "name": name, "fields": f, "observed": seen_it})
+                if not p.get("pending_proposed"):
+                    w = _cut(cap, f, p) + w
                 return (f"proposed a change to {p['name']}: it waits for the owner's "
                         "admission" if p.get("pending_proposed")
                         else f"changed {p['name']}") + w

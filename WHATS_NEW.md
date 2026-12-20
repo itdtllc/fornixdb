@@ -3,6 +3,14 @@
 The short version, newest first. The latest is on the [main page](README.md#whats-new),
 and [CHANGELOG.md](CHANGELOG.md) has every change in detail.
 
+## 1.23.0: turn down a change you don't want (December 2026)
+
+When an AI or a connector proposes a change to a registry member you have already admitted, the
+change waits for you, and you can now say no as well as yes. For example, a web chat suggests a
+new start line for one of your sessions: `fornixdb registry decline my-assistant` shows the
+suggested line, you type `yes`, and the session keeps the start line you admitted. 1.23.1 fixed
+the registry on a shared server.
+
 ## 1.22.0: a map of who can do what, on every computer (December 2026)
 
 FornixDB now keeps a registry of the AI sessions, models, programs, services and people your AIs

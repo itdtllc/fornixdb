@@ -1641,6 +1641,24 @@ def _registry_fields(args) -> dict:
     return {k: v for k, v in f.items() if v is not None}
 
 
+def _registry_pointer(stores, query: str) -> None:
+    """A recall that names registry members says the registry has them now.
+    Never lets the registry break a recall."""
+    try:
+        from . import capability as cap
+        line = cap.recall_pointer(cap.registry_store(stores).conn, query)
+    except Exception:
+        return
+    if line:                  # beside the rows, never among them (as hosted_hint)
+        print(line, file=sys.stderr)
+
+
+def _cut_note(cap, given: dict, p: dict) -> str:
+    cut = cap.cut_fields(given, p)
+    return (f"; cut to fit, so check it with `registry show {p['name']}`: "
+            + ", ".join(cut)) if cut else ""
+
+
 def _registry_admit(cap, conn, name: str, send=None, fresh=None) -> int:
     """Admission, on the owner's terminal: which limit lines are the owner's
     own, one new line if they want, then yes. Only this makes a rule. The
@@ -1878,12 +1896,26 @@ def _registry_cmd(args, store, stores) -> int:
             return 2
         name, more = words[0], words[1:]
         if action == "show":
-            p = cap.get(conn, name)
-            print(json.dumps({**p, "records": cap.records(conn, name)}, indent=2, default=str)
-                  if args.json else "\n".join(cap.show_lines(
-                      p, cap.records(conn, name),
-                      here=here_comp)))
-            return 0
+            # several names in one call: an agent need not loop in the shell
+            out, missing = [], []
+            for n in [name, *more]:
+                try:
+                    p = cap.get(conn, n)
+                except cap.RegistryError as e:
+                    missing.append(f"registry: {e}")
+                    continue
+                out.append((p, cap.records(conn, n)))
+            if args.json:
+                docs = [{**p, "records": r} for p, r in out]
+                if docs:
+                    print(json.dumps(docs[0] if len(docs) == 1 and not more else docs,
+                                     indent=2, default=str))
+            elif out:
+                print("\n\n".join("\n".join(cap.show_lines(p, r, here=here_comp))
+                                  for p, r in out))
+            for m in missing:
+                print(m, file=sys.stderr)
+            return 2 if missing and not out else (1 if missing else 0)
         if action == "add":
             f = _registry_fields(args)
             if more and "purpose" not in f:
@@ -1894,10 +1926,22 @@ def _registry_cmd(args, store, stores) -> int:
                                 "endpoint": args.endpoint}
             p, note = send(c)
             said = f"listed {p['name']} (proposed: the owner confirms its limits)"
+            said += _cut_note(cap, f, p)
         elif action == "set":
+            stray = [f for f, v in (("--what-for", args.what_for), ("--not-for", args.not_for),
+                                    ("--note", args.note), ("--outcome", args.outcome))
+                     if v is not None]
+            if stray:
+                verb = lambda f: ("registry capability" if f in ("--what-for", "--not-for")
+                                  else "registry record")
+                print("registry set: " + "; ".join(f"{f} goes with `{verb(f)}`" for f in stray)
+                      + "; nothing was changed", file=sys.stderr)
+                return 2
             p, note = send({"op": "set", "name": name, "observed": args.observed,
                             "fields": _registry_fields(args)})
             said = f"changed {p['name']}"
+            if not p.get("pending_proposed"):
+                said += _cut_note(cap, _registry_fields(args), p)
             if p.get("pending_proposed"):
                 said += ("; its limits are confirmed, so the change to them waits "
                          "for the owner (`registry confirm " + p["name"] + "`)")
@@ -2495,6 +2539,8 @@ def _dispatch(p, args, store, stores) -> int:
                             order=args.order)
         from .proactive import log_pull_decisions
         log_pull_decisions(store, args.query, rows)
+        if not args.json:
+            _registry_pointer(stores, args.query)
         _print_rows(rows, args.json, args.max_chars)
         if not rows:
             from .sync import hosted_hint

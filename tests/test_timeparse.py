@@ -142,6 +142,25 @@ class TestParseWhen(unittest.TestCase):
         s, e = self.r("the past twenty minutes")
         self.assertEqual(s, NOW - timedelta(minutes=20))
 
+    def test_bare_month_and_since(self):
+        # stop 3 (2026-12-20): an agent asked recall for "december" and
+        # "since DATE" and got an error
+        self.assertEqual(self.r("june"), (datetime(2026, 6, 1), datetime(2026, 7, 1)))
+        self.assertEqual(self.r("in may"), (datetime(2026, 5, 1), datetime(2026, 6, 1)))
+        self.assertEqual(self.r("december")[0], datetime(2025, 12, 1))  # the most recent
+        self.assertEqual(self.r("last june")[0], datetime(2025, 6, 1))
+        self.assertEqual(self.r("march 2024"), (datetime(2024, 3, 1), datetime(2024, 4, 1)))
+        self.assertEqual(self.r("jun 5th"), (datetime(2026, 6, 5), datetime(2026, 6, 6)))
+        s, e = self.r("since june 5")
+        self.assertEqual(s, datetime(2026, 6, 5))
+        self.assertGreater(e, NOW)
+        self.assertEqual(self.r("since last week")[0], datetime(2026, 6, 1))
+        with self.assertRaises(ValueError):
+            self.r("since tomorrow")
+        for bad in ("since " * 2000 + "june", "december 9999", "since since june"):
+            with self.assertRaises(ValueError):
+                self.r(bad)
+
     def test_garbage_raises(self):
         with self.assertRaises(ValueError):
             self.r("the day the music died")

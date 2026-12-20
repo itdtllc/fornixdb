@@ -74,6 +74,7 @@ from .core import _content_terms, _fts_query
 from .tasks import _line
 
 NAME_MAX, LINE_MAX, TEXT_MAX = 60, 200, 300
+LONG_FIELDS = ("purpose", "good_at", "poor_at", "check_how", "describe_at")
 RULES_MAX, EXAMPLES_MAX = 6, 6
 FOUND_MAX = 3                 # providers in one answer
 VIA_DEPTH = 3                 # "only through X" followed at most this far
@@ -600,9 +601,30 @@ def _clean_fields(f: dict) -> dict:
             out[k] = _location(v)
         elif k == "run":
             out[k] = _choice(k, v, RUNS) or ""
+        elif k in ("start_how", "stop_how"):
+            # a command cut short would run something else: refuse, never cut
+            if len(" ".join(str(v).split())) > TEXT_MAX:
+                raise RegistryError(f"{k} is longer than {TEXT_MAX} characters: shorten it "
+                                    "or point to a script")
+            out[k] = _one(k, v, TEXT_MAX) or ""
         else:
-            out[k] = _one(k, v, TEXT_MAX if k in ("good_at", "poor_at") else LINE_MAX) or ""
+            out[k] = _one(k, v, TEXT_MAX if k in LONG_FIELDS else LINE_MAX) or ""
     return out
+
+
+CUT_FIELDS = ("purpose", "good_at", "poor_at", "check_how", "describe_at", "effect_note",
+              "model", "model_version", "start_how", "stop_how", "examples")
+
+
+def cut_fields(given: dict, stored: dict) -> list[str]:
+    """The free-text fields stored shorter than they were given (names, which
+    are normalized, never count): the writer is told."""
+    def size(v):
+        if isinstance(v, str):
+            return len(" ".join(v.split()))
+        return sum(size(x) for x in v) if isinstance(v, (list, tuple)) else 0
+    return [k for k in CUT_FIELDS if k in given and k in stored
+            and given[k] is not None and size(given[k]) > size(stored[k])]
 
 
 # ------------------------------------------------------------------ lookup
@@ -1042,6 +1064,70 @@ def _as_dict(conn, r) -> dict:
         "SELECT name FROM reg_provider WHERE super = ? AND id != ? AND status != 'retired' "
         "ORDER BY name", (d["super"], pid))]
     return d
+
+
+def members_named(conn, query: str, most: int = 6) -> dict:
+    """The registry members a question names: by name or former name as a
+    whole word ("box-a" is not found inside "box-a-old"), or by super
+    identity, hyphenated or spaced ("health monitor"). Also the words that
+    extend a member's name ("box-a-old") but name no member: an old name,
+    most often.
+    {"found": [{"said", "name", "as"}], "unknown": [word]}"""
+    out = {"found": [], "unknown": []}
+    if not query or not _has_table(conn, "reg_provider"):
+        return out
+    toks = [t.rstrip(".@-") for t in re.findall(r"\w[\w.@-]*", str(query).lower())]
+    have, spaced = set(toks), " " + " ".join(toks) + " "
+    terms, known = [], set()                     # (term, member, as)
+    for name, sup in conn.execute(
+            "SELECT name, COALESCE(super, name) FROM reg_provider "
+            "WHERE status != 'retired' ORDER BY name"):
+        terms.append((name, name, "name"))
+        if sup and sup != name:
+            terms.append((sup, name, "super"))
+    if _has_table(conn, "reg_alias"):
+        for alias, name in conn.execute(
+                "SELECT a.alias, p.name FROM reg_alias a JOIN reg_provider p "
+                "ON p.id = a.provider_id WHERE p.status != 'retired'"):
+            terms.append((alias, name, "former"))
+    seen = set()
+    for term, name, how in terms:
+        t = term.lower()
+        known.add(t)
+        hit = t in have or (how == "super" and "-" in t
+                            and f" {t.replace('-', ' ')} " in spaced)
+        if hit and name not in seen and ("-" in t or len(t) >= 6):
+            seen.add(name)
+            out["found"].append({"said": term, "name": name, "as": how})
+    out["found"] = out["found"][:most]
+    names = {n for _, n, how in terms if how == "name"}
+    out["unknown"] = [w for w in dict.fromkeys(toks) if w not in known
+                      and any(w.startswith(n.lower() + "-") for n in names)][:3]
+    return out
+
+
+def recall_pointer(conn, query: str, mcp: bool = False) -> str | None:
+    """One line for a recall whose question names registry members: memories
+    can carry old names and old states; the registry has the current ones."""
+    m = members_named(conn, query)
+    found, unknown = m["found"], m["unknown"]
+    if not found and not unknown:
+        return None
+    names = list(dict.fromkeys(f["name"] for f in found))
+    old = [f"'{f['said']}' is now {f['name']}" for f in found if f["as"] == "former"]
+    bits = []
+    if names:
+        how = (f"find_provider(name=\"{names[0]}\")" if mcp
+               else f"`fornixdb registry show {' '.join(names)}`")
+        bits.append("this question names " + ", ".join(names)
+                    + (f" ({'; '.join(old)})" if old else "")
+                    + f"; the registry has their current state: {how}")
+    if unknown:
+        how = "find_provider()" if mcp else "`fornixdb registry map`"
+        bits.append(", ".join(f"'{w}'" for w in unknown) + " is not a registry name "
+                    f"(perhaps an old one; {how} lists the members)")
+    return ("registry: " + ". ".join(bits)
+            + ". Memories below may use old names or old states.")
 
 
 def _has_table(conn, name: str) -> bool:
@@ -1673,7 +1759,7 @@ def _start_line(p: dict, now: float | None = None, here: str | None = None) -> s
         return None
     if p.get("run") == "on-demand" or not _is_up(p, now, here):
         return f"start: {p['start_how']}"
-    return None
+    return f"start if it stops: {p['start_how']}"
 
 
 def rule_line(i: dict) -> str:
@@ -1917,7 +2003,10 @@ def map_lines(conn, computer: str | None = None, now: float | None = None) -> li
                 bits.append("proposed, not admitted")
             L.append("  " + "; ".join(bits))
             sl = _start_line(p, now, here)
-            if sl:
+            if sl and sl.startswith("start if it stops"):
+                # up: keep the map short, but never let it read as "no start route"
+                L[-1] += "; has a start command (registry show)"
+            elif sl:
                 L.append(f"    {sl}")
     # a server's store has no sessions of its own: what one shows was left
     # there by a hook before the computer's client took over

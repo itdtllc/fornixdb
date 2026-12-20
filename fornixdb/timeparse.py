@@ -59,10 +59,26 @@ def _week_start(d: datetime) -> datetime:
 def parse_when(text: str, now: datetime | None = None) -> tuple[datetime, datetime]:
     """Parse a natural time phrase into a [start, end) datetime range.
 
-    Raises ValueError for phrases it does not understand.
+    Raises ValueError for phrases it does not understand (a date out of
+    range included).
     """
+    try:
+        return _parse_when(text, now)
+    except OverflowError:
+        raise ValueError(f"That date is out of range: {text!r}") from None
+
+
+def _parse_when(text: str, now: datetime | None = None) -> tuple[datetime, datetime]:
     now = now or datetime.now()
     t = _digitize(text.strip().lower())
+
+    # "since june 5" / "since last week": from the start of that time until now
+    m = re.fullmatch(r"since\s+(.+)", t)
+    if m and not m.group(1).startswith("since"):
+        start, _ = _parse_when(m.group(1), now)
+        if start > now:
+            raise ValueError(f"That time is in the future: {text!r}")
+        return start, now + timedelta(seconds=1)
 
     if t in ("today",):
         return _day(now)
@@ -181,10 +197,22 @@ def parse_when(text: str, now: datetime | None = None) -> tuple[datetime, dateti
         start, _ = _day(now - timedelta(days=days - 1))
         return start, now + timedelta(seconds=1)
 
-    # "june 5" / "june 5 2026"
-    m = re.fullmatch(r"(" + "|".join(MONTHS) + r")\s+(\d{1,2})(?:,?\s+(\d{4}))?", t)
+    # "december" / "in december" / "last december" / "december 2026": the whole
+    # month; a bare name means the most recent one (this month included)
+    m = re.fullmatch(r"(?:in\s+|during\s+)?(last\s+)?" + _MONTH_RE
+                     + r"\.?(?:,?\s+(\d{4}))?", t)
     if m:
-        month = MONTHS.index(m.group(1)) + 1
+        month = _MONTH_ABBR.index(m.group(2)[:3]) + 1
+        year = int(m.group(3)) if m.group(3) else now.year
+        if not m.group(3) and (month > now.month or (m.group(1) and month == now.month)):
+            year -= 1
+        start = datetime(year, month, 1)
+        return start, (start + timedelta(days=32)).replace(day=1)
+
+    # "june 5" / "jun 5th" / "june 5 2026"
+    m = re.fullmatch(_MONTH_RE + r"\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?", t)
+    if m:
+        month = _MONTH_ABBR.index(m.group(1)[:3]) + 1
         day = int(m.group(2))
         year = int(m.group(3)) if m.group(3) else now.year
         d = datetime(year, month, day)

@@ -9,6 +9,35 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.24.0] - 2026-12-20
+
+*Memory that points to the registry.* From a cold-start test on three computers:
+fresh agents asked recall first, met old names in old memories, and never reached
+the registry. Recall now points them there, and the registry reads more easily.
+
+### Added
+- `recall` (CLI) and `recall_memory` (MCP) start with one line when the question
+  names a registry member (by name, former name or super identity, hyphenated or
+  spaced): the registry has its current state, and how to read it. A word that
+  extends a member's name but names none is called out as perhaps an old name.
+  The CLI prints the line beside the rows (stderr), never with `--json`.
+- `registry show` takes several names; with more than one, `--json` gives a list.
+- Time phrases: a bare month ("december", the most recent one), "in/last
+  <month>", "<month> YYYY", abbreviated months ("dec 6", "jun 5th"), and
+  "since X" for any phrase X.
+
+### Changed
+- The map says when a running member has a start command, so it never reads as
+  having none. Lookup answers give the start line as "start if it stops".
+- Purpose, good at, poor at, check and describe-at hold up to 300 characters.
+  A start or stop command that does not fit is refused, never cut; any other cut
+  is reported to the writer (CLI and MCP). Update the server first: a 1.23
+  server cuts at 200 characters.
+- `recall_memory` answers a time phrase it cannot read with a hint, as
+  `recall_timeline` does, in place of an error.
+- `registry set` names the verb a stray `--what-for`, `--not-for`, `--note` or
+  `--outcome` belongs to, in place of "nothing to change".
+
 ## [1.23.1] - 2026-12-19
 
 *Registry fixes on a shared server.* Follow-ups to 1.23.0 from review: who

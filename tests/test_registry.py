@@ -224,7 +224,7 @@ class TextSafetyTest(RegCase):
     def test_one_line_and_cut(self):
         p = self.add("t", "line one\nline two\x07 " + "x" * 400)
         self.assertNotIn("\n", p["purpose"])
-        self.assertLessEqual(len(p["purpose"]), cap.LINE_MAX)
+        self.assertLessEqual(len(p["purpose"]), cap.TEXT_MAX)
 
     def test_credentials_refused(self):
         for field in ("purpose", "rules", "good_at", "describe_at"):
@@ -1339,6 +1339,97 @@ class LookupEvalTest(unittest.TestCase):
         self.assertTrue(r["passed"], ev.report(r))
         self.assertGreaterEqual(r["asked"], 15)
         self.assertEqual(len(ev.NOTHING), 5)
+
+
+
+class ColdStartStop3Test(RegCase):
+    """Fixes from the stop 3 cold-start scores (2026-12-20)."""
+
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli_main(["--db", str(self.path), "--no-shared", *argv])
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_show_takes_several_names(self):
+        self.add("aa-one", "first")
+        self.add("bb-two", "second")
+        rc, out, err = self.run_cli("registry", "show", "aa-one", "nobody", "bb-two")
+        self.assertEqual(rc, 1)
+        self.assertIn("aa-one [", out)
+        self.assertIn("bb-two [", out)
+        self.assertIn("nobody", err)
+        rc, out, _ = self.run_cli("registry", "show", "aa-one", "bb-two", "--json")
+        self.assertEqual([d["name"] for d in json.loads(out)], ["aa-one", "bb-two"])
+        rc, out, _ = self.run_cli("registry", "show", "aa-one", "--json")
+        self.assertEqual(json.loads(out)["name"], "aa-one")            # one name: an object
+        rc, out, _ = self.run_cli("registry", "show", "nobody")
+        self.assertEqual((rc, out), (2, ""))
+
+    def test_long_purpose_kept_and_a_cut_is_said(self):
+        long = "word " * 50
+        p = self.add("lp", long)
+        self.assertEqual(p["purpose"], long.strip())
+        rc, out, _ = self.run_cli("registry", "add", "lq", "--purpose", "w " * 200)
+        self.assertEqual(rc, 0)
+        self.assertIn("cut to fit", out)
+        rc, out, _ = self.run_cli("registry", "add", "lr", "--purpose", "x",
+                                  "--super", "Health Monitor!")
+        self.assertNotIn("cut to fit", out)                             # a name is normalized
+        m = FornixMCP(db_path=self.path, shared=False)
+        try:
+            self.assertIn("cut to fit", m.update_provider("ls", "add", {"purpose": "w " * 200}))
+        finally:
+            m.store.close()
+
+    def test_long_start_command_refused_not_cut(self):
+        with self.assertRaises(cap.RegistryError):
+            self.add("sc", "x", start_how="run " + "a" * 400)
+
+    def test_map_gives_a_start_route_for_a_member_that_is_up(self):
+        p = {"start_how": "go", "run": "always"}
+        with mock.patch.object(cap, "_is_up", return_value=True):
+            self.assertEqual(cap._start_line(p), "start if it stops: go")
+        with mock.patch.object(cap, "_is_up", return_value=False):
+            self.assertEqual(cap._start_line(p), "start: go")
+
+    def test_recall_points_to_the_registry(self):
+        self.add("pc-box-health", "a monitor", super="health-monitor")
+        self.add("pc-box", "the work session")
+        f = lambda q: [x["name"] for x in cap.members_named(self.conn, q)["found"]]
+        self.assertEqual(f("who is the health monitor?"), ["pc-box-health"])
+        self.assertEqual(f("what does pc-box do"), ["pc-box"])
+        self.assertEqual(f("what does pc-box-hm do"), [])        # a whole name only
+        self.assertEqual(cap.members_named(self.conn, "pc-box-hm")["unknown"], ["pc-box-hm"])
+        # a word with a familiar prefix that extends no member is not flagged
+        self.assertEqual(cap.members_named(self.conn, "pc-tools claude-code")["unknown"], [])
+        self.assertEqual(f("ask pc-box."), ["pc-box"])                # trailing stop
+        self.assertIsNone(cap.recall_pointer(self.conn, "release notes"))
+        line = cap.recall_pointer(self.conn, "message pc-box")
+        self.assertIn("registry show pc-box", line)
+        self.assertIn("find_provider", cap.recall_pointer(self.conn, "pc-box", mcp=True))
+        rc, out, err = self.run_cli("recall", "what does pc-box do")
+        self.assertIn("registry: this question names pc-box", err)    # beside the rows
+        self.assertNotIn("registry:", out)
+        rc, out, err = self.run_cli("--json", "recall", "what does pc-box do")
+        self.assertNotIn("registry:", out)
+
+    def test_set_says_where_a_stray_flag_goes(self):
+        self.add("sf", "x")
+        rc, _, err = self.run_cli("registry", "set", "sf", "--what-for", "y")
+        self.assertEqual(rc, 2)
+        self.assertIn("registry capability", err)
+        rc, _, err = self.run_cli("registry", "set", "sf", "--what-for", "a", "--note", "y")
+        self.assertIn("--what-for goes with `registry capability`", err)
+        self.assertIn("--note goes with `registry record`", err)
+
+    def test_mcp_recall_bad_when_is_a_hint(self):
+        m = FornixMCP(db_path=self.path, shared=False)
+        try:
+            self.assertIn("couldn't read the time phrase",
+                          m.recall_memory("x", when="the day the music died"))
+        finally:
+            m.store.close()
 
 
 if __name__ == "__main__":

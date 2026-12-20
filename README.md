@@ -8,11 +8,11 @@
 
 ## What's new
 
-**Turn down a change you don't want (1.23.0).** When an AI or a connector proposes a change to a registry member you have already admitted, the change waits for you. You can now say no to it as well as yes: `fornixdb registry decline NAME` shows the whole change, asks once, and drops it, and the member stays as it was. Only you can decline, on your own terminal, and only the change your screen showed. A change that came in after it still waits for you. This release also fixes the map on a computer's first look at a shared registry: sessions running on that computer now show as up straight away.
+**Memory that points to the registry (1.24.0).** Ask your memory about a session, a program or a person your registry lists, and the answer now starts with a line saying the registry has its current state, and how to read it. Memories keep old names and old states; the registry keeps the current ones. If a question uses a name that only looks like a member's (an old name, most often), the line says so. `registry show` now takes several names at once, the map says when a running member has a start command, a description that does not fit is no longer cut without a word, and time phrases such as "december" and "since june 5" work in recall.
 
-*For example:* a web chat suggests a new start line for one of your sessions. `fornixdb registry decline my-assistant` shows the suggested line, you type `yes`, and the session keeps the start line you admitted.
+*For example:* you ask `fornixdb recall "who is the health monitor"`, and before the memories comes `registry: this question names box-health; the registry has their current state: fornixdb registry show box-health`.
 
-1.23.1 fixes the registry on a shared server: each change remembers everyone who proposed it, connector logins are told apart by their id, and a computer's first move-up no longer collides with a connector's proposal of the same name. Already on 1.19.0 or later? `fornixdb upgrade 1.23.1` gets this version. Update your server too: declining a change and these fixes go through it. [How to upgrade](#upgrading).
+Already on 1.19.0 or later? `fornixdb upgrade 1.24.0` gets this version. Update your server first: a server on 1.23 cuts a description longer than 200 characters that a 1.24 computer sends it. [How to upgrade](#upgrading).
 
 **[Earlier what's new](WHATS_NEW.md)** · [every change, in detail](CHANGELOG.md)
 
@@ -78,7 +78,7 @@ active development branch and can change through the day; for a stable checkout,
 install a tagged release instead:
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.23.1"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.24.0"
 ```
 
 Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
@@ -118,7 +118,7 @@ replaced that day. It applies to tags only; your branches and files stay.)
    first, or rename the file, which Windows allows while it runs. In the
    environment's `Scripts` folder: `Rename-Item fornixdb-mcp.exe fornixdb-mcp.old.exe`
    (if pip then fails, rename it back).
-3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.23.1"`
+3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.24.0"`
 4. Restart your AI apps, and delete the renamed file.
 
 ## Semantic recall (on by default)
