@@ -8,11 +8,11 @@
 
 ## What's new
 
-**Memory that points to the registry (1.24.0).** Ask your memory about a session, a program or a person your registry lists, and the answer now starts with a line saying the registry has its current state, and how to read it. Memories keep old names and old states; the registry keeps the current ones. If a question uses a name that only looks like a member's (an old name, most often), the line says so. `registry show` now takes several names at once, the map says when a running member has a start command, a description that does not fit is no longer cut without a word, and time phrases such as "december" and "since june 5" work in recall.
+**No surprise floods of text into your AI (1.25.0).** An answer from your memory that would fill an AI's context, longer than 50,000 characters, is no longer sent to the AI without a reason. The AI gets a short note saying how large the answer was and how to narrow it, and can ask again with a reason when it really needs it all; every such answer is noted for you to see. Scripts are never stopped. `timeline --current` shows each rewritten note once instead of every edition, and an answer from a server too large to send whole now says so instead of arriving cut short.
 
-*For example:* you ask `fornixdb recall "who is the health monitor"`, and before the memories comes `registry: this question names box-health; the registry has their current state: fornixdb registry show box-health`.
+*For example:* an agent asks for two weeks of status notes that are rewritten many times a day. Before, it got 800 KB of old editions; now it is told the answer is too large, runs `fornixdb timeline "last two weeks" --current`, and gets one line per note.
 
-Already on 1.19.0 or later? `fornixdb upgrade 1.24.1` gets this version. Update your server first: a server on 1.23 cuts a description longer than 200 characters that a 1.24 computer sends it. [How to upgrade](#upgrading).
+Already on 1.19.0 or later? `fornixdb upgrade 1.25.0` gets this version. Update your server too: the guard on server answers runs there. [How to upgrade](#upgrading).
 
 **[Earlier what's new](WHATS_NEW.md)** · [every change, in detail](CHANGELOG.md)
 
@@ -78,7 +78,7 @@ active development branch and can change through the day; for a stable checkout,
 install a tagged release instead:
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.24.1"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.25.0"
 ```
 
 Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
@@ -118,7 +118,7 @@ replaced that day. It applies to tags only; your branches and files stay.)
    first, or rename the file, which Windows allows while it runs. In the
    environment's `Scripts` folder: `Rename-Item fornixdb-mcp.exe fornixdb-mcp.old.exe`
    (if pip then fails, rename it back).
-3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.24.1"`
+3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.25.0"`
 4. Restart your AI apps, and delete the renamed file.
 
 ## Semantic recall (on by default)

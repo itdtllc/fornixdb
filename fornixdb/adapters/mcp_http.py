@@ -127,9 +127,15 @@ class _CappedIO:
     """A text sink that keeps at most `cap` characters (a runaway command can't
     balloon the reply)."""
     def __init__(self, cap: int = 1 << 20):
-        self.cap, self.parts, self.n = cap, [], 0
+        self.cap, self.parts, self.n, self.total = cap, [], 0, 0
+
+    @property
+    def cut(self) -> bool:
+        """More was written than kept: the reply must say so, never pass as whole."""
+        return self.total > self.cap
 
     def write(self, s: str) -> int:
+        self.total += len(s)
         if self.n < self.cap:
             self.parts.append(s[:self.cap - self.n])
             self.n += min(len(s), self.cap - self.n)
@@ -1117,7 +1123,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                     try:
-                        rc = cli.main(full + lead + argv)
+                        # _main: the large-answer guard is the asking
+                        # computer's (its caller, its log), never the server's
+                        rc = cli._main(full + lead + argv)
                     except SystemExit as e:   # argparse: --help, bad arguments
                         rc = e.code if isinstance(e.code, int) else (0 if e.code is None else 2)
                     except Exception as e:     # already journaled by cli.main
@@ -1127,8 +1135,14 @@ class Handler(BaseHTTPRequestHandler):
                 cli.REMOTE_WRITER.reset(wtok)
                 cli.REMOTE_CWD.reset(ctok)
                 cli.REMOTE_SESSION.reset(stok)
+        if out.cut:     # a cut answer is not the answer: say so, never rc 0
+            rc = 3
+            print(f"fornixdb: the answer was {out.total:,} characters, past this server's "
+                  f"limit of {out.cap:,}, so it was cut and is not usable. Narrow the "
+                  "request (a later --since, a smaller --limit, --current for timeline) "
+                  "and ask again.", file=err)
         self._rec["rc"] = rc
-        self._json(200, {"rc": rc or 0, "stdout": out.getvalue(),
+        self._json(200, {"rc": rc or 0, "stdout": "" if out.cut else out.getvalue(),
                          "stderr": err.getvalue()})
 
     @staticmethod

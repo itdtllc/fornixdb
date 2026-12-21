@@ -190,6 +190,17 @@ class TestStoreRecall(unittest.TestCase):
         self.assertEqual([r["gist"] for r in rows],
                          ["event 2", "event 3", "event 4"])
 
+    def test_timeline_current_leaves_out_replaced_editions(self):
+        a = self.s.store("STATUS x: building", kind="episodic")
+        b = self.s.store("STATUS x: testing", kind="episodic")
+        c = self.s.store("STATUS y: waiting", kind="episodic")
+        self.s.supersede(a, b)
+        start = (datetime.now() - timedelta(days=1)).isoformat()
+        end = (datetime.now() + timedelta(days=1)).isoformat()
+        self.assertEqual(len(self.s.timeline(start, end)), 3)      # history kept
+        self.assertEqual([r["id"] for r in self.s.timeline(start, end, current=True)],
+                         [b, c])
+
     def test_supersede_keeps_history(self):
         a = self.s.store("We use approach X for caching")
         b = self.s.store("We switched to approach Y for caching")

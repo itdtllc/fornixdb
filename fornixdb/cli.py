@@ -7,6 +7,7 @@ gist-first and terse by design: recall costs context, detail is on request.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import sys
@@ -226,6 +227,51 @@ _SYNC_ON_READ = frozenset({"brief", "recall", "timeline", "show", "lineage", "ta
 
 
 def main(argv: list[str] | None = None) -> int:
+    """The command line. A read whose answer goes to an AI agent is held until
+    it is complete, then sent only if it fits the large-answer guard (see
+    answer_guard); anything else runs as it always has."""
+    for _name in ("stdout", "stderr"):          # pythonw: no console (see _main)
+        if getattr(sys, _name) is None:
+            setattr(sys, _name, open(os.devnull, "w", encoding="utf-8"))
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+    raw = sys.argv[1:] if argv is None else list(argv)
+    from . import answer_guard as ag
+    verb, rest = ag.split(raw)
+    if not ag.guarded(verb, rest):
+        return _main(raw)
+    kind, reason = ag.caller(), ag.reason_in(raw)
+    real = sys.stdout
+    held = io.StringIO() if kind == "agent" else ag.Counter(real)
+    sys.stdout = held
+    rc, exc = None, None
+    try:
+        rc = _main(raw)
+    except BaseException as e:                  # argparse exits, errors: after the check
+        exc = e
+    finally:
+        sys.stdout = real
+    chars = len(held.getvalue()) if kind == "agent" else held.n
+    refused = kind == "agent" and chars > ag.LIMIT and not reason
+    if kind == "agent" and not refused:
+        real.write(held.getvalue())
+        real.flush()
+    if chars > ag.LIMIT:
+        db = raw[raw.index("--db") + 1] if "--db" in raw[:-1] else os.environ.get("FORNIXDB_DB")
+        ag.record(db, where=f"cli {verb}", chars=chars, sent=not refused, caller_kind=kind,
+                  reason=reason, by=ag.who() if kind == "agent" else None)
+    if refused:
+        print(ag.refusal(chars, verb), file=sys.stderr)
+        return ag.EXIT
+    if exc is not None:
+        raise exc
+    return rc
+
+
+def _main(argv: list[str] | None = None) -> int:
     # pythonw (the hidden Windows timer) runs with no console: print() would
     # raise, so anything said goes nowhere instead
     for _name in ("stdout", "stderr"):
@@ -316,6 +362,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="only memories carrying this topic (repeatable: any of them)")
     tp.add_argument("--exclude-topic", action="append", default=[],
                     help="never memories carrying this topic (repeatable)")
+    tp.add_argument("--current", action="store_true",
+                    help="only memories no newer one replaced (the newest edition of "
+                         "each status note, not every edition)")
     tp.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS,
                     help=f"character budget for the output. "
                          f"Default {DEFAULT_MAX_CHARS}; 0 = unlimited")
@@ -326,6 +375,9 @@ def main(argv: list[str] | None = None) -> int:
                                         "(the error_log.jsonl beside the store)")
     erp.add_argument("--hours", type=float, default=24 * 7,
                      help="how far back to list (default: 168 = one week)")
+    erp.add_argument("--large-answers", action="store_true",
+                     help="list the answers over 50,000 characters instead: sent to "
+                          "agents with a reason, refused, or read by scripts")
 
     rm = sub.add_parser("remind", help='prospective memory: fornixdb remind '
                                        '"talk to Joe about his vacation plans" --when "tomorrow 9am"')
@@ -1083,6 +1135,13 @@ def main(argv: list[str] | None = None) -> int:
                     help="write ONE human-readable doc instead of a directory "
                          "(optional FILE path, else <out_dir>/FornixDB-export.md)")
 
+    from .answer_guard import READ_VERBS
+    for _verb in READ_VERBS:                    # the large-answer guard's reason
+        sp = sub.choices.get(_verb)
+        if sp is not None:
+            sp.add_argument("--large", metavar="WHY",
+                            help="send an answer over 50,000 characters to an AI agent "
+                                 "anyway, saying why (see `fornixdb errors --large-answers`)")
     args, rest = p.parse_known_args(argv)
     if args.cmd == "registry" and "--json" in rest:   # `registry show NAME --json`
         args.json = True
@@ -1523,7 +1582,8 @@ def _run_hosted(args, argv: list) -> int:
             print(f"--hosted: {path} has no server: `fornixdb sync set --to URL` first",
                   file=sys.stderr)
             return 2
-        argv = [a for a in _remote_argv(argv) if a != "--hosted"]
+        from .answer_guard import drop_large
+        argv = [a for a in drop_large(_remote_argv(argv)) if a != "--hosted"]
         out = rc.hook("/cli", {"argv": argv, "cwd": os.getcwd()}, timeout=60)
     except (rm.RemoteError, OSError, ValueError) as e:
         print(f"--hosted: {e}", file=sys.stderr)
@@ -2314,7 +2374,8 @@ def _run_remote(args, argv: list) -> int | None:
               file=sys.stderr)
     try:
         from .tasks import session_id
-        out = rc.hook("/cli", {"argv": _remote_argv(argv), "cwd": os.getcwd(),
+        from .answer_guard import drop_large
+        out = rc.hook("/cli", {"argv": drop_large(_remote_argv(argv)), "cwd": os.getcwd(),
                                "session_id": session_id()}, timeout=60)
     except rm.RemoteError as e:
         print(f"fornixdb: {rc.url} not reachable ({e}). Nothing was "
@@ -2470,6 +2531,20 @@ def _dispatch(p, args, store, stores) -> int:
                   f"`supersede {sug['id']} {mem_id}`; if related, "
                   f"`link {mem_id} {sug['id']}`", file=sys.stderr)
 
+    elif args.cmd == "errors" and args.large_answers:
+        from . import answer_guard as ag, errlog
+        log = errlog.path_for_store(store)
+        log = log.with_name(ag.LOG_NAME) if log else None
+        got = ag.recent(log, args.hours)
+        if args.json:
+            print(json.dumps(got, indent=2))
+        elif not got:
+            print(f"no answers over {ag.LIMIT:,} characters in the last {args.hours:g}h")
+        else:
+            for e in got:
+                print(ag.line(e))
+            print(f"({len(got)} in the last {args.hours:g}h — {log})")
+
     elif args.cmd == "errors":
         from . import errlog
         log = errlog.path_for_store(store)
@@ -2622,6 +2697,11 @@ def _dispatch(p, args, store, stores) -> int:
             err_line = errlog.summary_line(errlog.path_for_store(store))
             if err_line:
                 print(err_line)
+            from . import answer_guard as ag
+            _el = errlog.path_for_store(store)
+            big_line = ag.summary_line(_el.with_name(ag.LOG_NAME) if _el else None)
+            if big_line:
+                print(big_line)
             from .markdown_stale import brief_line
             stale_line = brief_line(store)
             if stale_line:
@@ -3186,7 +3266,8 @@ def _dispatch(p, args, store, stores) -> int:
             p.error("timeline needs a phrase ('last thursday') or --since/--until")
         rows = multi_timeline(stores, start, end, kind=args.kind,
                               project=args.project, limit=args.limit,
-                              topics=args.topic, exclude_topics=args.exclude_topic)
+                              topics=args.topic, exclude_topics=args.exclude_topic,
+                              current=args.current)
         _print_rows(rows, args.json, args.max_chars)
 
     elif args.cmd == "show":

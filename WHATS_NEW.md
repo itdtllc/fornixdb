@@ -3,6 +3,15 @@
 The short version, newest first. The latest is on the [main page](README.md#whats-new),
 and [CHANGELOG.md](CHANGELOG.md) has every change in detail.
 
+## 1.24.0: memory that points to the registry (December 2026)
+
+Ask your memory about a session, a program or a person your registry lists, and the answer now
+starts with a line saying the registry has its current state, and how to read it. Memories keep
+old names and old states; the registry keeps the current ones. For example, `fornixdb recall
+"who is the health monitor"` starts with `registry: this question names box-health; the
+registry has their current state: fornixdb registry show box-health`. 1.24.1 fixed three
+registry details found in a day of real use.
+
 ## 1.23.0: turn down a change you don't want (December 2026)
 
 When an AI or a connector proposes a change to a registry member you have already admitted, the

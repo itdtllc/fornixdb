@@ -23,6 +23,10 @@ os.environ["FORNIXDB_HOME"] = _home
 # never install a real launchd agent / scheduled task / crontab line from a test
 os.environ["FORNIXDB_TIMER"] = "off"
 os.environ["FORNIXDB_BACKGROUND_SYNC"] = "off"
+# the suite may itself run inside an AI agent (CLAUDECODE / AI_AGENT set): its
+# commands are a program reading answers, so the large-answer guard treats it
+# as a script; tests of the guard set FORNIXDB_CALLER=agent themselves
+os.environ["FORNIXDB_CALLER"] = "script"
 os.environ["FORNIXDB_SHARED_DB"] = os.path.join(_home, "fornix-shared.db")
 os.environ["FORNIXDB_REGISTRY"] = os.path.join(_home, "fornix-stores.json")
 # the registry's host adapter reads Claude Code's running-session files: never

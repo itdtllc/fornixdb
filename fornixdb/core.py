@@ -1691,9 +1691,11 @@ class MemoryStore:
         limit: int = 50,
         topics: list[str] | None = None,
         exclude_topics: list[str] | None = None,
+        current: bool = False,
     ) -> list[dict]:
         """Time-axis recall: what happened in [start, end), oldest first.
-        Includes superseded rows (they happened) — flagged by the caller.
+        Includes superseded rows (they happened) — flagged by the caller —
+        unless `current`: then only memories no newer one replaced.
         `topics` / `exclude_topics` filter as in recall."""
         where = ["((m.event_time >= ? AND m.event_time < ?) "
                  "OR (m.event_time_end IS NOT NULL AND m.event_time < ? AND m.event_time_end >= ?))"]
@@ -1708,6 +1710,8 @@ class MemoryStore:
         tw, tp = self._topic_clause(topics, exclude_topics)
         where += tw
         params += tp
+        if current:
+            where.append("m.superseded_by IS NULL")
         # When a window holds more than `limit` rows, keep the MOST RECENT ones
         # (a busy day must never drop what just happened — the freshly-recorded
         # diary entry is exactly what "what happened today" wants), but present

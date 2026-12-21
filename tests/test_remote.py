@@ -346,6 +346,25 @@ class TestRemoteCli(RemoteCase):
         self.assertEqual(out["rc"], 2)
         self.assertIn("usage", out["stderr"])
 
+    def test_an_answer_past_the_server_limit_is_an_error_not_cut_json(self):
+        from unittest import mock
+        from fornixdb.adapters import mcp_http
+        for n in range(6):
+            cli("store", "--gist", f"a long enough gist number {n} " + "x" * 80)
+        real = mcp_http._CappedIO.__init__
+        with mock.patch.object(mcp_http._CappedIO, "__init__",
+                               lambda self, cap=300: real(self, cap)):
+            out = rm.RemoteClient(self.base, self.tok).hook(
+                "/cli", {"argv": ["--json", "timeline", "today", "--max-chars", "0"]})
+        self.assertEqual(out["rc"], 3)
+        self.assertEqual(out["stdout"], "")
+        self.assertIn("past this server's limit", out["stderr"])
+        # within the limit nothing changes
+        out = rm.RemoteClient(self.base, self.tok).hook(
+            "/cli", {"argv": ["--json", "timeline", "today", "--max-chars", "0"]})
+        self.assertEqual(out["rc"], 0)
+        self.assertEqual(len(json.loads(out["stdout"])), 6)
+
     def test_unreachable_server_says_nothing_was_stored(self):
         rm.save_config("http://127.0.0.1:9", self.tok)
         rc, _, err = cli("store", "--gist", "offline thought")

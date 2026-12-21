@@ -9,6 +9,32 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.25.0] - 2026-12-21
+
+*Large answers need a reason.* An AI agent that asked for a long timeline got hundreds of
+kilobytes of old editions in one answer, and the same request on a server came back cut short as
+broken JSON. Answers to an agent now have a size limit that a stated reason can lift, timelines
+can leave out replaced editions, and a server answer too large to send says so.
+
+### Added
+- A guard on large answers to an AI agent. An answer longer than 50,000 characters
+  (about 12,500 tokens) is not sent to an agent; the agent gets a short refusal that says how
+  large the answer was and how to narrow it, and can run the command again with
+  `--large "why"` (on MCP, the `large` argument of `show_memory`) when it really needs it all.
+  Scripts are never stopped. The caller is told apart by `FORNIXDB_CALLER=agent|script` when
+  set, otherwise by `AI_AGENT` or `CLAUDECODE`, which agent hosts set. Every answer over the
+  limit, sent or refused, is noted (never its text): `fornixdb errors --large-answers` lists
+  them and `brief` says when there are any. A refused answer exits with code 3.
+- `timeline --current` leaves out superseded editions, so a timeline of notes that are
+  rewritten many times a day returns each one once instead of every edition.
+
+### Fixed
+- A command run on the hosted server (`--hosted`) whose output passed 1 MiB came back cut
+  short with exit code 0, so `--json` output arrived as broken JSON. It now comes back empty,
+  with exit code 3 and a message saying the answer was too large and how to narrow it.
+  The guard alone would not have stopped this case (the caller was a script); `--current`
+  and this fix are what keep a long timeline whole.
+
 ## [1.24.1] - 2026-12-20
 
 *Registry fixes from a day of real use.* Three things the owner and the sessions ran into while

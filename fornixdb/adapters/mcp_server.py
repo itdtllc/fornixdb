@@ -78,7 +78,8 @@ TOOLS = [
     {"name": "show_memory",
      "description": "Full detail of one memory (gist→detail; reinforces it).",
      "inputSchema": {"type": "object", "properties": {
-         "ref": {"type": "string", "description": "id, 'shared:id', or name."}},
+         "ref": {"type": "string", "description": "id, 'shared:id', or name."},
+         "large": {"type": "string"}},
          "required": ["ref"]}},
     {"name": "list_memories",
      "description": "Titles + one-line gists of standing knowledge "
@@ -1300,6 +1301,18 @@ class FornixMCP:
         applied = rc.recaption(self.store, self._captioner(model), limit=limit)
         return f"{len(applied)} caption(s) written."
 
+    def _guard(self, name: str, text, large) -> str | None:
+        """The large-answer guard (answer_guard): an MCP answer always goes to
+        a model. Returns the refusal, or None to send the answer."""
+        from .. import answer_guard as ag
+        chars = len(text) if isinstance(text, str) else 0
+        if chars <= ag.LIMIT:
+            return None
+        reason = " ".join(str(large).split())[:ag.MAX_REASON] if large else None
+        ag.record(self._db_path, where=f"mcp {name}", chars=chars, sent=bool(reason),
+                  caller_kind="agent", reason=reason, by=self.writer or "mcp client")
+        return None if reason else ag.refusal(chars, name, mcp=True)
+
     # ---------------------------------------------------------- protocol
 
     def handle(self, msg: dict) -> dict | None:
@@ -1332,8 +1345,14 @@ class FornixMCP:
             if name not in {t["name"] for t in TOOLS}:
                 return {"jsonrpc": "2.0", "id": mid, "error":
                         {"code": -32602, "message": f"unknown tool: {name}"}}
+            args = dict(args)
+            large = args.pop("large", None)     # the guard's, never the tool's
             try:
                 text = getattr(self, name)(**args)
+                refused = self._guard(name, text, large)
+                if refused:
+                    return reply({"content": [{"type": "text", "text": refused}],
+                                  "isError": True})
                 return reply({"content": [{"type": "text", "text": text}],
                               "isError": False})
             except FrozenStoreError as e:   # policy refusals are tool results

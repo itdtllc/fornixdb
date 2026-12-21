@@ -133,6 +133,14 @@ descriptions tight and the startup listing lean. The savings side of the
 ledger: one recall replaces the user re-explaining history or the AI
 re-reading files, and answers time questions nothing else can.
 
+**Large answers.** An answer over 50,000 characters is not sent to an AI agent: it gets a
+refusal saying how large the answer was and how to narrow it (a narrower query,
+`timeline --current`, a shorter time range), and can pass `--large "why"` (MCP: `large` on
+`show_memory`) when it truly needs the whole thing. Scripts are never stopped. FornixDB treats
+the caller as an agent when `AI_AGENT` or `CLAUDECODE` is set; a script or host can say which
+it is with `FORNIXDB_CALLER=script` or `FORNIXDB_CALLER=agent`. Every answer over the limit is
+noted without its text; `fornixdb errors --large-answers` lists them.
+
 ### System-prompt guidance that matters
 
 The tool schemas alone don't produce good behavior in small models. Put these

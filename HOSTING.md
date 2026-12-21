@@ -27,7 +27,7 @@ it yourself, on a machine you control. There is no FornixDB cloud.
 ## 1. Install on the server machine
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.24.1"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.25.0"
 ```
 
 Use the same Python version you use elsewhere. The core needs nothing beyond
