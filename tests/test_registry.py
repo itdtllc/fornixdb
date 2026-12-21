@@ -736,6 +736,65 @@ class RuleSourceTest(StepACase):
         self.assertEqual(items, {"ask before deleting": "suggested",
                                  "keep files local": "root", "never on battery": "root"})
 
+    def test_cli_admit_asks_about_the_waiting_change_lines_too(self):
+        self.member(rules=["keep files local"])
+        cap.confirm(self.conn, "tx", own=["keep files local"])
+        cap.set_fields(self.conn, "tx", by="agent",
+                       rules=["ask before deleting", "keep files local", "never on battery"])
+        tty = io.StringIO("")
+        tty.isatty = lambda: True
+        out = io.StringIO()
+        out.isatty = lambda: True
+        # asked about the two new lines only (the owner's line is not asked again)
+        answers = ["y", "n", "", "yes"]
+        with mock.patch("sys.stdin", tty), mock.patch("sys.stdout", out), \
+                mock.patch("builtins.input", side_effect=answers) as asked:
+            rc = cli_main(["--db", str(self.path), "--no-shared", "registry", "admit", "tx"])
+        self.assertEqual(rc, 0)
+        prompts = [c.args[0] for c in asked.call_args_list]
+        self.assertEqual(sum("Is this your own rule" in q for q in prompts), 2)
+        self.assertIn("ask before deleting", prompts[0])
+        self.assertIn("never on battery", prompts[1])
+        items = {i["text"]: i["as"] for i in cap.rule_items(cap.get(self.conn, "tx"))}
+        self.assertEqual(items, {"keep files local": "root", "ask before deleting": "root",
+                                 "never on battery": "suggested"})
+
+    def test_more_rule_lines_than_one_change_takes_is_refused_not_cut(self):
+        self.member()
+        lines = [f"rule line {n}" for n in range(cap.RULES_MAX + 1)]
+        with self.assertRaises(cap.RegistryError) as e:
+            cap.set_fields(self.conn, "tx", by="agent", rules=lines)
+        self.assertIn("Nothing was changed", str(e.exception))
+        self.assertEqual(cap.rule_items(cap.get(self.conn, "tx")), [])
+        cap.set_fields(self.conn, "tx", by="agent", rules=lines[:cap.RULES_MAX])
+        cap.set_fields(self.conn, "tx", by="agent", rules=lines[cap.RULES_MAX:])
+        self.assertEqual(len(cap.rule_items(cap.get(self.conn, "tx"))), cap.RULES_MAX + 1)
+
+    def test_cli_set_says_cut_when_the_change_waits(self):
+        self.member()
+        cap.confirm(self.conn, "tx")
+        err, out = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            # good_at applies at once (cut); the place waits for the owner
+            rc = cli_main(["--db", str(self.path), "--no-shared", "registry", "set", "tx",
+                           "--good-at", "g " * 400, "--place", "computer=elsewhere"])
+        self.assertEqual(rc, 0, err.getvalue())
+        said = out.getvalue() + err.getvalue()
+        self.assertIn("waits for the owner", said)
+        self.assertIn("cut to fit", said)
+
+    def test_show_prints_a_waiting_change_as_lines_not_json(self):
+        self.member()
+        cap.confirm(self.conn, "tx")
+        cap.set_fields(self.conn, "tx", by="agent", effect="shared",
+                       rules=["ask before deleting"], location=["computer=elsewhere"])
+        text = "\n".join(cap.show_lines(cap.get(self.conn, "tx")))
+        self.assertIn("PROPOSED CHANGE", text)
+        self.assertNotIn("{", text)
+        self.assertIn("effect: shared", text)
+        self.assertIn("suggested by agent: ask before deleting", text)
+        self.assertIn("location: elsewhere", text)
+
     def admit_all(self, answers, terminal=True):
         tty = io.StringIO("")
         tty.isatty = lambda: terminal

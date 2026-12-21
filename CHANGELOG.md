@@ -9,6 +9,25 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.24.1] - 2026-12-20
+
+*Registry fixes from a day of real use.* Three things the owner and the sessions ran into while
+admitting members on three computers: a limit line could be dropped without a word, a waiting
+change printed as raw JSON, and admission asked about only some of the rule lines.
+
+### Changed
+- The last line of `registry map` now says that `registry show` takes several names, so an
+  agent can look up a handful of members in one call instead of one at a time.
+
+### Fixed
+- `registry set` with more than six rule lines used to keep the first six and drop the rest
+  without a word. It now changes nothing and says to send the rest in a second `registry set`.
+  The "cut to fit" note also shows now when the change waits for the owner.
+- `registry show` and `registry admit` print a waiting change as readable lines, one per value,
+  instead of raw JSON.
+- `registry admit` now asks "Is this your own rule?" about the rule lines in the waiting change
+  too, not only the lines already in force, so the owner can make them rules in one go.
+
 ## [1.24.0] - 2026-12-20
 
 *Memory that points to the registry.* From a cold-start test on three computers:

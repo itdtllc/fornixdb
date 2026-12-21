@@ -1671,6 +1671,13 @@ def _registry_admit(cap, conn, name: str, send=None, fresh=None) -> int:
     seen = (p.get("pending") or {}).get("changes")
     print("\n".join(cap.show_lines(p)))
     items = [i for i in cap.rule_items(p) if i["as"] != "root"]
+    # the waiting change's lines go in with the yes: ask about them too
+    root = {i["text"].lower() for i in cap.rule_items(p) if i["as"] == "root"}
+    asked = {i["text"].lower() for i in items}
+    for i in cap.rule_items({"rules": (seen or {}).get("rules") or []}):
+        if i["text"].lower() not in root | asked:
+            items.append(i)
+            asked.add(i["text"].lower())
     own = []
     if items:
         print("\nOnly a line you say is your own becomes a rule. The others stay as they are.")
@@ -1940,8 +1947,9 @@ def _registry_cmd(args, store, stores) -> int:
             p, note = send({"op": "set", "name": name, "observed": args.observed,
                             "fields": _registry_fields(args)})
             said = f"changed {p['name']}"
-            if not p.get("pending_proposed"):
-                said += _cut_note(cap, _registry_fields(args), p)
+            # a waiting change is checked against what waits, not what is in force
+            said += _cut_note(cap, _registry_fields(args),
+                              {**p, **(p.get("pending_proposed") or {})})
             if p.get("pending_proposed"):
                 said += ("; its limits are confirmed, so the change to them waits "
                          "for the owner (`registry confirm " + p["name"] + "`)")
