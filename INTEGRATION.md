@@ -133,13 +133,22 @@ descriptions tight and the startup listing lean. The savings side of the
 ledger: one recall replaces the user re-explaining history or the AI
 re-reading files, and answers time questions nothing else can.
 
-**Large answers.** An answer over 50,000 characters is not sent to an AI agent: it gets a
-refusal saying how large the answer was and how to narrow it (a narrower query,
-`timeline --current`, a shorter time range), and can pass `--large "why"` (MCP: `large` on
-`show_memory`) when it truly needs the whole thing. Scripts are never stopped. FornixDB treats
-the caller as an agent when `AI_AGENT` or `CLAUDECODE` is set; a script or host can say which
-it is with `FORNIXDB_CALLER=script` or `FORNIXDB_CALLER=agent`. Every answer over the limit is
-noted without its text; `fornixdb errors --large-answers` lists them.
+**Large answers.** A read whose answer is over 50,000 characters is not sent to an AI agent:
+it gets a refusal saying how large the answer was and how to narrow it (a narrower query,
+`timeline --current`, a shorter time range), and can pass `--large "why"` (MCP: the `large`
+argument, which every tool takes) when it truly needs the whole thing. On the command line
+the reads are `recall`, `timeline`, `show`, `lineage`, `brief`, `topics`, `stats`, `projects`,
+`secrets-scan`, `errors`, and the reading forms of `task` and `registry`; over MCP, every tool
+that doesn't write. Anything else is never refused, only counted: an answer of any command
+over the limit is noted. Scripts are never stopped. FornixDB treats the caller as an agent
+when `AI_AGENT` or `CLAUDECODE` is set; a script or host can say which it is with
+`FORNIXDB_CALLER=script` or `FORNIXDB_CALLER=agent`. **A program started from an agent's
+shell inherits those variables,** so a monitor or background job an agent launches, that reads
+`--json` answers, should set `FORNIXDB_CALLER=script`; otherwise a large answer reaches it
+empty, with exit code 3 and the reason only on stderr. Every answer over the limit is noted
+without its text; `fornixdb errors --large-answers` lists them, and `brief` mentions them when
+one went to an agent. On the hosted server, an answer over 1,048,576 characters comes back
+empty with exit code 3 and a message, never cut short.
 
 ### System-prompt guidance that matters
 

@@ -9,6 +9,33 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.25.1] - 2026-12-21
+
+*Fixes from a review of the guard.* A careful read of 1.25.0's large-answer guard found that its
+note could land beside the wrong store, that answers to scripts crowded out the ones to an AI,
+and that the docs claimed more than the code did. Nothing was lost or cut; this makes the note
+worth reading.
+
+### Fixed
+- `--db=PATH` (with an equals sign) now notes a large answer beside that store, as
+  `--db PATH` did; before, the note went beside the default store, where `errors
+  --large-answers` on the real store never showed it.
+- `show` or `lineage` of a memory found only on the server, whose answer is too large to send,
+  now says so (exit code 3) instead of "no memory ... not on the server either".
+- Answers to scripts no longer crowd out the ones that matter: when the log of large answers
+  is trimmed, the oldest answers to scripts go first, and `brief` mentions the log only when an
+  answer went to an agent. A script that reads large answers every few minutes put the line in
+  every brief.
+- An MCP tool that writes (`remember_many`, `startup_context` and the others) is never refused
+  for a large answer, so a refusal can't hide what the call already did; the answer is noted.
+
+### Changed
+- Every command's answer is now counted, not only the reads': one over 50,000 characters is
+  noted as sent (never refused), so `errors --large-answers` shows what else grows large.
+  Long-running commands (`serve`, `server`, `watch`, `feel`) are not counted.
+- INTEGRATION.md lists the commands that can be refused, says that `large` works on every MCP
+  tool, and that a program started from an agent's shell should set `FORNIXDB_CALLER=script`.
+
 ## [1.25.0] - 2026-12-21
 
 *Large answers need a reason.* An AI agent that asked for a long timeline got hundreds of

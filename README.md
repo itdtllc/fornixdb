@@ -10,9 +10,9 @@
 
 **No surprise floods of text into your AI (1.25.0).** An answer from your memory that would fill an AI's context, longer than 50,000 characters, is no longer sent to the AI without a reason. The AI gets a short note saying how large the answer was and how to narrow it, and can ask again with a reason when it really needs it all; every such answer is noted for you to see. Scripts are never stopped. `timeline --current` shows each rewritten note once instead of every edition, and an answer from a server too large to send whole now says so instead of arriving cut short.
 
-*For example:* an agent asks for two weeks of status notes that are rewritten many times a day. Before, it got 800 KB of old editions; now it is told the answer is too large, runs `fornixdb timeline "last two weeks" --current`, and gets one line per note.
+*For example:* an agent asks for two weeks of status notes, as JSON, that are rewritten many times a day. Before, it got 800 KB of old editions; now it is told the answer is too large, runs `fornixdb --json timeline "last two weeks" --current`, and gets one line per note.
 
-Already on 1.19.0 or later? `fornixdb upgrade 1.25.0` gets this version. Update your server too: the guard on server answers runs there. [How to upgrade](#upgrading).
+Already on 1.19.0 or later? `fornixdb upgrade 1.25.1` gets this version, with fixes from a review of the guard: the note of large answers lands beside the right store and keeps the ones that went to an AI, and `brief` mentions it only when an AI was involved. Update your server too: the guard on server answers runs there. [How to upgrade](#upgrading).
 
 **[Earlier what's new](WHATS_NEW.md)** · [every change, in detail](CHANGELOG.md)
 
@@ -78,7 +78,7 @@ active development branch and can change through the day; for a stable checkout,
 install a tagged release instead:
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.25.0"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.25.1"
 ```
 
 Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
@@ -118,7 +118,7 @@ replaced that day. It applies to tags only; your branches and files stay.)
    first, or rename the file, which Windows allows while it runs. In the
    environment's `Scripts` folder: `Rename-Item fornixdb-mcp.exe fornixdb-mcp.old.exe`
    (if pip then fails, rename it back).
-3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.25.0"`
+3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.25.1"`
 4. Restart your AI apps, and delete the renamed file.
 
 ## Semantic recall (on by default)

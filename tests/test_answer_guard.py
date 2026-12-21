@@ -167,5 +167,84 @@ class McpTest(GuardCase):
         self.assertEqual(have, ["show_memory"])
 
 
+class FixesAfterReviewTest(GuardCase):
+    """1.25.1: the review of the guard (G1-G4)."""
+
+    def test_db_equals_path_logs_beside_that_store(self):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"FORNIXDB_CALLER": "agent"}), \
+                redirect_stdout(out), redirect_stderr(err):
+            rc = cli_main([f"--db={self.db}", "--no-shared", "show", str(self.big)])
+        self.assertEqual(rc, ag.EXIT)
+        [e] = self.logged()
+        self.assertEqual(e["where"], "cli show")
+        self.assertEqual(ag.db_in(["--db=a.db", "x"]), "a.db")
+        self.assertEqual(ag.db_in(["--db", "b.db", "x"]), "b.db")
+        self.assertIsNone(ag.db_in(["x", "--db"]))
+
+    def test_scripts_alone_put_no_line_in_brief(self):
+        self.run_cli("show", str(self.big), caller="script")
+        _, out, _ = self.run_cli("brief", caller="script")
+        self.assertNotIn("over 50,000 characters", out)
+        _, out, _ = self.run_cli("errors", "--large-answers", caller="script")
+        self.assertIn("cli show", out)
+
+    def test_trimming_keeps_answers_to_agents(self):
+        agent = {"ts": "2026-12-21T08:00:00", "where": "cli show", "caller": "agent",
+                 "chars": 60000, "sent": False}
+        script = {"ts": "2026-12-21T09:00:00", "where": "cli timeline", "caller": "script",
+                  "chars": 60000, "sent": True, "by": "s" * 150}
+        with open(self.log, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(agent) + "\n")
+            for _ in range(ag.MAX_BYTES // 200 + 50):
+                fh.write(json.dumps(script) + "\n")
+        ag.record(self.db, where="cli recall", chars=60000, sent=True, caller_kind="script")
+        lines = [json.loads(x) for x in self.log.read_text().splitlines()]
+        self.assertLess(self.log.stat().st_size, ag.MAX_BYTES)
+        self.assertEqual(lines[0]["caller"], "agent")       # the oldest agent record stayed
+        self.assertEqual(lines[-1]["where"], "cli recall")
+
+    def test_other_commands_are_counted_never_refused(self):
+        def loud(argv):
+            print(BIG)
+            return 0
+        with mock.patch("fornixdb.cli._main", side_effect=loud):
+            rc, out, _ = self.run_cli("dream")
+        self.assertEqual(rc, 0)
+        self.assertIn(BIG, out)
+        [e] = self.logged()
+        self.assertEqual((e["where"], e["caller"], e["sent"]), ("cli dream", "agent", True))
+        self.assertTrue(ag.counted("dream"))
+        self.assertFalse(ag.counted("serve"))
+
+    def test_a_server_answer_too_large_is_not_called_missing(self):
+        got = {"url": "https://example.test", "rc": 3, "stdout": "",
+               "stderr": "fornixdb: the answer is too large to send\n"}
+        with mock.patch("fornixdb.sync.hosted_read", return_value=got):
+            rc, out, err = self.run_cli("show", "99999", caller="script")
+        self.assertEqual(rc, 3)
+        self.assertIn("too large", err)
+        self.assertNotIn("no memory", err)
+
+    def test_counter_passes_the_stream_through(self):
+        real = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        c = ag.Counter(real)
+        self.assertEqual(c.encoding, "utf-8")
+        self.assertTrue(c.writable())
+        c.write("abc")
+        self.assertEqual(c.n, 3)
+
+
+class McpWritesTest(GuardCase):
+    def test_a_tool_that_writes_is_never_refused(self):
+        m = FornixMCP(db_path=self.db, shared=False)
+        try:
+            self.assertIsNone(m._guard("remember", BIG, None))
+            self.assertIsNotNone(m._guard("recall_memory", BIG, None))
+        finally:
+            m.store.close()
+        self.assertEqual([e["sent"] for e in self.logged()], [True, False])
+
+
 if __name__ == "__main__":
     unittest.main()

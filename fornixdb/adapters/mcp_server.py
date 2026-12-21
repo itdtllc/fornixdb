@@ -1309,9 +1309,10 @@ class FornixMCP:
         if chars <= ag.LIMIT:
             return None
         reason = " ".join(str(large).split())[:ag.MAX_REASON] if large else None
-        ag.record(self._db_path, where=f"mcp {name}", chars=chars, sent=bool(reason),
+        send = bool(reason) or name in ag.MCP_WRITES   # a write already happened: say so
+        ag.record(self._db_path, where=f"mcp {name}", chars=chars, sent=send,
                   caller_kind="agent", reason=reason, by=self.writer or "mcp client")
-        return None if reason else ag.refusal(chars, name, mcp=True)
+        return None if send else ag.refusal(chars, name, mcp=True)
 
     # ---------------------------------------------------------- protocol
 

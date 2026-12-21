@@ -241,11 +241,13 @@ def main(argv: list[str] | None = None) -> int:
     raw = sys.argv[1:] if argv is None else list(argv)
     from . import answer_guard as ag
     verb, rest = ag.split(raw)
-    if not ag.guarded(verb, rest):
+    guard = ag.guarded(verb, rest)
+    if not guard and not ag.counted(verb):
         return _main(raw)
     kind, reason = ag.caller(), ag.reason_in(raw)
+    hold = guard and kind == "agent"            # other answers are counted, never held
     real = sys.stdout
-    held = io.StringIO() if kind == "agent" else ag.Counter(real)
+    held = io.StringIO() if hold else ag.Counter(real)
     sys.stdout = held
     rc, exc = None, None
     try:
@@ -254,13 +256,13 @@ def main(argv: list[str] | None = None) -> int:
         exc = e
     finally:
         sys.stdout = real
-    chars = len(held.getvalue()) if kind == "agent" else held.n
-    refused = kind == "agent" and chars > ag.LIMIT and not reason
-    if kind == "agent" and not refused:
+    chars = len(held.getvalue()) if hold else held.n
+    refused = hold and chars > ag.LIMIT and not reason
+    if hold and not refused:
         real.write(held.getvalue())
         real.flush()
     if chars > ag.LIMIT:
-        db = raw[raw.index("--db") + 1] if "--db" in raw[:-1] else os.environ.get("FORNIXDB_DB")
+        db = ag.db_in(raw) or os.environ.get("FORNIXDB_DB")
         ag.record(db, where=f"cli {verb}", chars=chars, sent=not refused, caller_kind=kind,
                   reason=reason, by=ag.who() if kind == "agent" else None)
     if refused:
@@ -1538,6 +1540,9 @@ def _miss(target, stores, args, verb: str, extra: list) -> int:
         print(f"  (asked {got['url']} too, but it didn't answer: {got['error']})",
               file=sys.stderr)
         return 1
+    if got["rc"] == 3 and got.get("stderr", "").strip():
+        sys.stderr.write(got["stderr"])        # too large to send, not missing
+        return 3
     if got["rc"] or not got["stdout"].strip():
         print(f"no memory: {args.ref} (not in this store, and not on "
               f"{got['url']} either)", file=sys.stderr)

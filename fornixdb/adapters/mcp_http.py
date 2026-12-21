@@ -1128,7 +1128,7 @@ class Handler(BaseHTTPRequestHandler):
                         rc = cli._main(full + lead + argv)
                     except SystemExit as e:   # argparse: --help, bad arguments
                         rc = e.code if isinstance(e.code, int) else (0 if e.code is None else 2)
-                    except Exception as e:     # already journaled by cli.main
+                    except Exception as e:     # already journaled by cli._main
                         print(f"error: {type(e).__name__}: {e}", file=sys.stderr)
                         rc = 1
             finally:
