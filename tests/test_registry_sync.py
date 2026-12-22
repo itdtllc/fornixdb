@@ -980,3 +980,294 @@ class TestCanBeStarted(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLoop2Sync(RegCase):
+    """Running and stopping, seen from every computer (loop 2)."""
+
+    def setUp(self):
+        super().setUp()
+        self.add(self.lap, "tx", comp="laptop", kind="session", run="always",
+                 start_how="tx --serve")
+        self.add(self.lap, "px", comp="laptop", folder="/work/px", kind="session",
+                 run="on-demand", start_how="px --serve")
+        for n in ("tx", "px"):
+            self.ch(self.lap, {"op": "admit", "name": n}, by="owner")
+        self.fresh(self.desk)
+
+    def web(self, c, by="web"):
+        return rs.server_change(self.server_conn(), c, by=by, computer=None,
+                                op_id=uuid.uuid4().hex, login="login-1")
+
+    def uses(self, conn):
+        return [(r["by"], r["ended"] is None) for r in conn.execute(
+            "SELECT * FROM reg_use ORDER BY id")]
+
+    def test_a_use_and_a_release_reach_every_computer(self):
+        p, note = self.ch(self.desk, {"op": "use", "name": "px", "why": "sort a batch"},
+                          by="report session")
+        self.assertIsNone(note)
+        self.assertEqual(self.uses(self.server_conn()), [("report session [desktop]", True)])
+        self.fresh(self.lap)
+        self.assertEqual(self.uses(self.lap.conn), [("report session [desktop]", True)])
+        from fornixdb import registry_run as rr
+        res = rr.wanted(self.lap.conn, "laptop")
+        self.assertEqual([i["name"] for i in res["start"]], ["px", "tx"])
+        res, note = self.ch(self.desk, {"op": "release", "name": "px"}, by="report session")
+        self.assertIsNone(note)
+        self.assertEqual(self.uses(self.server_conn()), [("report session [desktop]", False)])
+
+    def test_a_use_made_offline_survives_the_next_fetch(self):
+        with self.offline():
+            _, note = self.ch(self.desk, {"op": "use", "name": "px"}, by="r")
+        self.assertIn("kept on this computer", note)
+        self.assertEqual(len(self.uses(self.desk.conn)), 1)
+        self.fresh(self.desk)
+        self.assertEqual(self.uses(self.server_conn()), [("r [desktop]", True)])
+        self.assertEqual(len(self.uses(self.desk.conn)), 1)
+
+    def test_a_stop_reaches_every_computer_and_the_owner_lifts_it(self):
+        self.ch(self.desk, {"op": "hold", "name": "tx", "why": "moving its folder"}, by="owner")
+        self.fresh(self.lap)
+        p = cap.get(self.lap.conn, "tx")
+        self.assertEqual((p["held_why"], p["held_by"]), ("moving its folder", "owner [desktop]"))
+        from fornixdb import registry_run as rr
+        self.assertEqual([i["name"] for i in rr.wanted(self.lap.conn, "laptop")["leave_down"]],
+                         ["tx"])
+        self.ch(self.desk, {"op": "lift", "name": "tx"}, by="owner")
+        p = cap.get(self.server_conn(), "tx")
+        self.assertEqual((p["held_at"], p["lifts"]), (None, 1))
+        ev = self.server_conn().execute("SELECT by FROM reg_event WHERE what = 'lifted'"
+                                        ).fetchone()
+        self.assertEqual(ev[0], "owner, on desktop")
+
+    def test_a_stop_that_waited_never_overrides_a_newer_change(self):
+        self.ch(self.lap, {"op": "hold", "name": "tx", "why": "now"}, by="owner")
+        with self.assertRaises(rs.Refused):
+            rs.server_change(self.server_conn(), {"op": "lift", "name": "tx"}, by="owner",
+                             computer="desktop", op_id=uuid.uuid4().hex, age=3600)
+        self.assertIsNotNone(cap.get(self.server_conn(), "tx")["held_at"])
+
+    def test_a_hosted_login_may_ask_and_release_but_not_stop_or_lift(self):
+        out = self.web({"op": "use", "name": "px", "by_uid": cap.get(
+            self.server_conn(), "tx")["uid"], "why": "need photos"})
+        self.assertEqual(out["said"], "done")
+        u = self.server_conn().execute("SELECT by, by_uid FROM reg_use").fetchone()
+        self.assertEqual(tuple(u), ("web", None))          # a login claims no member
+        self.web({"op": "release", "name": "px"})
+        for op in ("hold", "lift"):
+            with self.assertRaises(rs.Refused) as e:
+                self.web({"op": op, "name": "tx"})
+            self.assertEqual(e.exception.status, 403)
+
+    def test_no_ip_address_in_a_reason(self):
+        with self.assertRaises(rs.Refused):
+            self.web({"op": "use", "name": "px", "why": "it is on 192.168.1.20"})
+
+    def start_and_report(self, alive_for):
+        from fornixdb import registry_run as rr
+        rr.starting(self.lap.conn, "tx", by="keeper", here="laptop")
+        cap.beat(self.lap.conn, {"computer": "laptop", "folder": "/work/tx"}, "s1")
+        st = cap.get(self.lap.conn, "tx")["state"]
+        cap.end(self.lap.conn, "s1", now=st["started_at"] + alive_for)
+        self.fresh(self.lap)
+        self.fresh(self.desk)
+
+    def test_runs_travel_in_the_state_report_and_give_up_reads_the_same_everywhere(self):
+        from fornixdb import registry_run as rr
+        self.start_and_report(60)
+        rows = self.server_conn().execute("SELECT computer, what, by FROM reg_remote_run"
+                                          ).fetchall()
+        self.assertEqual([tuple(r) for r in rows], [("laptop", "starting", "keeper")])
+        for conn, here in ((self.lap.conn, "laptop"), (self.desk.conn, "desktop"),
+                           (self.server_conn(), cap.HOSTED)):
+            v = rr.View(conn, here)
+            self.assertEqual(rr.status(v, v.by_name["tx"])["kind"], "gave-up", here)
+        # the owner's list on another computer says so too
+        self.assertTrue(any(x.startswith("tx on laptop gave up")
+                            for x in rr.owner_lines(rr.View(self.desk.conn, "desktop"))))
+
+    def test_a_run_about_another_computers_member_is_a_conflict(self):
+        uid = cap.get(self.server_conn(), "tx")["uid"]
+        rs.server_change(self.server_conn(), {"op": "state", "computer": "desktop",
+                                              "rows": [], "runs": [
+                                                  {"uid": uid, "what": "starting", "by": "x",
+                                                   "at": time.time()}]},
+                         by="s", computer="desktop", op_id=uuid.uuid4().hex)
+        self.assertEqual(self.server_conn().execute(
+            "SELECT COUNT(*) FROM reg_remote_run").fetchone()[0], 0)
+        self.assertEqual([r[0] for r in self.server_conn().execute(
+            "SELECT kind FROM reg_conflict")], ["state"])
+
+    def test_an_older_client_report_keeps_the_runs(self):
+        self.start_and_report(3600)
+        uid = cap.get(self.server_conn(), "tx")["uid"]
+        rs.server_change(self.server_conn(), {"op": "state", "computer": "laptop",
+                                              "rows": []},
+                         by="s", computer="laptop", op_id=uuid.uuid4().hex)
+        n = self.server_conn().execute("SELECT COUNT(*) FROM reg_remote_run WHERE uid = ?",
+                                       (uid,)).fetchone()[0]
+        self.assertEqual(n, 1)
+
+    def test_an_older_servers_snapshot_still_reads(self):
+        snap = rs.snapshot(self.server_conn())
+        snap.pop("remote_runs")
+        snap["tables"].pop("reg_use")
+        for t in snap["tables"].values():         # and no loop 2 columns
+            if "keeper" in t["cols"]:
+                drop = [i for i, c in enumerate(t["cols"])
+                        if c in ("keeper", "held_by", "held_at", "held_why", "lifts")]
+                t["cols"] = [c for i, c in enumerate(t["cols"]) if i not in drop]
+                t["rows"] = [[v for i, v in enumerate(r) if i not in drop] for r in t["rows"]]
+        rs.replace_mirror(self.desk.conn, snap, "desktop")
+        p = cap.get(self.desk.conn, "tx")
+        self.assertEqual((p["keeper"], p["lifts"]), (0, 0))
+
+    def test_wanted_for_another_computer(self):
+        from fornixdb import registry_run as rr
+        cap.beat(self.lap.conn, {"computer": "laptop", "folder": "/elsewhere"}, "s0")
+        self.fresh(self.lap)
+        self.fresh(self.desk)
+        res = rr.wanted(self.desk.conn, "desktop", "laptop")
+        self.assertEqual([i["name"] for i in res["start"]], ["tx"])
+
+    def test_a_use_never_makes_a_waited_stop_too_old(self):
+        srv = self.server_conn()
+        with srv:                           # listed and admitted an hour ago
+            srv.execute("UPDATE reg_made SET made_at = made_at - 3600")
+        self.web({"op": "use", "name": "tx", "why": "x"})
+        self.web({"op": "record", "name": "tx", "outcome": "done", "request": "a job"})
+        rs.server_change(self.server_conn(), {"op": "hold", "name": "tx", "why": "moving"},
+                         by="owner", computer="desktop", op_id=uuid.uuid4().hex, age=600)
+        self.assertEqual(cap.get(self.server_conn(), "tx")["held_why"], "moving")
+
+    def test_a_reported_row_loses_an_ip_address_or_a_credential_not_its_place(self):
+        uid = cap.get(self.server_conn(), "tx")["uid"]
+        key = "sk-ant-" + "api03-" + "A1b2C3d4" * 6     # a made-up credential
+        now = time.time()
+        rs.server_change(self.server_conn(), {
+            "op": "state", "computer": "laptop", "rows": [], "runs": [
+                {"uid": uid, "what": "starting", "by": "keeper 10.0.0.7", "at": now - 9,
+                 "for_whom": "always"},
+                {"uid": uid, "what": "not-now", "by": "keeper", "at": now,
+                 "why": "busy, see 192.168.1.20"},
+                {"uid": uid, "what": "not-now", "by": "keeper", "at": now, "why": key}]},
+            by="s", computer="laptop", op_id=uuid.uuid4().hex)
+        rows = [tuple(r) for r in self.server_conn().execute(
+            "SELECT what, by, for_whom, why FROM reg_remote_run ORDER BY id")]
+        self.assertEqual(rows, [("starting", None, "always", None),
+                                ("not-now", "keeper", None, None),
+                                ("not-now", "keeper", None, None)])
+
+    def test_a_hosted_logins_request_reads_as_one_on_the_keepers_computer(self):
+        from fornixdb import registry_run as rr
+        self.web({"op": "use", "name": "px", "why": "need photos"}, by="my chat")
+        # a computer's own change can't claim it, nor a login drop it
+        self.ch(self.desk, {"op": "use", "name": "px", "hosted": True}, by="r")
+        self.fresh(self.lap)
+        got = [i for i in rr.wanted(self.lap.conn, "laptop")["start"] if i["name"] == "px"]
+        self.assertIn("my chat (a hosted login), r [desktop]", got[0]["clause"])
+        self.assertIn('"need photos"', got[0]["clause"])
+
+    def test_a_logins_release_leaves_a_computers_use_of_the_same_name(self):
+        self.ch(self.desk, {"op": "use", "name": "px"}, by="web")
+        self.web({"op": "use", "name": "px"})
+        self.assertTrue(self.web({"op": "release", "name": "px"})["ended"])
+        self.assertEqual(self.uses(self.server_conn()), [("web [desktop]", True), ("web", False)])
+        self.assertFalse(self.web({"op": "release", "name": "px"})["ended"])
+
+    def test_a_release_on_a_copy_leaves_another_computers_use(self):
+        for st in (self.desk, self.lap):
+            self.ch(st, {"op": "use", "name": "px"}, by="r")
+        self.fresh(self.lap)
+        with self.offline():
+            self.ch(self.lap, {"op": "release", "name": "px"}, by="r")
+        self.assertEqual(self.uses(self.lap.conn), [("r [desktop]", True), ("r [laptop]", False)])
+
+    def test_a_second_stop_elsewhere_shows_the_first(self):
+        self.ch(self.lap, {"op": "hold", "name": "tx", "why": "moving"}, by="owner")
+        p, note = self.ch(self.desk, {"op": "hold", "name": "tx", "why": "mine"}, by="agent")
+        self.assertIsNone(note)
+        self.assertTrue(p["already"])
+        self.assertEqual((p["held_by"], p["held_why"]), ("owner [laptop]", "moving"))
+        self.assertEqual(cap.get(self.desk.conn, "tx")["held_why"], "moving")
+
+    def test_times_are_moved_to_this_computers_clock(self):
+        self.ch(self.lap, {"op": "use", "name": "px"}, by="r")
+        self.ch(self.lap, {"op": "hold", "name": "tx"}, by="owner")
+        self.start_and_report_px()
+        snap = rs.snapshot(self.server_conn())
+        before = {k: self.desk_time(k, snap) for k in ("use", "held", "run")}
+        snap["now"] -= 300                  # the server's clock is five minutes behind
+        after = {k: self.desk_time(k, snap) for k in ("use", "held", "run")}
+        for k in before:
+            self.assertAlmostEqual(after[k] - before[k], 300, delta=5, msg=k)
+
+    def start_and_report_px(self):
+        from fornixdb import registry_run as rr
+        rr.starting(self.lap.conn, "px", by="keeper", here="laptop")
+        self.fresh(self.lap)
+
+    def desk_time(self, what, snap):
+        rs.replace_mirror(self.desk.conn, snap, "desktop")
+        return self.desk.conn.execute({
+            "use": "SELECT renewed FROM reg_use", "run": "SELECT at FROM reg_remote_run",
+            "held": "SELECT held_at FROM reg_provider WHERE name = 'tx'"}[what]).fetchone()[0]
+
+    def test_a_logins_start_line_or_keeper_waits_for_the_owner(self):
+        for f in ({"start_how": "other"}, {"keeper": "yes"}, {"run": "always"}):
+            self.assertTrue(self.web({"op": "set", "name": "px", "fields": f}).get("pending"))
+        p = cap.get(self.server_conn(), "px")
+        self.assertEqual((p["start_how"], p["keeper"], p["run"]), ("px --serve", 0, "on-demand"))
+
+    def test_a_member_that_arrives_as_a_proposal_keeps_nothing(self):
+        # a second computer moves up with its own keeper
+        srv = self.server_conn()
+        with srv:
+            srv.execute("INSERT INTO reg_moved(computer, at) VALUES ('laptop', 1.0)")
+        tables = {t: rs._rows(self.lap.conn, t) for t in rs.MIRRORED}
+        t = tables["reg_provider"]
+        i = {c: n for n, c in enumerate(t["cols"])}
+        row = list(t["rows"][0])
+        for k, v in (("name", "far"), ("uid", "c" * 32), ("super", "far"), ("keeper", 1),
+                     ("lifts", 4), ("held_at", 5.0), ("held_by", "x"), ("status", "confirmed"),
+                     ("location", '[{"kind": "computer", "value": "desktop"}]')):
+            row[i[k]] = v
+        t["rows"] = [row]
+        rs.server_change(self.server_conn(), {"op": "adopt", "computer": "desktop",
+                                              "tables": tables},
+                         by="s", computer="desktop", op_id=uuid.uuid4().hex)
+        p = cap.get(self.server_conn(), "far")
+        self.assertEqual((p["status"], p["keeper"], p["lifts"], p["held_at"], p["held_by"]),
+                         ("proposed", 0, 0, None, None))
+
+    def test_the_owner_lifts_on_a_terminal_through_the_server(self):
+        import io
+        from fornixdb.cli import main as cli_main
+        self.ch(self.desk, {"op": "hold", "name": "tx", "why": "moving"}, by="agent")
+        self.fresh(self.lap)
+        out, stdin = io.StringIO(), io.StringIO("")
+        stdin.isatty = out.isatty = lambda: True
+        with mock.patch("sys.stdin", stdin), mock.patch("sys.stdout", out), \
+                mock.patch("builtins.input", return_value="yes"):
+            rc = cli_main(["--db", str(self.lap._db_path), "--no-shared", "registry", "start",
+                           "tx"])
+        self.assertEqual(rc, 0, out.getvalue())
+        srv = self.server_conn()
+        self.assertEqual((cap.get(srv, "tx")["held_at"], cap.get(srv, "tx")["lifts"]), (None, 1))
+        self.assertEqual(srv.execute("SELECT by FROM reg_event WHERE what = 'lifted'"
+                                     ).fetchone()[0], "owner, on laptop")
+        self.assertEqual(self.uses(srv), [("owner [laptop]", True)])
+
+    def test_mcp_learns_of_a_stop_made_elsewhere_before_it_starts(self):
+        from fornixdb.adapters.mcp_server import FornixMCP
+        self.fresh(self.lap)
+        self.ch(self.desk, {"op": "hold", "name": "tx", "why": "moving"}, by="owner")
+        m = FornixMCP(db_path=self.lap._db_path, shared=False)
+        try:                        # closed before tearDown deletes the folder (Windows)
+            with mock.patch.object(rs, "FRESH", -1):
+                said = m.update_provider("tx", "starting")
+        finally:
+            m.store.close()
+        self.assertIn("stopped on purpose by owner", said)
+        self.assertEqual(self.lap.conn.execute("SELECT COUNT(*) FROM reg_run").fetchone()[0], 0)

@@ -3,6 +3,16 @@
 The short version, newest first. The latest is on the [main page](README.md#whats-new),
 and [CHANGELOG.md](CHANGELOG.md) has every change in detail.
 
+## 1.25.0: no surprise floods of text into your AI (December 2026)
+
+An answer from your memory that would fill an AI's context, longer than 50,000 characters, is
+no longer sent to the AI without a reason. The AI gets a short note saying how large the answer
+was and how to narrow it, and can ask again with a reason when it really needs it all; every
+such answer is noted for you to see. Scripts are never stopped. For example, an agent asking
+for two weeks of status notes rewritten many times a day is told the answer is too large, runs
+`fornixdb --json timeline "last two weeks" --current`, and gets one line per note. 1.25.1 fixed
+where the note lands and when `brief` mentions it.
+
 ## 1.24.0: memory that points to the registry (December 2026)
 
 Ask your memory about a session, a program or a person your registry lists, and the answer now

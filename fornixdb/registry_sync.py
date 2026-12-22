@@ -51,13 +51,14 @@ AGE_SLACK = 5                  # seconds: ages are measured, so closer than this
 
 # the member tables the server's copy replaces, parents first
 MIRRORED = ("reg_super", "reg_capability", "reg_provider", "reg_alias", "reg_offer",
-            "reg_address", "reg_record", "reg_pending")
+            "reg_address", "reg_record", "reg_pending", "reg_use")
 
 OPS = ("add", "set", "address", "seen", "record", "admit", "admit_all", "retire",
-       "rename", "capability", "state", "adopt", "settle", "decline")
+       "rename", "capability", "state", "adopt", "settle", "decline",
+       "use", "release", "hold", "lift")
 # only a computer's own token: not an assistant's, not a connector login
 COMPUTER_ONLY = frozenset({"admit", "admit_all", "retire", "rename", "address", "state",
-                           "adopt", "settle", "capability", "decline"})
+                           "adopt", "settle", "capability", "decline", "hold", "lift"})
 
 _SHARED_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS reg_remote_state (
@@ -70,6 +71,19 @@ _SHARED_SCHEMA = (
         checked_at  REAL,
         ended_at    REAL,
         PRIMARY KEY (computer, uid)
+    )""",
+    # loop 2: who said "starting" or "not now" on another computer, as that
+    # computer reported it (its own record is reg_run)
+    """CREATE TABLE IF NOT EXISTS reg_remote_run (
+        id       INTEGER PRIMARY KEY,
+        computer TEXT NOT NULL,
+        uid      TEXT NOT NULL,
+        what     TEXT NOT NULL,
+        by       TEXT,
+        for_whom TEXT,
+        why      TEXT,
+        at       REAL NOT NULL,
+        lifts    INTEGER NOT NULL DEFAULT 0
     )""",
     """CREATE TABLE IF NOT EXISTS reg_computer (
         computer    TEXT PRIMARY KEY,
@@ -271,10 +285,12 @@ def settle(conn, ids=None) -> int:
                             f"({', '.join('?' * len(ids))})", ids).rowcount if ids else 0
 
 
-def dispatch(conn, c: dict, by: str | None, *, hold: bool = False) -> dict:
+def dispatch(conn, c: dict, by: str | None, *, hold: bool = False,
+             here: str | None = None) -> dict:
     """Apply one change with capability.py's own functions. The same code runs
     on a computer's mirror and on the server; the checks of who may do what
-    are the server's (server_change)."""
+    are the server's (server_change). `here`: the computer this runs on, None
+    on the server."""
     op = c.get("op")
     name = c.get("name")
     f = dict(c.get("fields") or {})
@@ -316,6 +332,17 @@ def dispatch(conn, c: dict, by: str | None, *, hold: bool = False) -> dict:
     if op == "settle":
         n = settle(conn, c.get("ids"))
         return {"settled": n}
+    if op in ("hold", "lift", "use", "release"):
+        from . import registry_run as rr
+        if op == "hold":
+            return rr.hold(conn, name, by=by, why=c.get("why"))
+        if op == "lift":
+            return rr.lift(conn, name, by=by)
+        if op == "use":
+            return rr.use(conn, name, by=by or "unknown", by_uid=c.get("by_uid"),
+                          why=c.get("why"), hosted=bool(c.get("hosted")), here=here)
+        ended = rr.release(conn, name, by=by or "unknown", by_uid=c.get("by_uid"), here=here)
+        return {**cap.get(conn, name), "ended": ended}
     raise cap.RegistryError(f"unknown registry change {op!r}")
 
 
@@ -344,6 +371,9 @@ def server_change(conn, c: dict, *, by: str, computer: str | None, op_id: str,
                                   "computers",
                        "admit_all": "only the owner admits, on one of the owner's computers",
                        "address": "only the computer a member lives on sets its address",
+                       "hold": "only one of the owner's computers stops a member on purpose",
+                       "lift": "only the owner lifts a stop or a give-up, on one of the "
+                               "owner's computers",
                        }.get(op, f"'{op}' needs one of the owner's computers, not an "
                                  "assistant or a connector login"), 403)
     c = {k: v for k, v in c.items() if k != "memory_id"}   # a memory id is one store's
@@ -387,6 +417,9 @@ def _server_apply(conn, c: dict, op: str, *, by, computer, made, login=None) -> 
     _no_ip(c.get("address") or {})
     if op == "address":
         _no_ip(c)
+    if op in ("use", "hold") and ip_in(c.get("why")):
+        raise Refused("the hosted registry holds no IP addresses: the reason has one. "
+                      "Use a host name or a session name instead", 409)
     if op == "settle":
         p = dispatch(conn, c, by)
         return {"said": f"{p['settled']} conflict(s) settled", "settled": p["settled"]}
@@ -414,7 +447,7 @@ def _server_apply(conn, c: dict, op: str, *, by, computer, made, login=None) -> 
         return {"said": f"listed {p['name']}" + (dropped or ""),
                 **({"address_dropped": True} if dropped else {})}
     if op in ("set", "address", "seen", "record", "admit", "retire", "rename",
-              "decline") and row is None:
+              "decline", "use", "release", "hold", "lift") and row is None:
         raise Refused(f"no member named '{cap.clean_name(name)}' on the server", 409)
     if op == "address":
         home = _home(row)
@@ -422,8 +455,15 @@ def _server_apply(conn, c: dict, op: str, *, by, computer, made, login=None) -> 
             _conflict(conn, "address", row["name"], computer, c, by)
             raise Refused(f"only {home}, where {row['name']} lives, sets its address: this "
                           "claim is kept as a conflict for the owner", 409)
-    if op in ("set", "address", "admit", "retire", "rename", "decline"):
+    if op in ("set", "address", "admit", "retire", "rename", "decline", "hold", "lift"):
         _newer_first(conn, row, made)
+    if op in ("use", "release") and computer is None:
+        # a login is not a member: what it claims to be is loop 4's
+        c = {k: v for k, v in c.items() if k != "by_uid"}
+    if op == "use":                 # the server's word, never the sender's
+        c = {**c, "hosted": computer is None}
+    if op == "lift":
+        by = f"owner, on {computer}"
     if op == "admit_all":
         for n in c.get("names") or []:
             _newer_first(conn, _member(conn, n), made)
@@ -457,7 +497,14 @@ def _server_apply(conn, c: dict, op: str, *, by, computer, made, login=None) -> 
         for n in p.get("admitted", []):
             _settled(conn, n)
         return {"said": f"admitted {len(p['admitted'])}", "failed": p.get("failed")}
-    if row is not None and op != "decline":    # a decline changes nothing on it
+    if op == "release":
+        return {"said": "done", "name": p.get("name"), "ended": bool(p.get("ended"))}
+    if op == "hold" and p.get("already"):
+        return {"said": "it was already stopped on purpose", "name": p.get("name"),
+                "already": True}
+    # these change nothing on the member itself: a stop, a set or an admission
+    # that waited offline is not older than they are
+    if row is not None and op not in ("decline", "use", "seen", "record"):
         _made(conn, row["uid"], made)
     return {"said": "done", "name": p.get("name")}
 
@@ -535,10 +582,43 @@ def report(conn, c: dict, *, computer: str | None, by: str) -> dict:
                          "reach, started_at, last_active, checked_at, ended_at) "
                          "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (computer, row["uid"], *vals))
             kept += 1
+        if "runs" in c:                 # loop 2: an older client sends none
+            conn.execute("DELETE FROM reg_remote_run WHERE computer = ?", (computer,))
+            for r in c.get("runs") or []:
+                if not isinstance(r, dict) or r.get("what") not in ("starting", "not-now"):
+                    continue
+                row = conn.execute("SELECT * FROM reg_provider WHERE uid = ?",
+                                   (r.get("uid"),)).fetchone()
+                if row is None:
+                    continue
+                home = _home(row)
+                if home and home != computer:
+                    odd += 1
+                    _conflict_row(conn, "state", row["name"], computer, r, by)
+                    continue
+                if not isinstance(r.get("at"), (int, float)):
+                    continue
+                conn.execute("INSERT INTO reg_remote_run(computer, uid, what, by, for_whom, "
+                             "why, at, lifts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                             (computer, row["uid"], r["what"], _clean(r.get("by")),
+                              _clean(r.get("for_whom")), _clean(r.get("why")),
+                              r["at"] + shift, int(r.get("lifts") or 0)))
         conn.execute("INSERT OR REPLACE INTO reg_computer(computer, reported_at, by) "
                      "VALUES (?, ?, ?)", (computer, time.time(), (by or "")[:100]))
     return {"said": f"{kept} state(s) kept" + (f", {odd} about another computer kept as "
                                                   "conflicts" if odd else "")}
+
+
+def _clean(v, most: int = 200):
+    """A reported row's text. One that holds an IP address or a credential is
+    left empty; the row itself stays, or a give-up would be lost elsewhere."""
+    if v is None or ip_in(v):
+        return None
+    try:
+        cap._no_secret("text", str(v))
+    except cap.RegistryError:
+        return None
+    return str(v)[:most]
 
 
 def state_rows(conn) -> list[dict]:
@@ -573,6 +653,9 @@ def snapshot(conn) -> dict:
             "tables": {t: _rows(conn, t) for t in MIRRORED},
             "remote_state": [dict(r) for r in conn.execute("SELECT * FROM reg_remote_state")],
             "computers": [dict(r) for r in conn.execute("SELECT * FROM reg_computer")],
+            "remote_runs": [dict(r) for r in conn.execute(
+                "SELECT computer, uid, what, by, for_whom, why, at, lifts "
+                "FROM reg_remote_run ORDER BY at")],
             "conflicts": [dict(r) for r in conn.execute(
                 "SELECT * FROM reg_conflict ORDER BY id DESC LIMIT ?", (CONFLICTS_SENT,))],
         }
@@ -595,6 +678,11 @@ def replace_mirror(conn, snap: dict, here: str | None, url: str | None = None) -
     _ensure(conn, _CLIENT_SCHEMA)
     shift = time.time() - float(snap.get("now") or time.time())
     here = cap.computer_slug(here) if here else None
+
+    def moved(v):               # a server's time, on this computer's clock
+        return v + shift if isinstance(v, (int, float)) else v
+    # the times compared with this computer's own clock
+    timed = {"reg_use": ("began", "renewed", "ended"), "reg_provider": ("held_at",)}
     with cap._writing(conn):
         live = conn.execute("SELECT p.uid, s.* FROM reg_state s JOIN reg_provider p "
                             "ON p.id = s.provider_id").fetchall()
@@ -613,7 +701,8 @@ def replace_mirror(conn, snap: dict, here: str | None, url: str | None = None) -
             conn.executemany(
                 f"INSERT OR REPLACE INTO {t}({', '.join(cols)}) "
                 f"VALUES ({', '.join('?' * len(cols))})",
-                [[r[i] for i in keep] for r in got["rows"]])
+                [[moved(r[i]) if got["cols"][i] in timed.get(t, ()) else r[i]
+                  for i in keep] for r in got["rows"]])
         by_uid = {r[1]: r[0] for r in conn.execute("SELECT id, uid FROM reg_provider")}
         for s in live:
             pid = by_uid.get(s["uid"])
@@ -626,9 +715,6 @@ def replace_mirror(conn, snap: dict, here: str | None, url: str | None = None) -
         for pid in by_uid.values():
             cap._reindex(conn, pid)
 
-        def moved(v):
-            return v + shift if isinstance(v, (int, float)) else v
-
         conn.execute("DELETE FROM reg_remote_state")
         for r in snap.get("remote_state") or []:
             if here and r.get("computer") == here:
@@ -639,6 +725,17 @@ def replace_mirror(conn, snap: dict, here: str | None, url: str | None = None) -
                          (r.get("computer"), r.get("uid"), r.get("session_id"), r.get("reach"),
                           moved(r.get("started_at")), moved(r.get("last_active")),
                           moved(r.get("checked_at")), moved(r.get("ended_at"))))
+        conn.execute("DELETE FROM reg_remote_run")
+        for r in snap.get("remote_runs") or []:
+            if here and r.get("computer") == here:
+                continue                    # this computer's own record is reg_run
+            if not isinstance(r.get("at"), (int, float)):
+                continue
+            conn.execute("INSERT INTO reg_remote_run(computer, uid, what, by, for_whom, why, "
+                         "at, lifts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                         (r.get("computer"), r.get("uid"), r.get("what"), r.get("by"),
+                          r.get("for_whom"), r.get("why"), moved(r["at"]),
+                          int(r.get("lifts") or 0)))
         conn.execute("DELETE FROM reg_computer")
         for r in snap.get("computers") or []:
             conn.execute("INSERT OR REPLACE INTO reg_computer(computer, reported_at, by) "
@@ -773,6 +870,9 @@ def adopt(conn, c: dict, *, computer: str | None, by: str) -> dict:
                         if isinstance(i, dict) and i.get("as") == "root":
                             i["as"] = "suggested"
                     vals["rules"] = json.dumps(rules)
+                # a proposal keeps nothing and is stopped by nobody yet
+                for k in ("keeper", "held_by", "held_at", "held_why", "lifts"):
+                    vals.pop(k, None)
                 out["proposed"] += 1
             ks = list(vals)
             pid = conn.execute(f"INSERT INTO reg_provider({', '.join(ks)}) "
@@ -956,7 +1056,7 @@ def change(conn, cfg: dict | None, c: dict, *, by: str | None,
     c = fixed_places(c)
     check_writable(conn, cfg)
     try:
-        res = dispatch(conn, c, by)
+        res = dispatch(conn, c, by, here=here)
     except cap.RegistryError:
         # a change held on the server may not have reached this copy yet: the
         # server decides whether one is waiting, and the next fetch shows it
@@ -975,7 +1075,9 @@ def change(conn, cfg: dict | None, c: dict, *, by: str | None,
             _adopt_once(conn, cfg, here, timeout)
         except Refused:
             pass                            # the send below says what is wrong
-        flush(conn, cfg, timeout=timeout, only=op)
+        out = flush(conn, cfg, timeout=timeout, only=op)
+        if out.get("ended"):                # the server knew of a use this copy lacked
+            res = {**res, "ended": True}
     except Unreachable as e:
         return res, f"kept on this computer, sent when the server answers ({e})"
     except Refused as e:
@@ -985,6 +1087,13 @@ def change(conn, cfg: dict | None, c: dict, *, by: str | None,
         except Unreachable:
             note += "; this computer's copy is put right at the next fetch"
         return res, note
+    if c.get("op") == "hold" and bool(out.get("already")) != bool(res.get("already")):
+        # stopped, or lifted, elsewhere since this copy was made: show that
+        try:
+            fetch(conn, cfg, here=here, timeout=timeout)
+            res = {**cap.get(conn, c.get("name")), "already": bool(out.get("already"))}
+        except Unreachable:
+            pass                             # right at the next fetch
     return res, None
 
 
@@ -1061,8 +1170,9 @@ def fetch(conn, cfg: dict, *, here: str | None, timeout: float = 15,
     flush(conn, cfg, timeout=timeout)
     if report_state:
         try:
+            from .registry_run import run_rows
             _post(cfg, {"change": {"op": "state", "computer": here, "now": time.time(),
-                                   "rows": state_rows(conn)},
+                                   "rows": state_rows(conn), "runs": run_rows(conn)},
                         "op_id": uuid.uuid4().hex, "age": 0}, timeout)
         except Refused:
             pass                            # not a computer's token: it only reads
@@ -1088,6 +1198,24 @@ def stale_note(conn, problem: str | None = None) -> str | None:
         return (f"as of {cap._ago(m['fetched_at']).replace('just now', 'moments ago')}; "
                 f"the server was not reached ({problem})")
     return f"this computer's own copy; the server was not reached ({problem})"
+
+
+def ready(conn, cfg: dict | None, *, here: str | None, stores=(), look: bool = True,
+          fetch: bool = True) -> str | None:
+    """Before an answer that depends on what is up: mark up and down from this
+    computer's own list of sessions, fetch the server's copy, then mark again.
+    Before, so the fetch reports what runs now; after, because a fetch can
+    bring members this computer has not seen yet (its first one brings them
+    all), and they must not show as not running when their session is up.
+    `stores`: this session's store connections. Returns the line that says
+    the copy is old, if any."""
+    from .adapters.claude_code_sessions import observe_now
+    if look and cap.has_registry(conn):
+        observe_now(conn, *stores)
+    stale = refresh(conn, cfg, here=here) if fetch else None
+    if look and cap.has_registry(conn):
+        observe_now(conn, *stores)
+    return stale
 
 
 COPY_AGE_SHOWN = 300           # a store that can't fetch: say the copy's age past this

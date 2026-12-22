@@ -232,16 +232,22 @@ TOOLS = [
                   "description": "how far data may go"},
          "confirmed": {"type": "boolean",
                        "description": "only entries whose limits the owner confirmed"},
-         "name": {"type": "string", "description": "show one entry in full instead"}}}},
+         "name": {"type": "string", "description": "show one entry in full instead"},
+         "wanted": {"type": "boolean", "description": "a keeper's list for this computer"},
+         "computer": {"type": "string", "description": "with wanted: another computer"}}}},
     {"name": "update_provider",
      "description": "Change the capability registry. 'add' proposes an entry (the owner "
                     "confirms its limits); 'set' changes fields (a change to a confirmed "
                     "entry's limits waits for the owner); 'address' sets how to reach it; "
                     "'seen' says it answered just now; 'record' says how a request went. "
+                    "'start' asks for a member to be running; 'release': done with it; "
+                    "'stop': keep it down. 'starting', 'not_now': for a computer's keeper. "
                     "Never put a credential in an entry.",
      "inputSchema": {"type": "object", "properties": {
          "name": {"type": "string"},
-         "action": {"type": "string", "enum": ["add", "set", "address", "seen", "record"]},
+         "action": {"type": "string", "enum": ["add", "set", "address", "seen", "record",
+                                               "start", "release", "stop", "starting",
+                                               "not_now"]},
          "fields": {"type": "object", "description":
                     "add/set: purpose, kind, nature, good_at, poor_at, examples, check_how, "
                     "describe_at, model, model_version, capabilities, run, start_how, "
@@ -253,7 +259,7 @@ TOOLS = [
                      "enum": ["done", "partly", "declined", "redirected", "failed", "wrong"]},
          "request": {"type": "string", "description": "record: what was asked, one line"},
          "rule_cited": {"type": "boolean"},
-         "note": {"type": "string"}},
+         "note": {"type": "string", "description": "a line more; start/stop/not_now: why"}},
          "required": ["name", "action"]}},
     {"name": "dream",
      "description": "Sleep/dream consolidation: narrated worklist of outdated / "
@@ -1056,9 +1062,7 @@ class FornixMCP:
         if not self._hosted():
             here = cap.this_computer(reg.conn, *(st.conn for _, st in self.stores))
             return rs.change(reg.conn, rs.server_of(self.store.conn), c, by=by, here=here)
-        o = self.origin or {}
-        comp = rs.computer_of(o.get("client") or self.writer, "static"
-                              if o.get("via") == "token" else "oauth", False)
+        o, comp = self.origin or {}, self._registry_computer()
         try:
             out = rs.server_change(reg.conn, c, by=by, computer=comp,
                                    op_id=uuid.uuid4().hex, login=o.get("client_id"))
@@ -1072,7 +1076,25 @@ class FornixMCP:
             p["pending_proposed"] = True
         if out.get("address_dropped"):
             p["address_dropped"] = True
+        for k in ("ended", "already"):
+            if k in out:
+                p[k] = out[k]
         return p, out.get("said")
+
+    def _registry_computer(self) -> str | None:
+        """On a server: the computer this login belongs to, None for a
+        connector's."""
+        from .. import registry_sync as rs
+        o = self.origin or {}
+        return rs.computer_of(o.get("client") or self.writer, "static"
+                              if o.get("via") == "token" else "oauth", False)
+
+    def _registry_ready(self, cap, reg) -> str | None:
+        """As the command line does before it answers what is up or wanted."""
+        from .. import registry_sync as rs
+        conns = [st.conn for _, st in self.stores]
+        return rs.ready(reg.conn, rs.server_of(self.store.conn), stores=conns,
+                        here=cap.this_computer(reg.conn, *conns))
 
     def _registry_by(self) -> str:
         if self.writer:
@@ -1085,16 +1107,29 @@ class FornixMCP:
 
     def find_provider(self, need: str | None = None, effect: str | None = None,
                       data: str | None = None, confirmed: bool = False,
-                      name: str | None = None) -> str:
+                      name: str | None = None, wanted: bool = False,
+                      computer: str | None = None) -> str:
         from ..capability import RegistryError
         try:
             cap, reg = self._registry()
-            here, stale = self._registry_fresh(cap, reg)
+            if wanted and not self._hosted():
+                stale = self._registry_ready(cap, reg)
+                here = cap.this_computer(reg.conn, *(st.conn for _, st in self.stores))
+            else:
+                here, stale = self._registry_fresh(cap, reg)
             head = [stale] if stale else []
             here = here or None
+            if wanted:
+                from .. import registry_run as rr
+                if here == cap.HOSTED and not computer:
+                    return "registry: on the server, say which computer (computer=NAME)"
+                return "\n".join(head + rr.wanted_lines(rr.wanted(reg.conn, here, computer)))
             if name:
-                return "\n".join(head + cap.show_lines(cap.get(reg.conn, name),
-                                                       cap.records(reg.conn, name), here=here))
+                from .. import registry_run as rr
+                p = cap.get(reg.conn, name)
+                p["run_lines"] = rr.show_lines(rr.View(reg.conn, here), p)
+                return "\n".join(head + cap.show_lines(p, cap.records(reg.conn, name),
+                                                       here=here))
             if not need:
                 return "\n".join(head + cap.map_lines(reg.conn, here))
             res = cap.find(reg.conn, need, embedder=reg._auto_resolve_embedder(),
@@ -1143,9 +1178,66 @@ class FornixMCP:
                              "request": request or "", "rule_cited": rule_cited,
                              "note": note})
                 return f"recorded for {p['name']}: {outcome}{w}"
-            return "registry: action must be add, set, address, seen or record"
+            if action in ("start", "release", "stop", "starting", "not_now"):
+                stale = None if self._hosted() else self._registry_ready(cap, reg)
+                said = self._provider_run(cap, reg, name, action, note, by, send)
+                return f"{stale}\n{said}" if stale else said
+            return ("registry: action must be add, set, address, seen, record, start, "
+                    "release, stop, starting or not_now")
         except (RegistryError, TypeError) as e:
             return f"registry: {e}"
+
+    def _provider_run(self, cap, reg, name, action, note, by, send) -> str:
+        """Loop 2 through MCP: the same answers the command line gives."""
+        import os
+        from .. import registry_run as rr
+        conn = reg.conn
+        hosted = self._hosted()
+        here = cap.HOSTED if hosted else \
+            cap.this_computer(conn, *(st.conn for _, st in self.stores))
+        if action in ("starting", "not_now"):
+            if hosted:
+                return f"registry: {action} is said on the member's own computer"
+            if action == "starting":
+                res = rr.starting(conn, name, by=by, here=here)
+                return (f"you are starting {res['name']} now (for {res['for']}). Carry out its "
+                        f"start line:\n  {res['start']}")
+            p = rr.not_now(conn, name, by=by, why=note or "", here=here)
+            return f"noted: not now for {p['name']}. It stays wanted."
+        me = None
+        if not hosted:
+            try:
+                from .claude_code_sessions import session_facts
+                from ..tasks import session_id
+                sid = session_id()
+                me = cap.here(conn, session_facts(sid, os.getcwd(), here), sid).get("member")
+            except Exception:
+                me = None
+        by_uid = me["uid"] if me else None
+        if action == "stop":
+            p, w = send({"op": "hold", "name": name, "why": note})
+            return "\n".join(rr.hold_answer(conn, name, here=here,
+                                            already=bool(p.get("already")))) + w
+        if action == "release":
+            p, w = send({"op": "release", "name": name, "by_uid": by_uid})
+            return "\n".join(rr.release_answer(conn, name, bool(p.get("ended")),
+                                               here=here)) + w
+        p = cap.get(conn, name)
+        if p["status"] != "confirmed":
+            return f"registry: {p['name']} is not admitted: only admitted members are started"
+        if not p.get("start_how"):
+            return f"registry: {p['name']} has no start line: nobody can start it from it"
+        s = rr.status(rr.View(conn, here), p)
+        if s["kind"] in ("held", "gave-up"):
+            return "\n".join(rr.blocked_lines(s))
+        p, w = send({"op": "use", "name": name, "by_uid": by_uid, "why": note})
+        if hosted:
+            lines = rr.start_answer(conn, name, here=here)
+            if self._registry_computer() is None:
+                lines.append("It is listed as asked for by a hosted login: whoever starts "
+                             "members there may say not now.")
+            return "\n".join(lines)
+        return "\n".join(rr.start_answer(conn, name, here=here, caller_comp=here)) + w
 
     def dream(self, weave: bool = False, done: bool = False) -> str:
         from ..consolidate import dream as run_dream

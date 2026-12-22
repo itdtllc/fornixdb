@@ -427,7 +427,10 @@ def _main(argv: list[str] | None = None) -> int:
     rgp.add_argument("words", nargs="*", metavar="NEED or ACTION NAME ...",
                      help="a need to look up (the default), or one of: map, here, list, show, "
                           "add, set, address, seen, record, admit (or confirm), decline, retire, "
-                          "rename, capability, conflicts, settle. With nothing: the map")
+                          "rename, capability, conflicts, settle; start, release and stop NAME "
+                          "(ask for a member to be running, say you are done with it, keep it "
+                          "down on purpose); wanted, starting NAME, not-now NAME (for whoever "
+                          "starts members on a computer). With nothing: the map")
     rgp.add_argument("--kind", help="session, local-model, hosted-model, program, service, "
                                     "person (a filter when looking up)")
     rgp.add_argument("--nature", help="fixed, fuzzy or mixed")
@@ -452,6 +455,9 @@ def _main(argv: list[str] | None = None) -> int:
     rgp.add_argument("--run", help="always or on-demand ('' = doesn't apply)")
     rgp.add_argument("--start", help="how to start it, in one line an agent can carry out")
     rgp.add_argument("--stop", help="how to stop it, in one line")
+    rgp.add_argument("--keeper", choices=["yes", "no"],
+                     help="it starts and restarts the members on its computer (one per "
+                          "computer; on an admitted member this waits for the owner)")
     rgp.add_argument("--via", help="it is reached only through this provider ('' = not)")
     rgp.add_argument("--needs-ok", choices=["yes", "no"], help="the owner's OK first?")
     rgp.add_argument("--good-at", help="what it does well")
@@ -621,7 +627,7 @@ def _main(argv: list[str] | None = None) -> int:
                                             "the AI's ANSWER (not just ranking)?")
     ap.add_argument("golden", help="JSONL of {query, answer_contains:[...], k?, "
                                    "kind?, when?, match?, note?}")
-    ap.add_argument("--model", default="claude-opus-4-8",
+    ap.add_argument("--model", default="claude-opus-5-6",
                     help="Claude model for the default answerer")
     ap.add_argument("--keyword-only", action="store_true",
                     help="recall without vectors (the no-model retrieval baseline)")
@@ -1678,9 +1684,30 @@ def _task_run(args, store) -> int:
 
 _REG_ACTIONS = ("map", "here", "list", "show", "add", "set", "address", "seen", "record",
                 "confirm", "admit", "retire", "rename", "capability", "conflicts", "settle",
-                "decline")
+                "decline", "start", "release", "stop", "wanted", "starting", "not-now")
 _REG_WRITES = ("add", "set", "address", "seen", "record", "confirm", "admit", "retire",
-               "rename", "capability", "settle", "decline")
+               "rename", "capability", "settle", "decline", "start", "release", "stop",
+               "starting", "not-now")
+# words a plain need may begin with ("start a build"): actions only when a
+# member's name follows (`wanted`: when nothing does)
+_REG_NEED_WORDS = ("start", "release", "stop", "wanted")
+
+
+def _registry_action(words: list, conn) -> str | None:
+    if not words or words[0] not in _REG_ACTIONS:
+        return None
+    w = words[0]
+    if w not in _REG_NEED_WORDS:
+        return w
+    if w == "wanted":
+        return w if len(words) == 1 else None
+    if len(words) < 2:
+        return w                    # "which member?" is the better answer
+    from . import capability as cap
+    try:
+        return w if cap.has_registry(conn) and cap._pid(conn, words[1]) is not None else None
+    except cap.RegistryError:
+        return None
 
 
 def _registry_by(args, store) -> str:
@@ -1700,7 +1727,7 @@ def _registry_fields(args) -> dict:
          "check_how": args.check, "describe_at": args.describe_at, "model": args.model,
          "model_version": args.model_version, "capabilities": args.capability,
          "super": args.super, "run": args.run, "start_how": args.start,
-         "stop_how": args.stop}
+         "stop_how": args.stop, "keeper": args.keeper}
     if args.place is not None:
         f["location"] = [x for x in args.place if x.strip()]
     return {k: v for k, v in f.items() if v is not None}
@@ -1842,32 +1869,137 @@ def _registry_admit_all(cap, conn, action: str, send=None) -> int:
 
 
 def _registry_ready(conn, cfg, action, here_comp, stores) -> str | None:
-    """Before a read: mark up and down from this computer's own list of
-    sessions, fetch the server's copy, then mark again. Before, so the fetch
-    reports what runs now; after, because a fetch can bring members this
-    computer has not seen yet (its first one brings them all), and they must
-    not show as not running when their session is up. Returns the line that
-    says the copy is old, if any."""
-    from . import capability as cap
+    """Before a read: bring this computer's copy, and up and down, up to date
+    (registry_sync.ready). Returns the line that says the copy is old, if any."""
     from . import registry_sync as rs
-    from .adapters.claude_code_sessions import observe_now
-    look = action in (None, "map", "here", "show")
-    if look and cap.has_registry(conn):     # so the fetch reports what runs now
-        observe_now(conn, *(st.conn for _, st in stores))
-    stale = None
-    if action in (None, "map", "here", "show", "list", "conflicts", "settle"):
-        stale = rs.refresh(conn, cfg, here=here_comp)
-    if look and cap.has_registry(conn):     # and members the fetch just brought
-        observe_now(conn, *(st.conn for _, st in stores))
-    return stale
+    look = action in (None, "map", "here", "show", "start", "stop", "release", "wanted",
+                      "starting", "not-now")
+    fetch = look or action in ("list", "conflicts", "settle")
+    return rs.ready(conn, cfg, here=here_comp, stores=[st.conn for _, st in stores],
+                    look=look, fetch=fetch)
+
+
+def _registry_brief_line(store) -> str | None:
+    """`brief`: one line while things wait for the owner in the registry.
+    Reads this computer's copy as it is (no fetch); never breaks a brief."""
+    try:
+        from . import capability as cap
+        from . import registry_run as rr
+        conn, mine = cap.open_registry(store.conn)
+        if conn is None:
+            return None
+        try:
+            return rr.brief_line(conn, cap.this_computer(conn, store.conn))
+        finally:
+            if mine:
+                conn.close()
+    except Exception:
+        return None
+
+
+def _registry_me(cap, conn, stores):
+    """The member this session is, or None."""
+    try:
+        from .tasks import session_id
+        from .adapters.claude_code_sessions import session_facts
+        sid = session_id()
+        comp = cap.this_computer(conn, *(st.conn for _, st in stores))
+        return cap.here(conn, session_facts(sid, os.getcwd(), comp), sid).get("member")
+    except Exception:
+        return None
+
+
+def _on_terminal() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _registry_run_cmd(args, cap, conn, action, name, more, by, send, here_comp,
+                      server_copy, stores) -> int:
+    """start, stop, release (any agent); starting, not-now (whoever starts members
+    on this computer). The registry starts and stops nothing itself."""
+    from . import registry_run as rr
+    why = " ".join(more) or args.note
+    p = cap.get(conn, name)
+    if action in ("starting", "not-now"):
+        if server_copy:
+            print(f"registry {action}: say it on {rr._home(p) or 'its computer'} itself",
+                  file=sys.stderr)
+            return 2
+        if action == "starting":
+            res = rr.starting(conn, name, by=by, here=here_comp)
+            print(f"you are starting {res['name']} now (for {res['for']}). Carry out its start "
+                  f"line:\n  {res['start']}")
+            return 0
+        rr.not_now(conn, name, by=by, why=why or "", here=here_comp)
+        print(f"noted: not now for {p['name']}" + (f" ({why})" if why else "")
+              + ". It stays wanted; nothing counts against it.")
+        return 0
+    me = _registry_me(cap, conn, stores)
+    by_uid = me["uid"] if me else None
+    if action == "stop":
+        res, note = send({"op": "hold", "name": name, "why": why})
+        print("\n".join(rr.hold_answer(conn, name, here=here_comp,
+                                        already=bool(res.get("already")))))
+        if note:
+            print(note, file=sys.stderr)
+        return 0
+    if action == "release":
+        # what the owner asked for on a terminal is the owner's to release there
+        who = "owner" if _on_terminal() and not rr.has_use(
+            conn, p, by=by, by_uid=by_uid, here=here_comp) and rr.has_use(
+            conn, p, by="owner", by_uid=None, here=here_comp) else None
+        res, note = send({"op": "release", "name": name, "by_uid": None if who else by_uid},
+                         who)
+        print("\n".join(rr.release_answer(conn, name, bool(res.get("ended")),
+                                           here=here_comp)))
+        if note:
+            print(note, file=sys.stderr)
+        return 0
+    # start
+    if p["status"] != "confirmed":
+        print(f"registry: {p['name']} is not admitted: only admitted members are started",
+              file=sys.stderr)
+        return 2
+    if not p.get("start_how"):
+        reach = rr._reach(p)
+        print(f"registry: {p['name']} has no start line: nobody can start it from the registry"
+              + (f". Reach: {reach}" if reach else ""), file=sys.stderr)
+        return 2
+    s = rr.status(rr.View(conn, here_comp), p)
+    who = None
+    if s["kind"] in ("held", "gave-up"):
+        if _on_terminal():
+            print(f"{p['name']}: {s['clause']}.")
+            if input("Start it anyway? Type yes: ").strip().lower() != "yes":
+                print("left as it is")
+                return 1
+            _, note = send({"op": "lift", "name": name}, "owner")
+            if note:
+                print(note, file=sys.stderr)
+            if note and note.startswith("the server refused"):
+                return 1
+            who, by_uid = "owner", None     # the owner is the one who asked
+        else:
+            print("\n".join(rr.blocked_lines(s)))
+            return 1
+    _, note = send({"op": "use", "name": name, "by_uid": by_uid, "why": why or None}, who)
+    comp = cap.this_computer(conn, *(st.conn for _, st in stores))
+    print("\n".join(rr.start_answer(conn, name, here=here_comp, caller_comp=comp)))
+    if note:
+        print(note, file=sys.stderr)
+    return 0
 
 
 def _registry_cmd(args, store, stores) -> int:
     from . import capability as cap
     from . import registry_sync as rs
     words = list(args.words)
-    action = words.pop(0) if words and words[0] in _REG_ACTIONS else None
-    if rs.is_server_copy(store.conn):
+    server_own = rs.is_server_copy(store.conn)
+    action = _registry_action(words, store.conn if server_own
+                              else cap.registry_store(stores).conn)
+    if action:
+        words.pop(0)
+    if server_own:
         # the server's own store, on the server's computer: read the registry
         # it serves, never this computer's shared tier, and say so
         if action in _REG_WRITES:
@@ -1933,7 +2065,22 @@ def _registry_cmd(args, store, stores) -> int:
                     print(json.dumps(res, indent=2, default=str))
                 else:
                     print("\n".join(cap.answer_lines(res, here=here_comp)))
+                    if not res["providers"] and len(words) > 1 \
+                            and words[0] in ("start", "stop", "release"):
+                        print(f"no member is named '{words[1]}': if you meant one, "
+                              f"`registry {words[0]} NAME` (`registry map` shows the names)")
                 return 0 if res["providers"] else 1
+        if action == "wanted":
+            from . import registry_run as rr
+            if server_copy:
+                print("registry wanted: ask on the computer itself: only its own copy knows "
+                      "who said starting there", file=sys.stderr)
+                return 2
+            res = rr.wanted(conn, here_comp, args.computer)
+            me = _registry_me(cap, conn, stores)
+            print(rr.as_json(res) if args.json
+                  else "\n".join(rr.wanted_lines(res, me["name"] if me else None)))
+            return 0
         if action == "list":
             rows = cap.all_providers(conn, retired=args.all)
             print(json.dumps(rows, indent=2, default=str) if args.json
@@ -1967,6 +2114,9 @@ def _registry_cmd(args, store, stores) -> int:
             print(f"which provider? `registry {action} NAME`", file=sys.stderr)
             return 2
         name, more = words[0], words[1:]
+        if action in ("start", "stop", "release", "starting", "not-now"):
+            return _registry_run_cmd(args, cap, conn, action, name, more, by, send,
+                                     here_comp, server_copy, stores)
         if action == "show":
             # several names in one call: an agent need not loop in the shell
             out, missing = [], []
@@ -1976,6 +2126,9 @@ def _registry_cmd(args, store, stores) -> int:
                 except cap.RegistryError as e:
                     missing.append(f"registry: {e}")
                     continue
+                if not args.json:
+                    from . import registry_run as rr
+                    p["run_lines"] = rr.show_lines(rr.View(conn, here_comp), p)
                 out.append((p, cap.records(conn, n)))
             if args.json:
                 docs = [{**p, "records": r} for p, r in out]
@@ -2707,6 +2860,9 @@ def _dispatch(p, args, store, stores) -> int:
             big_line = ag.summary_line(_el.with_name(ag.LOG_NAME) if _el else None)
             if big_line:
                 print(big_line)
+            reg_line = _registry_brief_line(store)
+            if reg_line:
+                print(reg_line)
             from .markdown_stale import brief_line
             stale_line = brief_line(store)
             if stale_line:

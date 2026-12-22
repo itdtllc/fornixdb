@@ -43,7 +43,7 @@ from pathlib import Path
 from .core import MemoryStore
 
 DEFAULT_K = 5
-DEFAULT_MODEL = "claude-opus-4-8"
+DEFAULT_MODEL = "claude-opus-5-6"
 
 
 def load_answer_golden(path: str | Path) -> list[dict]:
@@ -114,7 +114,8 @@ def default_answerer(model: str = DEFAULT_MODEL):
         user = (f"Notes:\n{context}\n\nQuestion: {question}" if context
                 else question)
         resp = client.messages.create(
-            model=model, max_tokens=1024, system=system,
+            # room for thinking, which newer models always do and count here
+            model=model, max_tokens=16000, system=system,
             messages=[{"role": "user", "content": user}])
         return "".join(b.text for b in resp.content if b.type == "text")
 

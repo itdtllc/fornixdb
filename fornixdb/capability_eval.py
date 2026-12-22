@@ -72,11 +72,16 @@ PROVIDERS = [
          effect="local", data_goes="computer", run="on-demand",
          start_how="open a terminal in /work/index and start a session there",
          location=["computer=laptop", "folder=/work/index"]),
+    # should always run, is down, and nobody keeps its computer (loop 2)
+    dict(name="backup-runner", purpose="copies the project folders to the backup drive",
+         effect="local", data_goes="computer", run="always",
+         start_how="open a terminal in /work/backup and start a session there",
+         location=["computer=laptop", "folder=/work/backup"]),
 ]
 RETIRED = ("old-builder",)
 CONFIRMED = ("transcriber", "cloud-transcriber", "release-desk", "server-desk", "monitor",
              "local-llm", "owner", "file-drop", "hosted-memory", "translator",
-             "notes-laptop", "notes-desktop", "indexer")
+             "notes-laptop", "notes-desktop", "indexer", "backup-runner")
 
 # (question, filters, expected first provider)
 QUESTIONS = [
@@ -171,6 +176,12 @@ def run(embedder=None) -> dict:
     if "not running since" not in text or "can be started" not in text \
             or "start: open a terminal" not in text:
         shape.append("the down member's state or start line is missing")
+    from . import registry_run as rr
+    owner = rr.owner_lines(rr.View(conn, "laptop", 1_800_000_000.0 + 300))
+    if not any(x.startswith("backup-runner on laptop should always run") for x in owner) \
+            or "`registry start NAME`" not in cap.map_lines(conn, "laptop")[-1]:
+        shape.append("the always member that is down is not on the owner's list, or the "
+                     "map does not say how to ask for a start")
     if not cap.unlisted(conn) or "session-b" in str(
             cap.find(conn, "work elsewhere session", embedder=embedder)):
         shape.append("the unlisted session is missing or was returned")

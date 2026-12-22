@@ -8,11 +8,11 @@
 
 ## What's new
 
-**No surprise floods of text into your AI (1.25.0).** An answer from your memory that would fill an AI's context, longer than 50,000 characters, is no longer sent to the AI without a reason. The AI gets a short note saying how large the answer was and how to narrow it, and can ask again with a reason when it really needs it all; every such answer is noted for you to see. Scripts are never stopped. `timeline --current` shows each rewritten note once instead of every edition, and an answer from a server too large to send whole now says so instead of arriving cut short.
+**Say which AI agents should always run (1.26.0).** Your registry can now say which of your AI sessions should always be running and which start only when another agent needs them. The one member you choose on each computer, its keeper, asks the registry what should be running and starts it; FornixDB itself starts nothing. A member that keeps dying is restarted once, then left down for you to decide; one you stop on purpose stays down until you say otherwise. What only you can settle is listed at the top of `registry map`, and in one line of `brief`.
 
-*For example:* an agent asks for two weeks of status notes, as JSON, that are rewritten many times a day. Before, it got 800 KB of old editions; now it is told the answer is too large, runs `fornixdb --json timeline "last two weeks" --current`, and gets one line per note.
+*For example:* a report agent needs a photo sorter that is not running. It runs `fornixdb registry start photo-sorter "sort the new batch"`, and the keeper on that computer sees it on its list and starts it. When the report agent is done, `fornixdb registry release photo-sorter`, and once nobody has used the sorter for half an hour the keeper asks it whether it can stop.
 
-Already on 1.19.0 or later? `fornixdb upgrade 1.25.1` gets this version, with fixes from a review of the guard: the note of large answers lands beside the right store and keeps the ones that went to an AI, and `brief` mentions it only when an AI was involved. Update your server too: the guard on server answers runs there. [How to upgrade](#upgrading).
+Already on 1.19.0 or later? `fornixdb upgrade 1.26.0` gets this version. Update your server first: it keeps who is using whom. [How to upgrade](#upgrading).
 
 **[Earlier what's new](WHATS_NEW.md)** · [every change, in detail](CHANGELOG.md)
 
@@ -78,7 +78,7 @@ active development branch and can change through the day; for a stable checkout,
 install a tagged release instead:
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.25.1"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.26.0"
 ```
 
 Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
@@ -118,7 +118,7 @@ replaced that day. It applies to tags only; your branches and files stay.)
    first, or rename the file, which Windows allows while it runs. In the
    environment's `Scripts` folder: `Rename-Item fornixdb-mcp.exe fornixdb-mcp.old.exe`
    (if pip then fails, rename it back).
-3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.25.1"`
+3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.26.0"`
 4. Restart your AI apps, and delete the renamed file.
 
 ## Semantic recall (on by default)

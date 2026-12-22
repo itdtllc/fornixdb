@@ -88,9 +88,10 @@ class TestTokens(unittest.TestCase):
                                             # lineage guidance, 1.0.0;
                                             # topics on remember, 1.4.0;
                                             # list_tasks + update_task, 1.18.0)
-        FULL_SCHEMA_TOKEN_BUDGET = 3800     # + look/feel/see/recaption (opt-in)
+        FULL_SCHEMA_TOKEN_BUDGET = 3900     # + look/feel/see/recaption (opt-in)
                                             # + find_provider/update_provider
-                                            # (capability registry, opt-in)
+                                            # (capability registry, opt-in;
+                                            # running and stopping, 1.26.0)
         INSTRUCTIONS_TOKEN_BUDGET = 280
 
         default_schema = [t for t in TOOLS if t["name"] not in DEFAULT_OFF_TOOLS]

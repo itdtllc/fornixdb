@@ -9,6 +9,53 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.26.0] - 2026-12-21
+
+*Say which AI agents should always run.* The capability registry can now hold which members should
+be running, who is using whom, and who started what. One member the owner chooses on each computer,
+its keeper, starts what is wanted; FornixDB itself still starts, stops and contacts nothing. Update
+the server before the computers that sync with it.
+
+### Added
+- Running and stopping registry members (loop 2 of the capability registry). The registry holds
+  what should be running and the record of who started what; it starts, stops and sends nothing.
+  - `registry start NAME ["why"]` asks for a member to be running and lists the caller as using
+    it; `registry release NAME` ends that. An on-demand member is wanted while someone uses it.
+    A use by a member that has been down for 30 minutes, by a member whose computer has not been
+    heard from for a day, or by a non-member not renewed for a day, stops counting and is shown
+    as such.
+  - `registry stop NAME ["why"]` keeps a member down on purpose; the owner lifts it with
+    `registry start NAME` on a terminal.
+  - `registry set NAME --keeper yes`: the member that starts and restarts the members on its
+    computer (one per computer, any member or none). `registry wanted` is its list (start,
+    leave down, unused, being started); `registry starting NAME` claims a start (single winner,
+    every bound checked) and prints the start line; `registry not-now NAME "why"` declines,
+    which is a normal outcome.
+  - Give-up: restarted once and down again within 10 minutes, or never up within 5, a member
+    is left down until the owner lifts it. Worked out from the record, never stored.
+  - The owner's list at the top of `registry map`, and one `brief` line while it is not empty.
+    A computer's heading names its keeper once the owner uses keeping at all.
+  - MCP: `update_provider` actions `start`, `release`, `stop`, `starting`, `not_now`;
+    `find_provider(wanted=true, computer=...)`. A connector login may ask for a start and
+    release one.
+  - Sync: new changes `use`, `release`, `hold`, `lift`; `starting` / `not-now` rows travel in
+    each computer's state report and are believed only from the member's own computer. Update
+    the server first: an older server refuses the new changes and says it needs a newer FornixDB.
+    A use recorded before a computer first joins a server is not carried up: ask again.
+
+### Changed
+- On an admitted member, an agent's change to `run`, the start or stop line, or `keeper` now
+  waits for the owner's admission, as a change to its limits does: a keeper carries those lines
+  out unattended. The admission screens show `runs` and `keeper` too.
+- `answer-eval` asks Claude Opus 5.6 by default (was Opus 4.8) and leaves room for its thinking.
+  Scores from different models are not comparable: pass `--model` to continue an older series.
+
+### Fixed
+- Several processes opening a registry made by an older version at the same moment no longer
+  fail once with "duplicate column name".
+- A change that waited offline is no longer refused as "older" because someone merely marked the
+  member as seen or recorded a result for it in the meantime.
+
 ## [1.25.1] - 2026-12-21
 
 *Fixes from a review of the guard.* A careful read of 1.25.0's large-answer guard found that its
