@@ -3,6 +3,16 @@
 The short version, newest first. The latest is on the [main page](README.md#whats-new),
 and [CHANGELOG.md](CHANGELOG.md) has every change in detail.
 
+## 1.26.0: say which AI agents should always run (December 2026)
+
+Your registry can say which of your AI sessions should always be running and which start only
+when another agent needs them. The one member you choose on each computer, its keeper, asks the
+registry what should be running and starts it; FornixDB itself starts nothing. A member that
+keeps dying is restarted once, then left down for you to decide; one you stop on purpose stays
+down until you say otherwise. For example, a report agent that needs a photo sorter runs
+`fornixdb registry start photo-sorter "sort the new batch"`, the keeper on that computer starts
+it, and `fornixdb registry release photo-sorter` says it is no longer needed.
+
 ## 1.25.0: no surprise floods of text into your AI (December 2026)
 
 An answer from your memory that would fill an AI's context, longer than 50,000 characters, is

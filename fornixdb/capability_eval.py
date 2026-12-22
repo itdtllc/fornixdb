@@ -8,6 +8,12 @@ retired and one proposed; plus twins (one super identity on two computers), a
 member that is down and has a start line, and a session that is not a member.
 Questions are phrased the way a session asks.
 
+Past goals (loop 3): eight goals and twelve needs. The right past goal is
+among those shown for at least 6 of 8 needs with vectors and 5 of 8 on
+keywords alone; none is shown for the four that are like no goal; a failed or
+wrong case that fits is shown beside a good one; and the members a lookup
+returns are the same, in the same order, with and without goals.
+
 Bars (the build plan's): right provider first in at least 8 of 10; no filter
 violation at all; every nothing-listed question answered with nothing. Run it
 keyword-only and with vectors; both are reported.
@@ -124,6 +130,118 @@ NOTHING = [
     "walk the dog this evening",
 ]
 
+# (goal, result by its arranger, a second opinion or None, [(member, part, outcome)])
+GOALS = [
+    ("monthly report with charts from the sales files", "done", None,
+     [("local-llm", "summarize the sales files", "done"),
+      ("indexer", "find every sales file of the month", "done")]),
+    ("quarterly report with charts for the partners", "failed", None,
+     [("local-llm", "write the summary page", "failed")]),
+    ("put the new version of the web site live", "done", None,
+     [("release-desk", "deploy the pages", "done"),
+      ("server-desk", "run the tests after the install", "done"),
+      ("owner", "approve going live", "done")]),
+    ("transcribe the interviews and translate them into French", "partly", None,
+     [("transcriber", "turn six recordings into text", "done"),
+      ("translator", "translate the transcripts", "partly")]),
+    ("find out why the nightly backup stopped", "done", "wrong",       # disputed
+     [("monitor", "which jobs ran last night", "done"),
+      ("backup-runner", "read its own log", "done")]),
+    ("move the photo archive to the new drive", "dropped", None,
+     [("file-drop", "hand the archive over", "declined")]),
+    ("collect the action items of last week's meetings", "done", None,
+     [("notes-laptop", "list the open action items", "done"),
+      ("notes-desktop", "list the open action items", "done")]),
+    ("draw a new logo and put it on the product page", None, None,     # left open
+     [("release-desk", "place the picture on the page", "done")]),
+]
+# (need, the index in GOALS of the case that should be among those shown)
+CASE_NEEDS = [
+    ("make a report with charts", 0),
+    ("the quarterly numbers as a report for our partners", 1),
+    ("get the web site's new version live", 2),
+    ("translate an interview recording into French", 3),
+    ("why did the backup not run last night", 4),
+    ("copy all the photos onto another drive", 5),
+    ("what is still open from the meetings last week", 6),
+    ("turn recorded interviews into translated text", 3),
+]
+# each shares a word with a goal above, and is like none of them; the last is
+# like the goal nobody closed, which is no case
+NO_CASE_NEEDS = [
+    "charge the drive's battery pack",
+    "find a new chair for the desk",
+    "translate the error codes of the printer",
+    "draw a logo for the product",
+]
+# a good case and a failed one fit the same need: both are shown
+CONTRAST_NEED = ("report with charts", {"done", "failed"})
+
+
+def build_goals(conn: sqlite3.Connection) -> list[str]:
+    """The past goals; returns their uids, in the order of GOALS."""
+    from . import registry_goal as rg
+    t, uids = 1_800_000_000.0, []
+    for n, (goal, result, second, members) in enumerate(GOALS):
+        by, at = f"agent {n}", t + n * 100
+        g = rg.open_goal(conn, goal, by=by, now=at)
+        uids.append(g["uid"])
+        for name, part, outcome in members:
+            cap.record(conn, name, outcome, part, by=by, goal=g["uid"])
+        if result:
+            rg.verdict(conn, g["uid"], result, by=by, now=at + 50)
+        if second:
+            rg.verdict(conn, g["uid"], second, by="another agent", now=at + 60)
+    return uids
+
+
+def run_cases(embedder=None) -> dict:
+    """The past-goal half of the eval."""
+    from .db import connect
+    conn = connect(":memory:")
+    build(conn)
+    every = [(q, flt) for q, flt, _ in QUESTIONS] + [(q, {}) for q in NOTHING] \
+        + [(q, {}) for q, _ in CASE_NEEDS] + [(q, {}) for q in NO_CASE_NEEDS]
+
+    def members():
+        return [[(p["name"], p["score"], [m["name"] for m in p.get("group") or []]) for p in
+                 cap.find(conn, q, embedder=embedder, **flt)["providers"]] for q, flt in every]
+    before = members()
+    uids = build_goals(conn)
+    moved = [q for (q, _), a, b in zip(every, before, members()) if a != b]
+
+    def shown(q):
+        c = cap.find(conn, q, embedder=embedder)["cases"]
+        return c["shown"] if c else []
+    misses, false_hits = [], []
+    for q, want in CASE_NEEDS:
+        got = [g["uid"] for g in shown(q)]
+        if uids[want] not in got:
+            misses.append((q, GOALS[want][0], [GOALS[uids.index(u)][0] for u in got]))
+    for q in NO_CASE_NEEDS + NOTHING:
+        got = shown(q)
+        if got:
+            false_hits.append((q, [g["goal"] for g in got]))
+    contrast = {g["result"] for g in shown(CONTRAST_NEED[0])} == CONTRAST_NEED[1]
+    conn.close()
+    found = len(CASE_NEEDS) - len(misses)
+    return {"found": found, "asked": len(CASE_NEEDS), "misses": misses,
+            "false_hits": false_hits, "moved": moved, "contrast": contrast,
+            "passed": found >= (6 if embedder else 5) and not false_hits and not moved
+            and contrast,
+            "matched_by": "keywords and meaning" if embedder else "keywords"}
+
+
+def report_cases(r: dict) -> str:
+    lines = [f"[{r['matched_by']}] past goals: the right one shown {r['found']}/{r['asked']}; "
+             f"false cases {len(r['false_hits'])}; member answers changed {len(r['moved'])}; "
+             f"good and failed shown together: {'yes' if r['contrast'] else 'NO'}: "
+             f"{'PASS' if r['passed'] else 'FAIL'}"]
+    lines += [f"  miss: {q!r} wanted {w!r}, got {g}" for q, w, g in r["misses"]]
+    lines += [f"  false case: {q!r} -> {g}" for q, g in r["false_hits"]]
+    lines += [f"  MEMBERS CHANGED: {q!r}" for q in r["moved"]]
+    return "\n".join(lines)
+
 
 def build(conn: sqlite3.Connection) -> None:
     for p in PROVIDERS:
@@ -208,9 +326,9 @@ def main() -> int:
     from .core import MemoryStore
     st = MemoryStore(db_path=":memory:")
     emb = st._auto_resolve_embedder()
-    out = [report(run(None))]
+    out = [report(run(None)), report_cases(run_cases(None))]
     if emb is not None:
-        out.append(report(run(emb)))
+        out += [report(run(emb)), report_cases(run_cases(emb))]
     print("\n".join(out))
     return 0
 

@@ -9,6 +9,57 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.27.0] - 2026-12-22
+
+*See how it went last time.* An agent that puts several registry members to work on one goal can
+keep an account of it: the goal, who did which part, and how it turned out. The next lookup for
+something like it shows that account, failures as readily as successes. FornixDB keeps the account
+and nothing more: it picks nobody, ranks nobody and gives no scores. Update the server before the
+computers that sync with it.
+
+### Added
+- `registry goal "WHAT YOU WANT DONE"`: an agent that uses several members for one thing says so,
+  and later how it went: `registry goal done|partly|failed|wrong|dropped "what happened" --check
+  "how you know"`. What it starts, releases or records in between is filed under the goal. A
+  finished one is kept in one line: `registry goal done "GOAL" --with NAME="its part"`. Anyone may
+  add a second opinion (`registry goal g3f9c1 wrong "why"`), and the owner's, typed on a terminal,
+  counts ahead of the others. `registry goal` lists the latest. `registry map` shows the goals
+  being worked on. With a hosted registry, the server needs this version too.
+- A registry lookup shows past goals like the need: at most two, the best match and the best one
+  that went differently, with counts and never a rate. They change nothing in which members are
+  returned or in what order. Opening a goal shows them too.
+- Over MCP, `update_provider` has the action `goal`, and `record`, `start` and `release` are filed
+  under the caller's open goal. `find_provider(name="g3f9c1")` shows one goal.
+- `python -m fornixdb.capability_eval` also measures whether the right past goal is found.
+- `registry release NAME --outcome done|partly|declined|failed|wrong "a line more"`: say how a member did
+  its work in the same step that lets it go. What was asked is the reason given at
+  `registry start`. If the record is refused, the member is not released. Over MCP, `release`
+  takes `outcome` and `note`.
+- `registry remove-rule NAME`: the owner takes a limit line off a member, or its "needs the
+  owner's OK first". It asks about each line on a terminal. Until now a line could only be added.
+  With a hosted registry, the server needs this version too.
+
+### Changed
+- `registry map` and lookups count every member's outcomes in one read.
+- `brief` no longer slows down as a project gathers many rewritten notes: finding where each
+  thread stands now reads them once instead of comparing each with every other one. The answer
+  is the same; rows with the same time now come newest first.
+
+### Fixed
+- Words after `registry release NAME` were dropped without a word; the answer now says a note
+  needs an outcome, and how to record one.
+- `registry show` prints the note kept with an outcome.
+- The server refuses an IP address in a record, as it does in a reason.
+- A change the server refuses is answered "not kept" and the command exits 1; it used to say
+  "recorded" or "changed" first. An IP address in a reason, a request or a note is refused at
+  once on the computer it is written on.
+- A lookup no longer offers to start a member that was left down after its restarts failed.
+- Over MCP, a change made earlier that the server refused is now told, as on the command line.
+- `registry stop NAME` typed by a person on a terminal is recorded as the owner's, as a lift is;
+  before, it carried the store's own label.
+- `registry show` and `registry map` no longer say "can be started" about a member that was
+  stopped on purpose or gave up: only the owner lifts that.
+
 ## [1.26.0] - 2026-12-21
 
 *Say which AI agents should always run.* The capability registry can now hold which members should

@@ -423,6 +423,40 @@ class TestConnectorWrites(RegCase):
         self.assertIsNone(note)
         self.assertEqual(made(), before)
 
+    def test_a_rule_taken_off_goes_from_every_computer(self):
+        self.ch(self.lap, {"op": "set", "name": "tx", "fields": {
+            "rules": ["keep files local", "ask first"], "needs_ok": "yes"}})
+        self.ch(self.lap, {"op": "admit", "name": "tx", "own": ["keep files local"]},
+                by="owner")
+        self.fresh(self.desk)
+        _, note = self.ch(self.lap, {"op": "remove_rule", "name": "tx",
+                                     "rules": ["keep files local"], "needs_ok": True},
+                          by="owner")
+        self.assertIsNone(note)
+        self.fresh(self.desk)
+        for conn in (self.server_conn(), self.desk.conn, self.lap.conn):
+            p = cap.get(conn, "tx")
+            self.assertEqual([i["text"] for i in cap.rule_items(p)], ["ask first"])
+            self.assertFalse(p["needs_ok"])
+        self.assertEqual(cap.get(self.server_conn(), "tx")["limits_by"], "owner, on laptop")
+
+    def test_an_older_change_that_waited_does_not_bring_the_rule_back(self):
+        c = {"op": "set", "name": "tx", "fields": {"rules": ["keep files local"]}}
+        self.ch(self.lap, c)
+        self.ch(self.lap, {"op": "remove_rule", "name": "tx",
+                           "rules": ["keep files local"]}, by="owner")
+        with self.assertRaises(rs.Refused):
+            rs.server_change(self.server_conn(), c, by="o", computer="desktop",
+                             op_id=uuid.uuid4().hex, age=600)
+        self.assertEqual(cap.rule_items(cap.get(self.server_conn(), "tx")), [])
+
+    def test_a_connector_cannot_take_a_rule_off(self):
+        self.ch(self.lap, {"op": "set", "name": "tx", "fields": {"rules": ["ask first"]}})
+        with self.assertRaises(rs.Refused) as e:
+            self.web({"op": "remove_rule", "name": "tx", "rules": ["ask first"]})
+        self.assertEqual(e.exception.status, 403)
+        self.assertEqual(len(cap.rule_items(cap.get(self.server_conn(), "tx"))), 1)
+
     def test_a_connector_cannot_decline(self):
         self.web({"op": "set", "name": "tx", "fields": {"purpose": "x"}})
         with self.assertRaises(rs.Refused) as e:
@@ -748,6 +782,41 @@ class TestOneMirrorOneServer(RegCase):
 class TestMovingUp(_OwnSharedTier, SyncCase):
     MODE = "push"
 
+    def test_goals_kept_with_no_server_move_up_with_their_parts(self):
+        from fornixdb import registry_goal as rg
+        lap = self.machine("laptop")
+        self.sync("laptop")
+        cap.add(lap.conn, "tx", purpose="turns speech into text", location=place("laptop"))
+        cap.confirm(lap.conn, "tx", by="owner")
+        g = rg.closed_goal(lap.conn, "weekly report with charts", "failed",
+                           [("tx", "type up the notes")], by="agent a", note="see 10.0.0.5")
+        rg.verdict(lap.conn, g["uid"], "partly", by="owner", owner=True)
+        cfg, here = sy.load(lap._db_path), cap.this_computer(lap.conn)
+        # one more made while the server is away: it waits, and arrives once
+        with mock.patch("fornixdb.registry_sync._post", side_effect=rs.Unreachable("no")):
+            w, _ = rs.change(lap.conn, cfg, {"op": "goal", "goal": "another", "result": "done",
+                                             "with": [["tx", "again"]]}, by="agent a", here=here)
+            o, _ = rs.change(lap.conn, cfg, {"op": "goal", "goal": "a third"}, by="b", here=here)
+            rs.change(lap.conn, cfg, {"op": "record", "name": "tx", "outcome": "done",
+                                      "request": "once", "goal": o["uid"]}, by="b", here=here)
+            rs.change(lap.conn, cfg, {"op": "verdict", "uid": g["uid"], "result": "done",
+                                      "note": "after all"}, by="agent a", here=here)
+        self.assertIsNone(rs.refresh(lap.conn, cfg, here=here, force=True))
+        srv = self.hub.mcp_for(RegCase._principal(None, "laptop")).store.conn
+        for conn in (srv, lap.conn):
+            got = rg.get(conn, g["uid"])
+            self.assertEqual([(v["by"], v["result"], v["note"]) for v in got["verdicts"]],
+                             [("agent a [laptop]", "failed", None),
+                              ("owner, on laptop", "partly", None),
+                              ("agent a [laptop]", "done", "after all")])
+            self.assertEqual((rg.result(got), got["by"]), ("partly", "agent a [laptop]"))
+            self.assertEqual([p["request"] for p in rg.parts(conn, g["uid"])],
+                             ["type up the notes"])
+            self.assertEqual([p["request"] for p in rg.parts(conn, w["uid"])], ["again"])
+            self.assertEqual([p["request"] for p in rg.parts(conn, o["uid"])], ["once"])
+            self.assertEqual(len(rg.latest(conn)), 3)
+        self.assertTrue(cap.find(lap.conn, "weekly report with charts")["cases"])
+
     def test_first_computer_moves_up_as_it_is_then_others_offer_proposals(self):
         lap = self.machine("laptop")
         self.sync("laptop")
@@ -1064,6 +1133,31 @@ class TestLoop2Sync(RegCase):
         with self.assertRaises(rs.Refused):
             self.web({"op": "use", "name": "px", "why": "it is on 192.168.1.20"})
 
+    def test_no_ip_address_in_a_record(self):
+        for bad in ({"request": "ask 192.168.1.20"}, {"request": "x", "note": "at ::1"}):
+            with self.assertRaises(rs.Refused):
+                self.web({"op": "record", "name": "px", "outcome": "done", **bad})
+        self.assertEqual(cap.records(self.server_conn(), "px"), [])
+
+    def test_an_outcome_at_release_reaches_the_server(self):
+        from fornixdb import registry_run as rr
+        self.ch(self.desk, {"op": "use", "name": "px", "why": "sort"}, by="r")
+        self.fresh(self.desk)               # the use comes back marked with its computer
+        with self.assertRaises(cap.RegistryError):      # and the use stays
+            rr.let_go(self.desk.conn, lambda c: self.ch(self.desk, c, by="r"), "px", by="r",
+                      by_uid=None, here="desktop", outcome="done", note="on 10.0.0.5")
+        self.assertEqual(self.uses(self.server_conn()), [("r [desktop]", True)])
+        rec = rr.outcome_change(self.desk.conn, "px", "done", "all of it", by="r",
+                                here="desktop")
+        with self.offline():
+            self.ch(self.desk, rec, by="r")
+            self.ch(self.desk, {"op": "release", "name": "px"}, by="r")
+        self.fresh(self.desk)
+        for conn in (self.server_conn(), self.desk.conn):
+            self.assertEqual([(r["outcome"], r["request"], r["note"])
+                              for r in cap.records(conn, "px")], [("done", "sort", "all of it")])
+        self.assertEqual(self.uses(self.server_conn()), [("r [desktop]", False)])
+
     def start_and_report(self, alive_for):
         from fornixdb import registry_run as rr
         rr.starting(self.lap.conn, "tx", by="keeper", here="laptop")
@@ -1271,3 +1365,276 @@ class TestLoop2Sync(RegCase):
             m.store.close()
         self.assertIn("stopped on purpose by owner", said)
         self.assertEqual(self.lap.conn.execute("SELECT COUNT(*) FROM reg_run").fetchone()[0], 0)
+
+    # ---- a release with its outcome
+
+    def no_records(self):
+        """A server that refuses every record, and nothing else."""
+        real = rs._server_apply
+
+        def refuse(conn, c, op, **kw):
+            if op == "record":
+                raise rs.Refused("not today", 409)
+            return real(conn, c, op, **kw)
+        return mock.patch.object(rs, "_server_apply", refuse)
+
+    def let_go(self, st, **kw):
+        from fornixdb import registry_run as rr
+        return rr.let_go(st.conn, lambda c: self.ch(st, c, by="r"), "px", by="r", by_uid=None,
+                         here=self.here(st), outcome="done", **kw)
+
+    def test_a_refused_outcome_leaves_the_use_in_place(self):
+        self.ch(self.desk, {"op": "use", "name": "px", "why": "sort"}, by="r")
+        with self.no_records():
+            ok, lines, _ = self.let_go(self.desk)
+        self.assertFalse(ok)
+        self.assertIn("px was not released", lines[0])
+        self.assertEqual([u[1] for u in self.uses(self.server_conn())], [True])
+        for conn in (self.server_conn(), self.desk.conn):
+            self.assertEqual(cap.records(conn, "px"), [])
+
+    def test_a_server_back_between_the_two_is_not_answered_recorded(self):
+        self.ch(self.desk, {"op": "use", "name": "px", "why": "sort"}, by="r")
+        real, calls = rs.change, []
+
+        def first_offline(*a, **kw):
+            calls.append(1)
+            if len(calls) == 1:
+                with self.offline():
+                    return real(*a, **kw)
+            return real(*a, **kw)
+        with self.no_records(), mock.patch.object(rs, "change", first_offline):
+            ok, lines, _ = self.let_go(self.desk)
+        text = "\n".join(lines)
+        self.assertTrue(ok)
+        self.assertNotIn("; recorded", text)
+        self.assertIn("the outcome was not recorded", text)
+        self.assertIn("not today", text)
+
+    def test_offline_the_outcome_waits_and_arrives(self):
+        self.ch(self.desk, {"op": "use", "name": "px", "why": "sort"}, by="r")
+        with self.offline():
+            ok, lines, note = self.let_go(self.desk)
+        self.assertIn("recorded: done", lines[0])
+        self.assertIn("kept on this computer", note)
+        self.fresh(self.desk)
+        self.assertEqual([r["request"] for r in cap.records(self.server_conn(), "px")], ["sort"])
+
+    def test_an_ip_address_is_refused_where_it_is_written(self):
+        for c in ({"op": "record", "outcome": "done", "request": "ssh 10.0.0.5"},
+                  {"op": "record", "outcome": "done", "request": "x", "note": "at 10.0.0.5"},
+                  {"op": "use", "why": "reach 10.0.0.5"}, {"op": "hold", "why": "10.0.0.5"}):
+            with self.assertRaises(cap.RegistryError) as e:
+                self.ch(self.desk, {**c, "name": "px"})
+            self.assertIn("v1.2.3.4", str(e.exception))
+        self.assertEqual(cap.records(self.desk.conn, "px"), [])
+        self.ch(self.desk, {"op": "record", "name": "px", "outcome": "done",
+                            "request": "check v1.26.0.1"})
+        self.assertEqual(len(cap.records(self.server_conn(), "px")), 1)
+
+    def test_a_refused_record_is_not_answered_recorded(self):
+        import contextlib
+        import io
+        from fornixdb.adapters.mcp_server import FornixMCP
+        from fornixdb.cli import main as cli_main
+        self.fresh(self.lap)
+        out, err = io.StringIO(), io.StringIO()
+        with self.no_records():
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = cli_main(["--db", str(self.lap._db_path), "--no-shared", "registry",
+                               "record", "px", "sort", "--outcome", "done"])
+            self.assertEqual((rc, out.getvalue()), (1, ""))
+            self.assertIn("not kept: the server refused it: not today", err.getvalue())
+            m = FornixMCP(db_path=self.lap._db_path, shared=False)
+            try:
+                said = m.update_provider("px", "record", outcome="done", request="sort")
+            finally:
+                m.store.close()
+        self.assertIn("not recorded", said)
+        self.assertNotIn("recorded for", said)
+
+    # ---- goals
+
+    def test_a_goal_made_on_one_computer_is_seen_on_every_one(self):
+        from fornixdb import registry_goal as rg
+        g, note = self.ch(self.desk, {"op": "goal", "goal": "weekly report"}, by="r")
+        self.assertIsNone(note)
+        with self.offline():
+            self.ch(self.desk, {"op": "record", "name": "px", "outcome": "done",
+                                "request": "sort", "goal": g["uid"]}, by="r")
+            self.ch(self.desk, {"op": "verdict", "uid": g["uid"], "result": "done"}, by="r")
+        self.fresh(self.desk)
+        self.fresh(self.lap)
+        for conn in (self.server_conn(), self.desk.conn, self.lap.conn):
+            got = rg.get(conn, g["uid"])
+            self.assertEqual(rg.result(got), "done")
+            self.assertTrue(got["closed"])
+            self.assertEqual([p["name"] for p in rg.parts(conn, g["uid"])], ["px"])
+        # another computer's session of the same name is not the arranger
+        self.ch(self.lap, {"op": "verdict", "uid": g["uid"], "result": "failed"}, by="r")
+        self.assertEqual(rg.result(rg.get(self.server_conn(), g["uid"])), "disputed")
+
+    def test_a_fetched_goal_is_still_the_arrangers(self):
+        from fornixdb import registry_goal as rg
+        g, _ = self.ch(self.desk, {"op": "goal", "goal": "weekly report"}, by="r")
+        self.fresh(self.desk)                   # now "r [desktop]"
+        self.fresh(self.lap)
+        self.assertEqual(rg.mine(self.desk.conn, by="r", here="desktop")["uid"], g["uid"])
+        self.assertIsNone(rg.mine(self.lap.conn, by="r", here="laptop"))
+
+    def test_goal_times_are_on_the_readers_clock(self):
+        from fornixdb import registry_goal as rg
+        g, _ = self.ch(self.desk, {"op": "goal", "goal": "weekly report"}, by="r")
+        self.ch(self.desk, {"op": "verdict", "uid": g["uid"], "result": "done"}, by="r")
+        snap = rs.snapshot(self.server_conn())
+        snap["now"] -= 5000                     # a server 5000 s behind this computer
+        cols, row = (snap["tables"]["reg_goal"][k] for k in ("cols", "rows"))
+        was = dict(zip(cols, row[0]))
+        rs.replace_mirror(self.lap.conn, snap, "laptop")
+        for k in ("began", "touched", "closed"):
+            self.assertAlmostEqual(rg.get(self.lap.conn, g["uid"])[k], was[k] + 5000, delta=60)
+
+    def test_a_hosted_login_opens_a_goal_and_is_never_the_owner(self):
+        from fornixdb import registry_goal as rg
+        out = self.web({"op": "goal", "goal": "plan", "by_uid": "f" * 32})
+        g = rg.get(self.server_conn(), out["uid"])
+        self.assertEqual((g["by_uid"], g["hosted"]), (None, 1))
+        self.web({"op": "verdict", "uid": g["uid"], "result": "done"})
+        text = "\n".join(rg.case_lines(self.server_conn(), rg.get(self.server_conn(), g["uid"])))
+        self.assertEqual(text.count("(a hosted login)"), 2)
+        with self.assertRaises(rs.Refused) as e:
+            self.web({"op": "owner_verdict", "uid": g["uid"], "result": "wrong"})
+        self.assertEqual(e.exception.status, 403)
+        self.fresh(self.lap)
+        self.ch(self.lap, {"op": "owner_verdict", "uid": g["uid"], "result": "wrong"}, by="owner")
+        self.assertEqual(rg.result(rg.get(self.server_conn(), g["uid"])), "wrong")
+
+    def case(self, st=None, **kw):
+        g, _ = self.ch(st or self.desk, {"op": "goal", "goal": "weekly report", "result": "done",
+                                         "with": [["px", "draw charts"]], **kw}, by="r")
+        return g
+
+    def test_nobody_files_a_part_under_anothers_goal(self):
+        from fornixdb import registry_goal as rg
+        g = self.case()
+        for op in ({"op": "record", "outcome": "wrong", "request": "anything"},
+                   {"op": "use", "why": "anything"}):
+            self.web({**op, "name": "px", "goal": g["uid"]})
+            self.ch(self.lap, {**op, "name": "px", "goal": g["uid"]}, by="r")
+        srv = self.server_conn()
+        self.assertEqual([p["request"] for p in rg.parts(srv, g["uid"])], ["draw charts"])
+        self.assertEqual(rg.using(srv, g["uid"]), [])
+        self.assertEqual(len(cap.records(srv, "px")), 3)       # each kept, as a plain record
+        # its arranger's late word still belongs to it
+        self.ch(self.desk, {"op": "record", "name": "px", "outcome": "failed",
+                            "request": "draw charts", "goal": g["uid"]}, by="r")
+        self.assertEqual([p["outcome"] for p in rg.parts(srv, g["uid"])], ["failed"])
+
+    def test_a_members_goal_takes_its_parts_from_a_new_session(self):
+        from fornixdb import registry_goal as rg
+        uid = cap.get(self.server_conn(), "px")["uid"]
+        g, _ = self.ch(self.desk, {"op": "goal", "goal": "weekly", "by_uid": uid}, by="s1")
+        self.ch(self.desk, {"op": "record", "name": "px", "outcome": "done", "request": "sort",
+                            "goal": g["uid"], "by_uid": uid}, by="s2")
+        self.assertEqual(len(rg.parts(self.server_conn(), g["uid"])), 1)
+
+    def test_a_login_cannot_lock_a_goal(self):
+        from fornixdb import registry_goal as rg
+        g, _ = self.ch(self.desk, {"op": "goal", "goal": "weekly report"}, by="r")
+        for n in range(8):
+            try:
+                self.web({"op": "verdict", "uid": g["uid"], "result": "wrong", "note": str(n)})
+            except rs.Refused:
+                pass
+        _, note = self.ch(self.desk, {"op": "verdict", "uid": g["uid"], "result": "done"}, by="r")
+        self.assertIsNone(note)
+        self.assertTrue(rg.get(self.server_conn(), g["uid"])["closed"])
+
+    def test_the_owner_closes_the_owners_goal_on_every_copy(self):
+        from fornixdb import registry_goal as rg
+        g, _ = self.ch(self.lap, {"op": "goal", "goal": "weekly report"}, by="owner")
+        self.ch(self.lap, {"op": "owner_verdict", "uid": g["uid"], "result": "done"}, by="owner")
+        for conn in (self.server_conn(), self.lap.conn):
+            self.assertTrue(rg.get(conn, g["uid"])["closed"])
+        self.fresh(self.lap)
+        got = rg.get(self.lap.conn, g["uid"])
+        self.assertTrue(got["closed"])
+        self.assertEqual([(v["by"], v["owner"], v["arranger"]) for v in got["verdicts"]],
+                         [("owner, on laptop", True, True)])
+
+    def test_a_fetched_goal_is_closed_by_its_arranger(self):
+        from fornixdb import registry_goal as rg
+        g, _ = self.ch(self.desk, {"op": "goal", "goal": "weekly report"}, by="r")
+        self.fresh(self.desk)                   # its writer reads "r [desktop]" now
+        with self.offline():
+            got, _ = self.ch(self.desk, {"op": "verdict", "uid": g["uid"], "result": "done"},
+                             by="r")
+        self.assertTrue(got["closed"])
+        self.assertTrue(got["verdicts"][0]["arranger"])
+
+    def test_a_goal_made_offline_keeps_its_date(self):
+        from fornixdb import registry_goal as rg
+        with self.offline():
+            g, _ = self.ch(self.desk, {"op": "goal", "goal": "weekly report"}, by="r")
+            self.ch(self.desk, {"op": "verdict", "uid": g["uid"], "result": "done"}, by="r")
+        with self.desk.conn as c:
+            c.execute("UPDATE reg_outbox SET at = at - 345600")
+        self.fresh(self.desk)
+        got = rg.get(self.server_conn(), g["uid"])
+        for t in (got["began"], got["closed"], got["verdicts"][0]["at"]):
+            self.assertAlmostEqual(time.time() - t, 345600, delta=120)
+
+    def test_an_older_remove_rule_that_waited_is_refused(self):
+        self.ch(self.lap, {"op": "set", "name": "px", "fields": {"rules": ["ask first"]}})
+        with self.assertRaises(rs.Refused) as e:
+            rs.server_change(self.server_conn(), {"op": "remove_rule", "name": "px",
+                                                  "rules": ["ask first"]}, by="owner [desktop]",
+                             computer="desktop", op_id="old", age=86400)
+        self.assertIn("newer change", str(e.exception))
+
+    def test_a_refused_goal_change_names_the_goal(self):
+        text = rs.refused_lines([{"change": {"op": "verdict", "uid": "3f9c1" + "0" * 27},
+                                  "why": "no"}])[0]
+        self.assertIn("(verdict g3f9c1)", text)
+
+    def test_a_past_goal_is_found_from_another_computer(self):
+        g, _ = self.ch(self.desk, {"op": "goal", "goal": "weekly report with charts",
+                                   "result": "failed", "with": [["px", "draw charts"]]}, by="r")
+        self.assertIsNone(cap.find(self.lap.conn, "weekly report with charts")["cases"])
+        self.fresh(self.lap)
+        got = cap.find(self.lap.conn, "weekly report with charts")["cases"]
+        self.assertEqual([(x["uid"], x["result"]) for x in got["shown"]], [(g["uid"], "failed")])
+
+    def test_a_goal_holds_no_ip_address(self):
+        g = self.case()
+        one = {"op": "goal", "goal": "x", "result": "done", "with": [["px", None]]}
+        said = {"op": "verdict", "uid": g["uid"], "result": "wrong"}
+        for c in ({**one, "note": "at 10.0.0.5"}, {**said, "note": "at 10.0.0.5"},
+                  {**said, "check": "ping 10.0.0.5"},
+                  {**said, "op": "owner_verdict", "note": "at 10.0.0.5"},
+                  {**said, "op": "owner_verdict", "check": "ping 10.0.0.5"},
+                  {"op": "goal", "goal": "fix 10.0.0.5"},
+                  {"op": "goal", "goal": "x", "result": "done", "with": [["px", "at 10.0.0.5"]]},
+                  {"op": "goal", "goal": "x", "result": "done", "with": [["px", None]],
+                   "check": "ping 10.0.0.5"}):
+            with self.assertRaises(cap.RegistryError):
+                self.ch(self.desk, c)
+            with self.assertRaises(rs.Refused) as e:
+                rs.server_change(self.server_conn(), c, by="r [desktop]", computer="desktop",
+                                 op_id=uuid.uuid4().hex)
+            self.assertIn("no IP addresses", str(e.exception))
+
+    def test_a_goal_never_makes_a_waited_stop_late(self):
+        with self.offline():
+            self.ch(self.desk, {"op": "hold", "name": "px", "why": "moving"}, by="r")
+        g, _ = self.ch(self.lap, {"op": "goal", "goal": "report", "result": "done",
+                                  "with": [["px", "sort"]]}, by="q")
+        self.fresh(self.desk)
+        self.assertTrue(cap.get(self.server_conn(), "px")["held_at"])
+
+    def test_an_older_server_refuses_a_goal_and_the_copy_is_put_back(self):
+        from fornixdb import registry_goal as rg
+        with mock.patch.object(rs, "OPS", tuple(o for o in rs.OPS if o != "goal")):
+            _, note = self.ch(self.desk, {"op": "goal", "goal": "weekly report"}, by="r")
+        self.assertIn("needs a newer FornixDB", note)
+        self.assertEqual(rg.latest(self.desk.conn), [])

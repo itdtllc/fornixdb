@@ -9,6 +9,7 @@ import os
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -68,6 +69,18 @@ class RunCase(unittest.TestCase):
 
     def names(self, res, key):
         return [i["name"] for i in res[key]]
+
+    def cli(self, *words, tty=False, answers=()):
+        out, err = io.StringIO(), io.StringIO()
+        stdin = io.StringIO("")
+        stdin.isatty = lambda: tty
+        out.isatty = lambda: tty
+        with mock.patch("sys.stdin", stdin), mock.patch("sys.stdout", out), \
+                mock.patch("sys.stderr", err), \
+                mock.patch("builtins.input", side_effect=list(answers)), \
+                mock.patch("fornixdb.capability.this_computer", return_value=self.comp):
+            rc = cli_main(["--db", str(self.path), "--no-shared", "registry", *words])
+        return rc, out.getvalue(), err.getvalue()
 
 
 class MigrationTest(RunCase):
@@ -711,18 +724,6 @@ class NoKeeperTest(RunCase):
 
 
 class CliTest(RunCase):
-    def cli(self, *words, tty=False, answers=()):
-        out, err = io.StringIO(), io.StringIO()
-        stdin = io.StringIO("")
-        stdin.isatty = lambda: tty
-        out.isatty = lambda: tty
-        with mock.patch("sys.stdin", stdin), mock.patch("sys.stdout", out), \
-                mock.patch("sys.stderr", err), \
-                mock.patch("builtins.input", side_effect=list(answers)), \
-                mock.patch("fornixdb.capability.this_computer", return_value=self.comp):
-            rc = cli_main(["--db", str(self.path), "--no-shared", "registry", *words])
-        return rc, out.getvalue(), err.getvalue()
-
     def test_start_is_an_action_only_before_a_name(self):
         self.member("photos", run="on-demand")
         rc, out, _ = self.cli("start", "a", "build")
@@ -767,8 +768,138 @@ class CliTest(RunCase):
         self.assertEqual((p["held_at"], p["lifts"]), (None, 1))
         self.assertEqual(self.conn.execute("SELECT by, by_uid FROM reg_use").fetchone()[:],
                          ("owner", None))
-        rc, out, _ = self.cli("release", "notes", tty=True)     # and the owner's to release
+        with mock.patch("fornixdb.tasks.session_id", return_value=None):
+            rc, out, _ = self.cli("release", "notes", tty=True)     # the owner's to release
         self.assertIn("released notes", out)
+
+    def test_a_stop_typed_on_a_terminal_is_the_owners(self):
+        self.member("notes", run="always")
+        with mock.patch("fornixdb.tasks.session_id", return_value=None):
+            self.cli("stop", "notes", "moving", tty=True)
+        self.assertEqual(cap.get(self.conn, "notes")["held_by"], "owner")
+
+    def test_a_stop_run_by_a_session_is_not_the_owners(self):
+        for n, kw in (("notes", {"tty": True}), ("photos", {})):
+            self.member(n, run="always")
+            with mock.patch("fornixdb.tasks.session_id", return_value="abcd1234ef"):
+                self.cli("stop", n, "moving", **kw)
+            self.assertIn("session abcd1234", cap.get(self.conn, n)["held_by"])
+        self.member("report", run="always")
+        with mock.patch("fornixdb.tasks.session_id", return_value=None):
+            self.cli("stop", "report", "x")             # no terminal
+            self.assertNotEqual(cap.get(self.conn, "report")["held_by"], "owner")
+
+    def test_one_left_down_does_not_say_it_can_be_started(self):
+        self.member("notes", run="always")
+        self.member("photos", run="on-demand")
+        self.cli("stop", "notes", "moving")
+        for text in (self.cli("show", "notes")[1], self.cli("map")[1]):
+            line = next(x for x in text.splitlines() if "not running" in x
+                        and "photos" not in x)
+            self.assertNotIn("can be started", line)
+        self.assertIn("can be started", self.cli("show", "photos")[1])
+
+    def test_one_that_gave_up_does_not_say_it_can_be_started(self):
+        self.member("notes", run="always")
+        now = time.time()
+        self.up("notes", "s1", now - 400)
+        self.down("s1", now - 390)
+        rr.starting(self.conn, "notes", by="a", here=self.comp, now=now - 380)
+        self.up("notes", "s2", now - 370)
+        self.down("s2", now - 300)
+        text = self.cli("show", "notes")[1]
+        self.assertIn("gave up", text)
+        self.assertNotIn("can be started", text)
+        self.assertNotIn("can be started", self.cli("map")[1])
+        found = self.cli("the notes session")[1]        # the screen an agent decides from
+        self.assertIn("notes", found)
+        self.assertNotIn("can be started", found)
+        self.assertNotIn("start:", found)
+
+    def recs(self, name="photos"):
+        return [(r["outcome"], r["request"], r["note"], r["by"])
+                for r in cap.records(self.conn, name)]
+
+    def test_release_with_an_outcome_records_what_was_asked(self):
+        self.member("photos", run="on-demand")
+        _, out, _ = self.cli("--by", "report", "start", "photos", "sort the batch")
+        self.assertIn("registry release photos --outcome", out)
+        rc, out, err = self.cli("--by", "report", "release", "photos", "--outcome", "Partly",
+                                "skipped 12 raw files")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("released photos; recorded: partly.", out)
+        self.assertNotIn("registry record", out)
+        want = [("partly", "sort the batch", "skipped 12 raw files", "report")]
+        self.assertEqual(self.recs(), want)
+        self.assertIn("sort the batch (by report); skipped 12 raw files",
+                      self.cli("show", "photos")[1])
+        # sent again: nothing to release, so nothing more is recorded
+        _, out, _ = self.cli("--by", "report", "release", "photos", "--outcome", "done")
+        self.assertIn("the outcome was not recorded", out)
+        self.assertEqual(self.recs(), want)
+
+    def test_an_outcome_never_uses_someone_elses_use(self):
+        self.member("photos", run="on-demand")
+        self.cli("--by", "report", "start", "photos", "sort the batch")
+        self.cli("--by", "other", "release", "photos", "--outcome", "failed")
+        self.assertEqual(self.recs(), [])
+
+    def test_a_bad_outcome_or_note_releases_nothing(self):
+        self.member("photos", run="on-demand")
+        self.cli("--by", "report", "start", "photos", "sort the batch")
+        for bad in (("--outcome", "great"),
+                    ("--outcome", "done", "key AKIAIOSFODNN7EXAMPLE")):
+            rc, _, err = self.cli("--by", "report", "release", "photos", *bad)
+            self.assertNotEqual(rc, 0)
+            self.assertIn("registry:", err)
+        self.assertEqual(self.recs(), [])
+        self.assertIsNone(self.conn.execute("SELECT ended FROM reg_use").fetchone()[0])
+
+    def test_a_release_without_an_outcome_says_how_to_record_one(self):
+        self.member("photos", run="on-demand")
+        self.cli("start", "photos")
+        _, out, _ = self.cli("release", "photos", "it", "went", "well")
+        self.assertIn("released photos.", out)
+        self.assertIn("your note was not kept: it needs an outcome", out)
+        self.assertEqual(self.recs(), [])
+
+    def test_an_outcome_said_without_the_flag_counts(self):
+        self.member("photos", run="on-demand")
+        self.cli("start", "photos", "sort")
+        _, out, _ = self.cli("release", "photos", "partly", "skipped 12")
+        self.assertIn("recorded: partly", out)
+        self.assertEqual(self.recs()[0][:3], ("partly", "sort", "skipped 12"))
+
+    def test_what_needs_an_outcome_is_not_dropped(self):
+        self.member("photos", run="on-demand")
+        self.cli("start", "photos", "sort")
+        rc, _, err = self.cli("release", "photos", "--rule-cited")
+        self.assertEqual(rc, 2)
+        self.assertIn("was not released", err)
+        self.assertIsNone(self.conn.execute("SELECT ended FROM reg_use").fetchone()[0])
+
+    def test_of_two_uses_the_one_asked_for_last_says_what_was_asked(self):
+        self.member("photos", run="on-demand")
+        rr.use(self.conn, "photos", by="r", why="first")
+        uid = cap.get(self.conn, "photos")["uid"]
+        self.conn.execute("INSERT INTO reg_use(uid, by, why, began, renewed) "
+                          "VALUES (?, 'r [laptop]', 'older', 1, 1)", (uid,))
+        self.conn.commit()
+        c = rr.outcome_change(self.conn, "photos", "done", by="r", here=self.comp)
+        self.assertEqual(c["request"], "first")
+
+    def test_a_use_with_no_reason_still_records(self):
+        self.member("photos", run="on-demand")
+        self.cli("start", "photos")
+        self.cli("release", "photos", "--outcome", "done")
+        self.assertEqual(self.recs()[0][:3], ("done", "(what for was not said)", None))
+
+    def test_the_owners_release_records_as_the_owner(self):
+        self.member("photos", run="on-demand")
+        rr.use(self.conn, "photos", by="owner", why="sort")
+        with mock.patch("fornixdb.tasks.session_id", return_value=None):
+            self.cli("release", "photos", "--outcome", "done", tty=True)
+        self.assertEqual(self.recs(), [("done", "sort", None, "owner")])
 
     def test_the_one_who_stopped_it_does_not_lift_it(self):
         self.member("notes", run="always")
@@ -906,6 +1037,18 @@ class McpTest(RunCase):
         self.assertIn("registry:", m.update_provider("photos", "stop"))
         self.assertIn("own computer", m.update_provider("photos", "starting"))
         self.assertIn("which computer", m.find_provider(wanted=True))
+
+    def test_release_with_an_outcome_local_and_hosted(self):
+        self.member("photos", run="on-demand")
+        for hosted in (False, True):
+            m = self.mcp(hosted=hosted)
+            with mock.patch("fornixdb.capability.this_computer", return_value=self.comp):
+                m.update_provider("photos", "start", note="sort the batch")
+                said = m.update_provider("photos", "release", outcome="failed", note="no disk")
+            self.assertIn("released photos; recorded: failed.", said)
+        got = [(r["outcome"], r["request"], r["note"])
+               for r in cap.records(self.conn, "photos")]
+        self.assertEqual(got, [("failed", "sort the batch", "no disk")] * 2)
 
     def test_a_start_reads_the_hosts_session_list_first(self):
         self.member("notes", run="always")

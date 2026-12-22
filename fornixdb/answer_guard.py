@@ -51,7 +51,8 @@ MAX_REASON = 200
 READ_VERBS = frozenset({"recall", "timeline", "show", "lineage", "brief", "topics",
                         "stats", "projects", "secrets-scan", "errors", "task", "registry"})
 REGISTRY_WRITES = frozenset({"add", "set", "address", "seen", "record", "admit", "confirm",
-                             "decline", "retire", "rename", "capability", "settle"})
+                             "decline", "retire", "rename", "capability", "settle",
+                             "remove-rule", "goal"})
 TASK_READS = frozenset({"list", "show"})
 # long-running commands: their output over a lifetime is not one answer
 NOT_COUNTED = frozenset({"serve", "server", "watch", "feel"})
@@ -123,6 +124,9 @@ def guarded(verb: str | None, rest: list) -> bool:
     if verb == "projects":
         return "--apply" not in rest
     if verb == "registry":
+        if words[:1] == ["goal"]:
+            from .registry_goal import is_handle
+            return len(words) == 1 or (len(words) == 2 and is_handle(words[1]))
         return not (words and words[0] in REGISTRY_WRITES)
     if verb == "task":
         return not words or words[0] in TASK_READS

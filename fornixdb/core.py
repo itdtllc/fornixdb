@@ -1847,14 +1847,16 @@ class MemoryStore:
                       AND EXISTS (SELECT 1 FROM memory p WHERE p.superseded_by = m.id)
                       {pw}
                 )
-                SELECT * FROM tip t
-                WHERE t.event_time = (
-                    SELECT max(t2.event_time) FROM tip t2
-                    -- Case-folded so one project spelled two ways is ONE thread.
-                    -- `IS` (not `=`) keeps the unlabelled rows grouping together.
-                    WHERE t2.project IS t.project
-                       OR LOWER(TRIM(t2.project)) = LOWER(TRIM(t.project)))
-                ORDER BY t.event_time DESC LIMIT ?""",
+                -- Case-folded so one project spelled two ways is ONE thread; a
+                -- partition keeps the unlabelled (NULL) rows together. Ranked in
+                -- one pass: comparing each tip with every other one was quadratic.
+                , ranked AS (
+                    SELECT id, RANK() OVER (PARTITION BY LOWER(TRIM(project))
+                                            ORDER BY event_time DESC) AS place
+                    FROM tip)
+                SELECT m.* FROM memory m JOIN ranked r ON r.id = m.id
+                WHERE r.place = 1
+                ORDER BY m.event_time DESC, m.id DESC LIMIT ?""",
             [*pp, limit])]
         for r in rows:
             chain = self._mainline(r["id"], STATUS_TIP_MAX_EDITIONS)

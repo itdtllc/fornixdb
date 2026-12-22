@@ -8,11 +8,11 @@
 
 ## What's new
 
-**Say which AI agents should always run (1.26.0).** Your registry can now say which of your AI sessions should always be running and which start only when another agent needs them. The one member you choose on each computer, its keeper, asks the registry what should be running and starts it; FornixDB itself starts nothing. A member that keeps dying is restarted once, then left down for you to decide; one you stop on purpose stays down until you say otherwise. What only you can settle is listed at the top of `registry map`, and in one line of `brief`.
+**See how it went last time (1.27.0).** When an AI puts several of your agents and tools to work on one goal, it can now keep an account of it: what the goal was, who did which part, and how it turned out. The next AI with a goal like it sees that account beside its lookup, the failures as readily as the successes, and decides for itself. Anyone can add a second opinion, and yours counts ahead of the agents'. FornixDB only keeps the account: it picks nobody, ranks nobody and gives no scores.
 
-*For example:* a report agent needs a photo sorter that is not running. It runs `fornixdb registry start photo-sorter "sort the new batch"`, and the keeper on that computer sees it on its list and starts it. When the report agent is done, `fornixdb registry release photo-sorter`, and once nobody has used the sorter for half an hour the keeper asks it whether it can stop.
+*For example:* an agent has made the weekly report with a photo sorter and a chart maker. It records `fornixdb registry goal done "weekly report with charts" --with photo-sorter="sort the photos" --with chart-maker="draw six charts" --check "opened the PDF"`. A week later another agent asks `fornixdb registry "report with charts"` and sees who was used, for what, and that it worked, or that you later marked it wrong because two charts had the wrong axis.
 
-Already on 1.19.0 or later? `fornixdb upgrade 1.26.0` gets this version. Update your server first: it keeps who is using whom. [How to upgrade](#upgrading).
+Already on 1.19.0 or later? `fornixdb upgrade 1.27.0` gets this version. Update your server first: it keeps the goals for all your computers. [How to upgrade](#upgrading).
 
 **[Earlier what's new](WHATS_NEW.md)** · [every change, in detail](CHANGELOG.md)
 
@@ -78,7 +78,7 @@ active development branch and can change through the day; for a stable checkout,
 install a tagged release instead:
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.26.0"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.27.0"
 ```
 
 Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
@@ -118,7 +118,7 @@ replaced that day. It applies to tags only; your branches and files stay.)
    first, or rename the file, which Windows allows while it runs. In the
    environment's `Scripts` folder: `Rename-Item fornixdb-mcp.exe fornixdb-mcp.old.exe`
    (if pip then fails, rename it back).
-3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.26.0"`
+3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.27.0"`
 4. Restart your AI apps, and delete the renamed file.
 
 ## Semantic recall (on by default)
@@ -266,9 +266,11 @@ fornixdb registry admit --all              # every proposed member on one screen
 fornixdb registry map                      # every member, where it is, up or down
 ```
 
-A lookup matches the need loosely and filters the limits exactly: a provider whose data would leave the computer is never offered for `--data computer`, however well it matches, and a need nothing listed can meet gets "nothing listed". New entries are proposed until the owner confirms their limits, and an AI can only propose a change to a confirmed limit. FornixDB describes and never contacts, calls or chooses a provider; a listed limit is not a lock. The registry lives in the machine's shared tier, so every AI on the computer reads the same one. The MCP tools `find_provider` and `update_provider` are off by default (about 500 tokens in every prompt); `fornixdb tools enable find_provider` turns one on.
+A lookup matches the need loosely and filters the limits exactly: a provider whose data would leave the computer is never offered for `--data computer`, however well it matches, and a need nothing listed can meet gets "nothing listed". New entries are proposed until the owner confirms their limits, and an AI can only propose a change to a confirmed limit. FornixDB describes and never contacts, calls or chooses a provider; a listed limit is not a lock. The registry lives in the machine's shared tier, so every AI on the computer reads the same one. The MCP tools `find_provider` and `update_provider` are off by default (about 750 tokens in every prompt); `fornixdb tools enable find_provider` turns one on.
 
 `fornixdb registry map` is the whole system on one screen, for an AI that has just started: each member grouped by computer, what it is for, whether it is up, and how to start it if it isn't; `registry here` says which member the current session is. A member can run in more than one place: `transcriber` on `laptop` and on `desktop` are two entries sharing one **super identity**, each with its own **location** (`--place computer=desktop --place folder=~/work/transcriber`), and a lookup shows them as one answer with both places. Sessions report themselves through the hooks FornixDB already installs, so the map says "up, last active 5 min ago" or "down since 18:05", never more than was seen, and a `--start` line tells an AI how to bring a member up. Only lines the owner marks as their own when admitting a member are shown as rules; anything an AI writes is shown as a suggestion or a dated observation.
+
+**Several members for one goal.** `fornixdb registry goal "weekly report with charts"` opens a goal; what the agent then starts, releases or records is filed under it, and `registry goal done "sent on Friday" --check "opened the PDF"` closes it. Already finished? One line does it all: `registry goal done "GOAL" --with NAME="its part"`. A lookup then shows past goals like the need: at most two, the best match and the best one that went differently, with counts and never a success rate. They are what their writers said, not advice, and they never change which members a lookup returns or in what order.
 
 The design follows the service description and visibility models of the OASIS [*Reference Architecture Foundation for Service Oriented Architecture 1.0*](https://docs.oasis-open.org/soa-rm/soa-ra/v1.0/soa-ra.html) (SOA-RAF), adapted from services to AI agents. [INTEGRATION.md](INTEGRATION.md#the-capability-registry) says what is taken and what is adapted.
 

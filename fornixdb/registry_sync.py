@@ -51,14 +51,16 @@ AGE_SLACK = 5                  # seconds: ages are measured, so closer than this
 
 # the member tables the server's copy replaces, parents first
 MIRRORED = ("reg_super", "reg_capability", "reg_provider", "reg_alias", "reg_offer",
-            "reg_address", "reg_record", "reg_pending", "reg_use")
+            "reg_address", "reg_record", "reg_pending", "reg_use", "reg_goal")
 
 OPS = ("add", "set", "address", "seen", "record", "admit", "admit_all", "retire",
        "rename", "capability", "state", "adopt", "settle", "decline",
-       "use", "release", "hold", "lift")
+       "use", "release", "hold", "lift", "remove_rule",
+       "goal", "verdict", "owner_verdict")
 # only a computer's own token: not an assistant's, not a connector login
 COMPUTER_ONLY = frozenset({"admit", "admit_all", "retire", "rename", "address", "state",
-                           "adopt", "settle", "capability", "decline", "hold", "lift"})
+                           "adopt", "settle", "capability", "decline", "hold", "lift",
+                           "remove_rule", "owner_verdict"})
 
 _SHARED_SCHEMA = (
     """CREATE TABLE IF NOT EXISTS reg_remote_state (
@@ -236,6 +238,22 @@ def _no_ip(fields: dict) -> None:
                           "Use a host name or a session name instead", 409)
 
 
+def _no_ip_said(c: dict) -> None:
+    """The same for what a writer says about a member: why it is needed or
+    stopped, what was asked, how it went. Checked where it is written, so the
+    writer learns at once, and again by the server."""
+    keys = {"use": ("why",), "hold": ("why",), "record": ("request", "note"),
+            "goal": ("goal", "note", "check"), "verdict": ("note", "check"),
+            "owner_verdict": ("note", "check")}
+    if any(ip_in(part) for _, part in c.get("with") or ()):
+        raise Refused("the hosted registry holds no IP addresses: a part has one", 409)
+    for k in keys.get(c.get("op"), ()):
+        if ip_in(c.get(k)):
+            raise Refused(f"the hosted registry holds no IP addresses: the "
+                          f"{'reason' if k == 'why' else k} has one. Use a host name or a "
+                          "session name instead (a version number passes as v1.2.3.4)", 409)
+
+
 # ------------------------------------------------------------- one change
 
 def _member(conn, name) -> sqlite3.Row | None:
@@ -285,13 +303,23 @@ def settle(conn, ids=None) -> int:
                             f"({', '.join('?' * len(ids))})", ids).rowcount if ids else 0
 
 
+def _goal_uid(c: dict) -> str | None:
+    g = c.get("goal")
+    return g if isinstance(g, str) and re.fullmatch(r"[0-9a-f]{32}", g) else None
+
+
 def dispatch(conn, c: dict, by: str | None, *, hold: bool = False,
-             here: str | None = None) -> dict:
+             here: str | None = None, made: float | None = None,
+             stamp: str | None = None) -> dict:
     """Apply one change with capability.py's own functions. The same code runs
     on a computer's mirror and on the server; the checks of who may do what
     are the server's (server_change). `here`: the computer this runs on, None
-    on the server."""
+    on the server. `made`: when a change that waited was made, for what a goal
+    says of itself. `stamp`: the owner's name on a verdict."""
+    from . import registry_goal as rg
     op = c.get("op")
+    under = rg.takes(conn, _goal_uid(c), by=by, by_uid=c.get("by_uid"), here=here) \
+        if op in ("record", "use") else None        # another's goal: kept, but no part of it
     name = c.get("name")
     f = dict(c.get("fields") or {})
     if op == "add":
@@ -314,7 +342,7 @@ def dispatch(conn, c: dict, by: str | None, *, hold: bool = False,
     if op == "record":
         return cap.record(conn, name, c.get("outcome") or "", c.get("request") or "", by=by,
                           rule_cited=bool(c.get("rule_cited")), note=c.get("note"),
-                          memory_id=c.get("memory_id"))
+                          memory_id=c.get("memory_id"), goal=under, made=made)
     if op == "admit":
         return cap.confirm(conn, name, by=by or "owner", own=c.get("own") or (),
                            add=c.get("add") or ())
@@ -322,6 +350,20 @@ def dispatch(conn, c: dict, by: str | None, *, hold: bool = False,
         return cap.confirm_all(conn, list(c.get("names") or []), by=by or "owner")
     if op == "decline":
         return cap.decline(conn, name, by=by or "owner")
+    if op in ("goal", "verdict", "owner_verdict"):
+        kw = {"by": by or "unknown", "by_uid": c.get("by_uid"), "here": here, "now": made,
+              "hosted": bool(c.get("hosted"))}
+        if op == "goal" and not c.get("result"):
+            return rg.open_goal(conn, c.get("goal"), uid=c.get("uid"), **kw)
+        kw.update(note=c.get("note"), check=c.get("check"))
+        if op == "goal":
+            return rg.closed_goal(conn, c.get("goal"), c["result"], c.get("with") or (),
+                                  uid=c.get("uid"), **kw)
+        return rg.verdict(conn, c.get("uid"), c.get("result"), owner=op == "owner_verdict",
+                          stamp=stamp, **kw)
+    if op == "remove_rule":
+        return cap.remove_rule(conn, name, c.get("rules") or (),
+                               needs_ok=bool(c.get("needs_ok")), by=by or "owner")
     if op == "retire":
         return cap.retire(conn, name, by=by)
     if op == "rename":
@@ -340,7 +382,8 @@ def dispatch(conn, c: dict, by: str | None, *, hold: bool = False,
             return rr.lift(conn, name, by=by)
         if op == "use":
             return rr.use(conn, name, by=by or "unknown", by_uid=c.get("by_uid"),
-                          why=c.get("why"), hosted=bool(c.get("hosted")), here=here)
+                          why=c.get("why"), hosted=bool(c.get("hosted")), here=here,
+                          goal=under, made=made)
         ended = rr.release(conn, name, by=by or "unknown", by_uid=c.get("by_uid"), here=here)
         return {**cap.get(conn, name), "ended": ended}
     raise cap.RegistryError(f"unknown registry change {op!r}")
@@ -369,6 +412,10 @@ def server_change(conn, c: dict, *, by: str, computer: str | None, op_id: str,
         raise Refused({"admit": "only the owner admits, on one of the owner's computers",
                        "decline": "only the owner declines a change, on one of the owner's "
                                   "computers",
+                       "remove_rule": "only the owner removes a limit line, on one of the "
+                                      "owner's computers",
+                       "owner_verdict": "only one of the owner's computers says how a goal "
+                                        "went as the owner",
                        "admit_all": "only the owner admits, on one of the owner's computers",
                        "address": "only the computer a member lives on sets its address",
                        "hold": "only one of the owner's computers stops a member on purpose",
@@ -417,12 +464,17 @@ def _server_apply(conn, c: dict, op: str, *, by, computer, made, login=None) -> 
     _no_ip(c.get("address") or {})
     if op == "address":
         _no_ip(c)
-    if op in ("use", "hold") and ip_in(c.get("why")):
-        raise Refused("the hosted registry holds no IP addresses: the reason has one. "
-                      "Use a host name or a session name instead", 409)
+    _no_ip_said(c)
     if op == "settle":
         p = dispatch(conn, c, by)
         return {"said": f"{p['settled']} conflict(s) settled", "settled": p["settled"]}
+    if op in ("goal", "verdict", "owner_verdict"):
+        # about no one member, so no member's last change moves with it
+        if computer is None:
+            c = {k: v for k, v in c.items() if k != "by_uid"}
+        g = dispatch(conn, {**c, "hosted": computer is None}, by, made=made,
+                     stamp=f"owner, on {computer}" if op == "owner_verdict" else None)
+        return {"said": "done", "uid": g["uid"]}
     row = _member(conn, name) if op not in ("admit_all", "capability") else None
     dropped = None
     if op == "add" and computer is None and c.get("address"):
@@ -447,7 +499,7 @@ def _server_apply(conn, c: dict, op: str, *, by, computer, made, login=None) -> 
         return {"said": f"listed {p['name']}" + (dropped or ""),
                 **({"address_dropped": True} if dropped else {})}
     if op in ("set", "address", "seen", "record", "admit", "retire", "rename",
-              "decline", "use", "release", "hold", "lift") and row is None:
+              "decline", "use", "release", "hold", "lift", "remove_rule") and row is None:
         raise Refused(f"no member named '{cap.clean_name(name)}' on the server", 409)
     if op == "address":
         home = _home(row)
@@ -455,9 +507,10 @@ def _server_apply(conn, c: dict, op: str, *, by, computer, made, login=None) -> 
             _conflict(conn, "address", row["name"], computer, c, by)
             raise Refused(f"only {home}, where {row['name']} lives, sets its address: this "
                           "claim is kept as a conflict for the owner", 409)
-    if op in ("set", "address", "admit", "retire", "rename", "decline", "hold", "lift"):
+    if op in ("set", "address", "admit", "retire", "rename", "decline", "hold", "lift",
+              "remove_rule"):
         _newer_first(conn, row, made)
-    if op in ("use", "release") and computer is None:
+    if op in ("use", "release", "record") and computer is None:
         # a login is not a member: what it claims to be is loop 4's
         c = {k: v for k, v in c.items() if k != "by_uid"}
     if op == "use":                 # the server's word, never the sender's
@@ -479,13 +532,13 @@ def _server_apply(conn, c: dict, op: str, *, by, computer, made, login=None) -> 
         if (cur or None) != (c.get("seen") or None):
             raise Refused(f"the change waiting on {row['name']} is not the one you were "
                           f"shown: run `registry {op} {row['name']}` again to see it", 409)
-    if op in ("admit", "admit_all", "decline"):
+    if op in ("admit", "admit_all", "decline", "remove_rule"):
         by = f"owner, on {computer}"
     # not one of the owner's computers: on an admitted member, or a proposed one
     # another login made, every field waits for the owner (start lines included)
     hold = op == "set" and computer is None and (
         row["status"] == "confirmed" or not _same_login(conn, row, by, login))
-    p = dispatch(conn, c, by, hold=hold)
+    p = dispatch(conn, c, by, hold=hold, made=made)
     if hold:
         return {"said": "proposed: the change waits for the owner's admission",
                 "name": p.get("name"), "pending": True}
@@ -682,7 +735,8 @@ def replace_mirror(conn, snap: dict, here: str | None, url: str | None = None) -
     def moved(v):               # a server's time, on this computer's clock
         return v + shift if isinstance(v, (int, float)) else v
     # the times compared with this computer's own clock
-    timed = {"reg_use": ("began", "renewed", "ended"), "reg_provider": ("held_at",)}
+    timed = {"reg_use": ("began", "renewed", "ended"), "reg_provider": ("held_at",),
+             "reg_goal": ("began", "touched", "closed")}
     with cap._writing(conn):
         live = conn.execute("SELECT p.uid, s.* FROM reg_state s JOIN reg_provider p "
                             "ON p.id = s.provider_id").fetchall()
@@ -797,6 +851,38 @@ def _move_aside(conn, name: str, computer: str, by: str) -> str | None:
     return new
 
 
+def _adopt_goal(conn, r: dict, computer: str) -> str | None:
+    """A goal kept before this computer had a server. Its writers gain their
+    computer, as every writer does here; a text the server may not hold is left
+    out and the goal stays. Returns its uid. Does not commit."""
+    from . import registry_goal as rg
+
+    def who(v):
+        s = _clean(v, 100) or "unknown"
+        return s if s.endswith("]") else f"{s} [{computer}]"
+
+    def when(v):
+        return v if isinstance(v, (int, float)) else None
+    uid = _goal_uid({"goal": r.get("uid")})
+    if not uid or when(r.get("began")) is None:
+        return None
+    try:
+        given = json.loads(r.get("verdicts") or "[]")
+    except (ValueError, TypeError):
+        given = []
+    vs = [{"result": v["result"], "at": when(v.get("at")) or r["began"],
+           "by": f"owner, on {computer}" if v.get("owner") else who(v.get("by")),
+           "note": _clean(v.get("note")), "check": _clean(v.get("check")),
+           **{k: True for k in ("owner", "arranger") if v.get(k)}}
+          for v in given if isinstance(v, dict) and v.get("result") in rg.RESULTS]
+    conn.execute("INSERT OR IGNORE INTO reg_goal(uid, goal, by, by_uid, hosted, began, touched, "
+                 "closed, verdicts) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)",
+                 (uid, _clean(r.get("goal")) or "(its line held an IP address or a credential)",
+                  who(r.get("by")), r.get("by_uid"), r["began"],
+                  when(r.get("touched")) or r["began"], when(r.get("closed")), json.dumps(vs)))
+    return uid
+
+
 def adopt(conn, c: dict, *, computer: str | None, by: str) -> dict:
     """A computer's own registry arrives. To a server with no members it moves
     up as it is: admitted members stay admitted, recorded as admitted on that
@@ -836,6 +922,7 @@ def adopt(conn, c: dict, *, computer: str | None, by: str) -> dict:
             conn.execute("INSERT OR IGNORE INTO reg_super(name, what, by, at) "
                          "VALUES (?, ?, ?, ?)", (r.get("name"), r.get("what"), r.get("by"),
                                                  r.get("at") or time.time()))
+        goals = {g for r in rows("reg_goal") if (g := _adopt_goal(conn, r, computer))}
         for p in rows("reg_provider"):
             old = p.get("id")
             if conn.execute("SELECT 1 FROM reg_provider WHERE uid = ?",
@@ -903,10 +990,13 @@ def adopt(conn, c: dict, *, computer: str | None, by: str) -> dict:
                               a.get("seen_at"), a.get("seen_by")))
             for rc in child_rows("reg_record", old):
                 conn.execute("INSERT INTO reg_record(provider_id, at, by, request, outcome, "
-                             "rule_cited, note, model_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                             (pid, rc.get("at"), rc.get("by"), rc.get("request"),
-                              rc.get("outcome"), rc.get("rule_cited") or 0, rc.get("note"),
-                              rc.get("model_version")))
+                             "rule_cited, note, model_version, goal) "
+                             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                             (pid, rc.get("at"), rc.get("by"),
+                              _clean(rc.get("request")) or cap.NOT_SAID,
+                              rc.get("outcome"), rc.get("rule_cited") or 0,
+                              _clean(rc.get("note")), rc.get("model_version"),
+                              rc.get("goal") if rc.get("goal") in goals else None))
             for pe in child_rows("reg_pending", old):
                 conn.execute("INSERT OR REPLACE INTO reg_pending VALUES (?, ?, ?, ?)",
                              (pid, pe.get("changes"), pe.get("by"), pe.get("at")))
@@ -1051,10 +1141,15 @@ def change(conn, cfg: dict | None, c: dict, *, by: str | None,
     applied here at once (lookups see it offline); with a server it is also
     queued and sent. `note` says when it waits to be sent, or that the
     server refused it."""
-    if c.get("op") == "add" and not c.get("uid"):
+    if c.get("op") in ("add", "goal") and not c.get("uid"):
         c = {**c, "uid": uuid.uuid4().hex}   # one identity on every copy
     c = fixed_places(c)
     check_writable(conn, cfg)
+    if cfg is not None:
+        try:
+            _no_ip_said(c)
+        except Refused as e:
+            raise cap.RegistryError(str(e)) from e
     try:
         res = dispatch(conn, c, by, here=here)
     except cap.RegistryError:
@@ -1108,6 +1203,16 @@ def refused(conn) -> list[dict]:
     return [{"change": json.loads(r["body"])["change"], "why": r["error"]} for r in rows]
 
 
+def refused_lines(rows: list[dict]) -> list[str]:
+    from .registry_goal import handle
+
+    def about(c):
+        return c.get("name") or (handle(c["uid"]) if c.get("uid") else "")
+    return [f"registry: the server refused a change made earlier "
+            f"({' '.join(filter(None, (r['change'].get('op'), about(r['change']))))}): "
+            f"{r['why']}" for r in rows]
+
+
 def _waiting_adds(conn) -> set:
     """Members added here whose change still waits in the outbox."""
     if not _has(conn, "reg_outbox"):
@@ -1118,6 +1223,15 @@ def _waiting_adds(conn) -> set:
         if c.get("op") == "add" and c.get("uid"):
             out.add(c["uid"])
     return out
+
+
+def _waiting_goals(conn) -> set:
+    """Goals opened here whose change still waits in the outbox."""
+    if not _has(conn, "reg_outbox"):
+        return set()
+    cs = [(json.loads(b) or {}).get("change") or {} for (b,) in
+          conn.execute("SELECT body FROM reg_outbox WHERE error IS NULL")]
+    return {c["uid"] for c in cs if c.get("op") == "goal" and c.get("uid")}
 
 
 def _adopt_once(conn, cfg: dict, here: str | None, timeout: float) -> None:
@@ -1131,7 +1245,12 @@ def _adopt_once(conn, cfg: dict, here: str | None, timeout: float) -> None:
     if prov and waiting:
         i = prov["cols"].index("uid")
         prov["rows"] = [r for r in prov["rows"] if r[i] not in waiting]
-    if tables.get("reg_provider", {}).get("rows"):
+    waiting = _waiting_goals(conn)          # the same for goals, and their parts
+    for t, col in (("reg_goal", "uid"), ("reg_record", "goal")):
+        if waiting and tables.get(t):
+            i = tables[t]["cols"].index(col)
+            tables[t]["rows"] = [r for r in tables[t]["rows"] if r[i] not in waiting]
+    if any(tables.get(t, {}).get("rows") for t in ("reg_provider", "reg_goal")):
         out = _post(cfg, {"change": {"op": "adopt", "computer": here, "tables": tables},
                           "op_id": uuid.uuid4().hex, "age": 0}, timeout)
         if out.get("refused"):

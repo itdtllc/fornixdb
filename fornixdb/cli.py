@@ -427,10 +427,14 @@ def _main(argv: list[str] | None = None) -> int:
     rgp.add_argument("words", nargs="*", metavar="NEED or ACTION NAME ...",
                      help="a need to look up (the default), or one of: map, here, list, show, "
                           "add, set, address, seen, record, admit (or confirm), decline, retire, "
+                          "remove-rule (the owner takes a limit line off), "
                           "rename, capability, conflicts, settle; start, release and stop NAME "
                           "(ask for a member to be running, say you are done with it, keep it "
                           "down on purpose); wanted, starting NAME, not-now NAME (for whoever "
-                          "starts members on a computer). With nothing: the map")
+                          "starts members on a computer); goal \"WHAT YOU WANT DONE\" (you "
+                          "are using several members for it), then goal done|partly|failed|"
+                          "wrong|dropped \"what happened\"; goal alone lists the latest, "
+                          "goal g3f9c1 shows one. With nothing: the map")
     rgp.add_argument("--kind", help="session, local-model, hosted-model, program, service, "
                                     "person (a filter when looking up)")
     rgp.add_argument("--nature", help="fixed, fuzzy or mixed")
@@ -463,7 +467,7 @@ def _main(argv: list[str] | None = None) -> int:
     rgp.add_argument("--good-at", help="what it does well")
     rgp.add_argument("--poor-at", help="what it does badly or not at all")
     rgp.add_argument("--example", action="append", help="an example request (repeatable)")
-    rgp.add_argument("--check", help="how to check its result")
+    rgp.add_argument("--check", help="how to check its result; goal: how you know how it went")
     rgp.add_argument("--describe-at", help="where to ask it what it offers, if it can say")
     rgp.add_argument("--model", help="the model behind it")
     rgp.add_argument("--model-version", help="that model's version")
@@ -471,10 +475,15 @@ def _main(argv: list[str] | None = None) -> int:
     rgp.add_argument("--computer", help="its computer (a filter when looking up)")
     rgp.add_argument("--method", help="address: message, mcp, http, command, folder, in-person")
     rgp.add_argument("--endpoint", help="address: session name, URL, command or path")
-    rgp.add_argument("--outcome", help="record: done, partly, declined, redirected, failed, wrong")
-    rgp.add_argument("--rule-cited", action="store_true", help="record: it cited a rule")
-    rgp.add_argument("--note", help="record: a line more")
+    rgp.add_argument("--outcome", help="record, release: done, partly, declined, redirected, "
+                                      "failed, wrong (goal takes its result as a word)")
+    rgp.add_argument("--rule-cited", action="store_true",
+                     help="record, release: it cited a rule")
+    rgp.add_argument("--note", help="record, release, goal: a line more")
     rgp.add_argument("--memory", type=int, help="record: a memory id with the detail")
+    rgp.add_argument("--with", dest="with_", action="append", metavar="NAME[=PART]",
+                     help="goal: a member that had a part, to record a finished goal in one "
+                          "line (repeatable): goal done \"GOAL\" --with NAME=\"its part\"")
     rgp.add_argument("--what-for", help="capability: what it is for")
     rgp.add_argument("--not-for", help="capability: what it is not for")
     rgp.add_argument("--confirmed", action="store_true",
@@ -1684,13 +1693,22 @@ def _task_run(args, store) -> int:
 
 _REG_ACTIONS = ("map", "here", "list", "show", "add", "set", "address", "seen", "record",
                 "confirm", "admit", "retire", "rename", "capability", "conflicts", "settle",
-                "decline", "start", "release", "stop", "wanted", "starting", "not-now")
+                "decline", "start", "release", "stop", "wanted", "starting", "not-now",
+                "remove-rule", "goal")
 _REG_WRITES = ("add", "set", "address", "seen", "record", "confirm", "admit", "retire",
                "rename", "capability", "settle", "decline", "start", "release", "stop",
-               "starting", "not-now")
+               "starting", "not-now", "remove-rule", "goal")
 # words a plain need may begin with ("start a build"): actions only when a
 # member's name follows (`wanted`: when nothing does)
 _REG_NEED_WORDS = ("start", "release", "stop", "wanted")
+
+
+def _registry_writes(action, words: list) -> bool:
+    """Does it change the registry? `goal` alone, or with one handle, only reads."""
+    from .registry_goal import is_handle
+    if action == "goal" and (not words or (len(words) == 1 and is_handle(words[0]))):
+        return False
+    return action in _REG_WRITES
 
 
 def _registry_action(words: list, conn) -> str | None:
@@ -1777,6 +1795,8 @@ def _registry_admit(cap, conn, name: str, send=None, fresh=None) -> int:
         ans = input(f"  {cap.rule_line(i)}\n  Is this your own rule? [y/N]: ").strip().lower()
         if ans in ("y", "yes"):
             own.append(i["text"])
+    if root:
+        print(f"To take one of your rules off: `registry remove-rule {p['name']}`")
     extra = input("A rule of your own to add (one line, Enter for none): ").strip()
     if input(f"\nAdmit {p['name']} with these limits? Type yes: ").strip().lower() != "yes":
         print("not admitted")
@@ -1822,6 +1842,41 @@ def _registry_decline(cap, conn, name: str, send=None, fresh=None) -> int:
               f"decides when it answers ({note})")
         return 0
     print(f"declined the change to {p['name']}")
+    return 0
+
+
+def _registry_remove_rule(cap, conn, name: str, send=None, fresh=None) -> int:
+    """The owner takes limit lines off a member, on a terminal: each is shown
+    with who wrote it, and nothing goes without a yes."""
+    if fresh:
+        stale = fresh()
+        if stale:
+            print(stale)
+    p = cap.get(conn, name)
+    items = cap.rule_items(p)
+    if not items and not p.get("needs_ok"):
+        print(f"{p['name']} has no limit lines to remove")
+        return 1
+    print(f"Limit lines on {p['name']}. Enter keeps a line.")
+    ask = lambda line: input(f"  {line}\n  Remove it? [y/N]: ").strip().lower() in ("y", "yes")
+    gone = [i["text"] for i in items if ask(cap.rule_line(i))]
+    ok = bool(p.get("needs_ok")) and ask("needs the owner's OK first")
+    n = len(gone) + ok
+    if not n:
+        print("nothing removed")
+        return 1
+    if input(f"\nRemove {n} line(s) from {p['name']}? Type yes: ").strip().lower() != "yes":
+        print("nothing removed")
+        return 1
+    c = {"op": "remove_rule", "name": name, "rules": gone, "needs_ok": ok}
+    _, note = send(c, "owner") if send else (cap.remove_rule(
+        conn, name, gone, needs_ok=ok, by="owner"), None)
+    if note and note.startswith("the server refused"):
+        print(f"not removed: {note}", file=sys.stderr)
+        return 1
+    print(f"removed {n} line(s) from {p['name']}")
+    if note:
+        print(note, file=sys.stderr)
     return 0
 
 
@@ -1874,7 +1929,7 @@ def _registry_ready(conn, cfg, action, here_comp, stores) -> str | None:
     from . import registry_sync as rs
     look = action in (None, "map", "here", "show", "start", "stop", "release", "wanted",
                       "starting", "not-now")
-    fetch = look or action in ("list", "conflicts", "settle")
+    fetch = look or action in ("list", "conflicts", "settle", "goal")
     return rs.ready(conn, cfg, here=here_comp, stores=[st.conn for _, st in stores],
                     look=look, fetch=fetch)
 
@@ -1913,6 +1968,80 @@ def _on_terminal() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
+def _typed_by_owner(args) -> bool:
+    """Typed by a person on a terminal, not run by a session."""
+    from .tasks import session_id
+    return _on_terminal() and not args.by and not session_id()
+
+
+def _registry_my_goal(args, conn, by, by_uid, here, *, current=True):
+    """The caller's goal, as itself or, typed on a terminal, as the owner.
+    `current`: only one that takes new parts, not one left open."""
+    from . import registry_goal as rg
+    look = rg.current if current else rg.mine
+    return look(conn, by=by, by_uid=by_uid, here=here) or (
+        look(conn, by="owner", here=here) if _typed_by_owner(args) else None)
+
+
+def _registry_goal_owner(args, goal) -> str | None:
+    """"owner" when a part is typed for a goal the owner opened on a terminal:
+    only a goal's own arranger files parts under it."""
+    mine = goal and _typed_by_owner(args) and not goal["by_uid"] \
+        and (goal["by"] == "owner" or goal["by"].startswith("owner ["))
+    return "owner" if mine else None
+
+
+def _registry_goal_cmd(args, cap, conn, words, by, send, here, stores, embedder=None) -> int:
+    """`registry goal`: what several members were used for, and how it went."""
+    from . import registry_goal as rg
+    me = _registry_me(cap, conn, stores)
+    by_uid, who = me["uid"] if me else None, None
+    if _typed_by_owner(args):
+        by_uid, who = None, "owner"
+    own = _registry_my_goal(args, conn, by, by_uid, here, current=False)
+    first = words[0].lower() if words else ""
+    if args.outcome:
+        raise cap.RegistryError("a goal's result is said as a word: `registry goal "
+                                f"{args.outcome} \"what happened\"`")
+    if not words:
+        if args.with_:
+            raise cap.RegistryError("say how it went and the goal: `registry goal done \"GOAL\" "
+                                    "--with NAME=\"its part\"`")
+        print(json.dumps({"yours": own, "latest": rg.latest(conn)}, indent=2, default=str)
+              if args.json else "\n".join(rg.goal_lines(conn, own)))
+        return 0
+    kw = {"members": args.with_, "note": args.note, "check": args.check}
+    if first in rg.RESULTS:
+        c = rg.change_for(conn, own, res=first, text=" ".join(words[1:]), **kw)
+    elif rg.is_handle(first) and (len(words) == 1 or words[1].lower() in rg.RESULTS):
+        g = rg.find_handle(conn, first)
+        if len(words) == 1:
+            print(json.dumps({**g, "parts": rg.parts(conn, g["uid"])}, indent=2, default=str)
+                  if args.json else "\n".join([*rg.case_lines(conn, g), rg.ACCOUNT]))
+            return 0
+        c = rg.change_for(conn, own, which=first, res=words[1], text=" ".join(words[2:]), **kw)
+        if who:
+            print("\n".join(rg.case_lines(conn, g)))
+            if input("Say this as the owner? Type yes: ").strip().lower() != "yes":
+                print("nothing was added")
+                return 1
+            c["op"] = "owner_verdict"
+    else:
+        c = rg.change_for(conn, own, text=" ".join(words), **kw)
+    g, note = send({**c, "by_uid": by_uid}, who)
+    if note and note.startswith("the server refused"):
+        print(f"registry goal: not kept: {note}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(g, indent=2, default=str))
+    else:
+        print("\n".join(rg.answer(conn, g, by=who or by, by_uid=by_uid, here=here,
+                                  embedder=embedder)))
+    if note:
+        print(note, file=sys.stderr)
+    return 0
+
+
 def _registry_run_cmd(args, cap, conn, action, name, more, by, send, here_comp,
                       server_copy, stores) -> int:
     """start, stop, release (any agent); starting, not-now (whoever starts members
@@ -1937,24 +2066,35 @@ def _registry_run_cmd(args, cap, conn, action, name, more, by, send, here_comp,
     me = _registry_me(cap, conn, stores)
     by_uid = me["uid"] if me else None
     if action == "stop":
-        res, note = send({"op": "hold", "name": name, "why": why})
+        who = "owner" if _typed_by_owner(args) else None
+        res, note = send({"op": "hold", "name": name, "why": why}, who)
         print("\n".join(rr.hold_answer(conn, name, here=here_comp,
                                         already=bool(res.get("already")))))
         if note:
             print(note, file=sys.stderr)
         return 0
+    goal = _registry_my_goal(args, conn, by, by_uid, here_comp)
     if action == "release":
         # what the owner asked for on a terminal is the owner's to release there
-        who = "owner" if _on_terminal() and not rr.has_use(
+        who = "owner" if _typed_by_owner(args) and not rr.has_use(
             conn, p, by=by, by_uid=by_uid, here=here_comp) and rr.has_use(
             conn, p, by="owner", by_uid=None, here=here_comp) else None
-        res, note = send({"op": "release", "name": name, "by_uid": None if who else by_uid},
-                         who)
-        print("\n".join(rr.release_answer(conn, name, bool(res.get("ended")),
-                                           here=here_comp)))
+        outcome = args.outcome
+        if not outcome and more and len(more) <= 2 and more[0].lower() in cap.OUTCOMES:
+            outcome, why = more[0], " ".join(more[1:]) or args.note     # said without the flag
+        if not outcome and (args.rule_cited or args.memory):
+            print(f"registry release: --rule-cited and --memory go with --outcome; {p['name']} "
+                  "was not released", file=sys.stderr)
+            return 2
+        ok, lines, note = rr.let_go(
+            conn, lambda c: send(c, who), name, by=who or by, by_uid=None if who else by_uid,
+            here=here_comp, outcome=outcome, note=why or None,
+            goal=goal["uid"] if goal else None,
+            rule_cited=args.rule_cited, memory_id=args.memory)
+        print("\n".join(lines), file=sys.stdout if ok else sys.stderr)
         if note:
             print(note, file=sys.stderr)
-        return 0
+        return 0 if ok else 1
     # start
     if p["status"] != "confirmed":
         print(f"registry: {p['name']} is not admitted: only admitted members are started",
@@ -1982,9 +2122,12 @@ def _registry_run_cmd(args, cap, conn, action, name, more, by, send, here_comp,
         else:
             print("\n".join(rr.blocked_lines(s)))
             return 1
-    _, note = send({"op": "use", "name": name, "by_uid": by_uid, "why": why or None}, who)
+    if who is None and _registry_goal_owner(args, goal):
+        who, by_uid = "owner", None
+    _, note = send({"op": "use", "name": name, "by_uid": by_uid, "why": why or None,
+                    "goal": goal["uid"] if goal else None}, who)
     comp = cap.this_computer(conn, *(st.conn for _, st in stores))
-    print("\n".join(rr.start_answer(conn, name, here=here_comp, caller_comp=comp)))
+    print("\n".join(rr.start_answer(conn, name, here=here_comp, caller_comp=comp, goal=goal)))
     if note:
         print(note, file=sys.stderr)
     return 0
@@ -2002,7 +2145,7 @@ def _registry_cmd(args, store, stores) -> int:
     if server_own:
         # the server's own store, on the server's computer: read the registry
         # it serves, never this computer's shared tier, and say so
-        if action in _REG_WRITES:
+        if _registry_writes(action, words):
             print("registry: this store is the server's own registry: make changes from "
                   "one of the owner's computers, so the server checks and records them",
                   file=sys.stderr)
@@ -2024,16 +2167,14 @@ def _registry_cmd(args, store, stores) -> int:
         stale = _registry_ready(conn, cfg, action, here_comp, stores)
         if stale and not args.json:
             print(stale)
-    if action in _REG_WRITES:
+    if _registry_writes(action, words):
         try:                                # before any question on the terminal
             rs.check_writable(conn, cfg)
         except cap.RegistryError as e:
             print(f"registry: {e}", file=sys.stderr)
             return 2
-    for r in rs.refused(conn):
-        print(f"registry: the server refused a change made earlier "
-              f"({r['change'].get('op')} {r['change'].get('name') or ''}): {r['why']}",
-              file=sys.stderr)
+    for line in rs.refused_lines(rs.refused(conn)):
+        print(line, file=sys.stderr)
 
     def send(c, who=None):
         return rs.change(conn, cfg, c, by=who or by, here=here_comp)
@@ -2050,6 +2191,9 @@ def _registry_cmd(args, store, stores) -> int:
             from .adapters.claude_code_sessions import session_facts
             sid = session_id()
             res = cap.here(conn, session_facts(sid, os.getcwd(), comp), sid)
+            me = res.get("member")
+            res["goal"] = _registry_my_goal(args, conn, by, me["uid"] if me else None,
+                                            here_comp, current=False)
             print(json.dumps(res, indent=2, default=str) if args.json
                   else "\n".join(cap.here_lines(res)))
             return 0 if res.get("member") else 1
@@ -2060,7 +2204,8 @@ def _registry_cmd(args, store, stores) -> int:
             else:
                 res = cap.find(conn, " ".join(words), embedder=reg._auto_resolve_embedder(),
                                effect=args.effect, data=args.data, kind=args.kind,
-                               computer=args.computer, confirmed=args.confirmed)
+                               computer=args.computer, confirmed=args.confirmed,
+                               here=here_comp)
                 if args.json:
                     print(json.dumps(res, indent=2, default=str))
                 else:
@@ -2070,6 +2215,9 @@ def _registry_cmd(args, store, stores) -> int:
                         print(f"no member is named '{words[1]}': if you meant one, "
                               f"`registry {words[0]} NAME` (`registry map` shows the names)")
                 return 0 if res["providers"] else 1
+        if action == "goal":
+            return _registry_goal_cmd(args, cap, conn, words, by, send, here_comp, stores,
+                                      reg._auto_resolve_embedder())
         if action == "wanted":
             from . import registry_run as rr
             if server_copy:
@@ -2187,10 +2335,18 @@ def _registry_cmd(args, store, stores) -> int:
                 print('`registry record NAME --outcome done "what was asked, in one line"`',
                       file=sys.stderr)
                 return 2
+            me = _registry_me(cap, conn, stores)
+            goal = _registry_my_goal(args, conn, by, me["uid"] if me else None, here_comp)
+            who = _registry_goal_owner(args, goal)
             p, note = send({"op": "record", "name": name, "outcome": args.outcome,
+                            "goal": goal["uid"] if goal else None,
+                            "by_uid": me["uid"] if me and not who else None,
                             "request": " ".join(more), "rule_cited": args.rule_cited,
-                            "note": args.note, "memory_id": args.memory})
+                            "note": args.note, "memory_id": args.memory}, who)
             said = f"recorded for {p['name']}: {args.outcome}"
+            if goal:
+                from .registry_goal import filed_line
+                said += "; " + filed_line(goal)
         elif action in ("confirm", "admit"):
             cap.get(conn, name)
             if not _owner_terminal(action):
@@ -2202,6 +2358,12 @@ def _registry_cmd(args, store, stores) -> int:
             if not _owner_terminal(action):
                 return 2
             return _registry_decline(cap, conn, name, send, fresh=(lambda: rs.refresh(
+                conn, cfg, here=here_comp, force=True)) if cfg else None)
+        elif action == "remove-rule":
+            cap.get(conn, name)
+            if not _owner_terminal(action):
+                return 2
+            return _registry_remove_rule(cap, conn, name, send, fresh=(lambda: rs.refresh(
                 conn, cfg, here=here_comp, force=True)) if cfg else None)
         elif action == "retire":
             p, note = send({"op": "retire", "name": name})
@@ -2228,6 +2390,9 @@ def _registry_cmd(args, store, stores) -> int:
     except cap.RegistryError as e:
         print(f"registry: {e}", file=sys.stderr)
         return 2
+    if note and note.startswith("the server refused"):
+        print(f"registry {action}: not kept: {note}", file=sys.stderr)
+        return 1
     if args.json:
         print(json.dumps(p, indent=2, default=str))
     else:

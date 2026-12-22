@@ -286,6 +286,21 @@ class NamesAndRecordsTest(RegCase):
         self.assertIn("[earlier model]", lines)
         self.assertIn("a rule was cited", lines)
 
+    def test_record_counts_are_the_same_read_together_or_alone(self):
+        for n in ("a", "b", "c"):
+            self.add(n, "x")
+        for n, o in (("a", "done"), ("b", "failed"), ("a", "done"), ("a", "partly")):
+            cap.record(self.conn, n, o, f"{n} {o}")
+        seen = []
+        self.conn.set_trace_callback(lambda q: seen.append(q) if "FROM reg_record" in q else 0)
+        many = {p["name"]: p["record"] for p in cap.all_providers(self.conn)}
+        self.conn.set_trace_callback(None)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(many, {n: cap.get(self.conn, n)["record"] for n in many})
+        self.assertEqual(many["a"]["current"], {"done": 2, "partly": 1})
+        self.assertEqual(many["a"]["last"]["request"], "a partly")
+        self.assertIsNone(many["c"]["last"])
+
     def test_record_marks_seen_and_needs_outcome(self):
         self.add("m", "answers questions")
         cap.set_address(self.conn, "m", "message", endpoint="m-session")
@@ -887,6 +902,58 @@ class RuleSourceTest(StepACase):
         events = [r[0] for r in self.conn.execute("SELECT what FROM reg_event")]
         self.assertTrue(any(e.startswith("declined: location (proposed by agent)")
                             for e in events), events)
+
+    def remove_rule(self, answers, name="tx"):
+        tty = io.StringIO("")
+        tty.isatty = lambda: True
+        out, err = io.StringIO(), io.StringIO()
+        out.isatty = lambda: True
+        with mock.patch("sys.stdin", tty), mock.patch("sys.stdout", out), \
+                mock.patch("sys.stderr", err), \
+                mock.patch("builtins.input", side_effect=answers) as asked:
+            rc = cli_main(["--db", str(self.path), "--no-shared", "registry",
+                           "remove-rule", name])
+        return rc, out.getvalue() + err.getvalue(), [c.args[0] for c in asked.call_args_list]
+
+    def test_the_owner_takes_a_rule_and_the_ok_off(self):
+        self.member(rules=["keep files local", "ask before deleting"], needs_ok="yes")
+        cap.confirm(self.conn, "tx", own=["keep files local"])
+        rc, out, asked = self.remove_rule(["y", "n", "y", "yes"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("rule (the owner's): keep files local", asked[0])
+        self.assertIn("needs the owner's OK first", asked[2])
+        p = cap.get(self.conn, "tx")
+        self.assertEqual([i["text"] for i in cap.rule_items(p)], ["ask before deleting"])
+        self.assertFalse(p["needs_ok"])
+        self.assertEqual((p["status"], p["limits_by"]), ("confirmed", "owner"))
+        events = [r[0] for r in self.conn.execute("SELECT what FROM reg_event")]
+        self.assertIn("limits removed: keep files local; needs the owner's OK first", events)
+
+    def test_no_limit_line_goes_without_the_last_yes(self):
+        self.member(rules=["keep files local"], needs_ok="yes")
+        for answers in (["y", "y", "no"], ["", ""]):
+            rc, out, _ = self.remove_rule(answers)
+            self.assertEqual(rc, 1)
+            self.assertIn("nothing removed", out)
+        p = cap.get(self.conn, "tx")
+        self.assertEqual((len(cap.rule_items(p)), p["needs_ok"]), (1, 1))
+
+    def test_remove_rule_asks_on_a_terminal_only(self):
+        self.member(rules=["keep files local"])
+        with mock.patch("sys.stdin", io.StringIO("y\nyes\n")), \
+                mock.patch("sys.stderr", io.StringIO()):
+            rc = cli_main(["--db", str(self.path), "--no-shared", "registry",
+                           "remove-rule", "tx"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(len(cap.rule_items(cap.get(self.conn, "tx"))), 1)
+
+    def test_a_member_with_no_limit_lines_has_none_to_remove(self):
+        self.member()
+        rc, out, _ = self.remove_rule([])
+        self.assertEqual(rc, 1)
+        self.assertIn("no limit lines to remove", out)
+        with self.assertRaises(cap.RegistryError):
+            cap.remove_rule(self.conn, "tx", ["never said"], needs_ok=True)
 
     def test_admit_all_with_nothing_proposed(self):
         self.member()

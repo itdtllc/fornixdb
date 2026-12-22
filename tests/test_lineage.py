@@ -130,6 +130,16 @@ class TestStatusTips(unittest.TestCase):
         tips = {r["project"]: r["id"] for r in self.s.status_tips()}
         self.assertEqual(tips, {"alpha": a[-1], "beta": b[-1]})
 
+    def test_unlabelled_threads_are_one_group_and_ties_are_stable(self):
+        self._chain("alpha", 2, 1)
+        old = self._chain(None, 2, 3)
+        new = self._chain(None, 2, 10)
+        twin = self._chain(" Alpha", 2, 1)       # same project, same newest time
+        got = [r["id"] for r in self.s.status_tips()]
+        self.assertEqual(got[0], new[-1])
+        self.assertNotIn(old[-1], got)
+        self.assertEqual(got[1], twin[-1])       # tied: the newer row first
+
     def test_edition_count_equals_what_lineage_will_show(self):
         """The brief advertises an arc; the number has to be the real one."""
         self._chain("alpha", 4, 1)

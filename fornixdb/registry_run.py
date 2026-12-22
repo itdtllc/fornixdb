@@ -554,26 +554,79 @@ def not_now(conn, name: str, *, by: str | None, why: str, here: str) -> dict:
     return p
 
 
+def outcome_change(conn, name: str, outcome: str, note: str | None = None, *, by: str,
+                   by_uid: str | None = None, here: str | None = None,
+                   goal: str | None = None) -> dict | None:
+    """How the caller's use of NAME went, as the `record` change to send before
+    its release: what was asked is the reason the use was given. A part of the
+    goal it was started under, else of `goal`, the caller's open one. None when the
+    caller has no open use, so a release sent twice records once."""
+    o = cap._choice("outcome", outcome, cap.OUTCOMES)
+    if not o:
+        raise cap.RegistryError("an outcome is needed: " + ", ".join(cap.OUTCOMES))
+    n = cap._one("note", note)
+    p = cap.get(conn, name)
+    ids = _open_uses(conn, p["uid"], by, by_uid, here)
+    if not ids:
+        return None
+    # the one asked for last: `start` renews a use, it does not add another
+    why, under = conn.execute("SELECT why, goal FROM reg_use WHERE id IN "
+                              f"({', '.join('?' * len(ids))}) ORDER BY renewed DESC, id DESC LIMIT 1", ids).fetchone()
+    return {"op": "record", "name": name, "outcome": o, "note": n,
+            "request": why or cap.NOT_SAID, "goal": under or goal, "by_uid": by_uid}
+
+
+def let_go(conn, send, name: str, *, by: str, by_uid: str | None, here: str | None,
+           outcome: str | None = None, note: str | None = None, goal: str | None = None,
+           **extra):
+    """`registry release`, for the command line and MCP alike: the outcome
+    first, so a refused one leaves the use in place, then the release.
+    `send(change)` gives (result, note). Returns (released, lines, note)."""
+    from . import registry_sync as rs
+    rec = outcome_change(conn, name, outcome, note, by=by, by_uid=by_uid, here=here,
+                         goal=goal) if outcome else None
+    waits = None
+    if rec:
+        _, waits = send({**rec, **extra})
+        if waits and waits.startswith("the server refused"):
+            return False, [f"{cap.get(conn, name)['name']} was not released: {waits}"], None
+    res, said = send({"op": "release", "name": name, "by_uid": by_uid})
+    recorded, late = bool(rec), []
+    if waits:               # the outcome waited: the server may have answered since
+        late = rs.refused(conn)
+        recorded = not any(r["change"].get("op") == "record"
+                           and r["change"].get("name") == name for r in late)
+    lines = release_answer(conn, name, bool(res.get("ended")), here=here,
+                           outcome=(rec or {}).get("outcome") or outcome,
+                           recorded=recorded, note=note)
+    if recorded and rec.get("goal"):
+        from . import registry_goal as rg
+        lines[0] = lines[0][:-1] + "; " + rg.filed_line({"uid": rec["goal"]}) + "."
+    return True, lines + rs.refused_lines(late), said
+
+
+def same_writer(stamp: str, by: str, here: str | None) -> bool:
+    """Is the writer a row carries this caller? One fetched from the server
+    carries its computer too, "NAME [COMPUTER]": the caller's when that is this
+    computer, `here`, never when it is another one's session of that name."""
+    if stamp == by:
+        return True
+    from .registry_sync import computer_of
+    return bool(here) and stamp.startswith(by + " [") and stamp.endswith("]") \
+        and computer_of(stamp[len(by) + 2:-1], "static", False) == cap.computer_slug(here)
+
+
 def _open_uses(conn, uid: str, by: str, by_uid: str | None, here: str | None) -> list[int]:
     """The caller's open uses of a member: by member when it is one, else by the
-    writer's name. A use fetched from the server carries the computer it came
-    from ("NAME [COMPUTER]"): it is the caller's when that is this computer,
-    `here`, and never when it is another one's session of the same name."""
+    writer's name (`same_writer`)."""
     if by_uid:
         return [r[0] for r in conn.execute(
-            "SELECT id FROM reg_use WHERE uid = ? AND by_uid = ? AND ended IS NULL",
+            "SELECT id FROM reg_use WHERE uid = ? AND by_uid = ? AND ended IS NULL ORDER BY id",
             (uid, by_uid))]
-    from .registry_sync import computer_of
-    here = cap.computer_slug(here) if here else None
-
-    def mine(b: str) -> bool:
-        if b == by:
-            return True
-        return bool(here) and b.startswith(by + " [") and b.endswith("]") \
-            and computer_of(b[len(by) + 2:-1], "static", False) == here
     return [r[0] for r in conn.execute(
-        "SELECT id, by FROM reg_use WHERE uid = ? AND by_uid IS NULL AND ended IS NULL",
-        (uid,)).fetchall() if mine(r[1])]
+        "SELECT id, by FROM reg_use WHERE uid = ? AND by_uid IS NULL AND ended IS NULL "
+        "ORDER BY id",
+        (uid,)).fetchall() if same_writer(r[1], by, here)]
 
 
 def has_use(conn, p: dict, *, by: str, by_uid: str | None, here: str | None) -> bool:
@@ -581,9 +634,13 @@ def has_use(conn, p: dict, *, by: str, by_uid: str | None, here: str | None) -> 
 
 
 def use(conn, name: str, *, by: str, by_uid: str | None = None, why: str | None = None,
-        now: float | None = None, hosted: bool = False, here: str | None = None) -> dict:
+        now: float | None = None, hosted: bool = False, here: str | None = None,
+        goal: str | None = None, made: float | None = None) -> dict:
     """The caller needs NAME up: recorded, or renewed. One open use per user.
-    `hosted`: a connector login asked, which the keeper is told."""
+    `hosted`: a connector login asked, which the keeper is told. `goal`: the
+    uid of the goal it is for. A use asked for again leaves a goal that is over
+    behind: it is for something else now. `made`: when it was asked, if it waited."""
+    from . import registry_goal as rg
     pid = cap._need(conn, name)
     w = cap._one("why", why)
     with cap._writing(conn):
@@ -591,13 +648,18 @@ def use(conn, name: str, *, by: str, by_uid: str | None = None, why: str | None 
         uid = conn.execute("SELECT uid FROM reg_provider WHERE id = ?", (pid,)).fetchone()[0]
         mine = _open_uses(conn, uid, by, by_uid, here)
         if mine:
+            old = conn.execute("SELECT goal FROM reg_use WHERE id = ?", (mine[0],)).fetchone()[0]
+            old = rg.get(conn, old) if old else None
+            goal = goal or (old["uid"] if old and rg.state(old, made or now) == "open" else None)
             conn.execute("UPDATE reg_use SET renewed = ?, why = COALESCE(?, why), by = ?, "
-                         "hosted = ? WHERE id = ?", (now, w, by, int(hosted), mine[0]))
+                         "hosted = ?, goal = ? WHERE id = ?",
+                         (now, w, by, int(hosted), goal, mine[0]))
         else:
-            conn.execute("INSERT INTO reg_use(uid, by, by_uid, why, began, renewed, hosted) "
-                         "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                         (uid, by, by_uid, w, now, now, int(hosted)))
+            conn.execute("INSERT INTO reg_use(uid, by, by_uid, why, began, renewed, hosted, "
+                         "goal) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                         (uid, by, by_uid, w, now, now, int(hosted), goal))
             cap._event(conn, pid, "used" + (f": {w}" if w else ""), by)
+        rg.touch(conn, goal, made or now)
         conn.execute("DELETE FROM reg_use WHERE ended IS NOT NULL AND ended < ?",
                      (now - USE_KEEP,))
     return cap.get(conn, name)
@@ -621,9 +683,22 @@ def release(conn, name: str, *, by: str, by_uid: str | None = None,
 
 # ------------------------------------------------------------------ answers
 
+SAY_HOW = "done|partly|declined|failed|wrong"
+RELEASE_HINT = "`registry release {} --outcome " + SAY_HOW + " \"note\"`"
+
+
 def start_answer(conn, name: str, *, here: str, caller_comp: str | None = None,
-                 now: float | None = None) -> list[str]:
+                 now: float | None = None, goal: dict | None = None) -> list[str]:
     """What `registry start NAME` says once the use is recorded."""
+    from . import registry_goal as rg
+    return _start_lines(conn, name, here=here, caller_comp=caller_comp, now=now) + [
+        "when done: " + RELEASE_HINT.format(cap.get(conn, name)["name"]),
+        rg.filed_line(goal) if goal else
+        "using several for one goal? `registry goal \"GOAL\"` keeps how it went"]
+
+
+def _start_lines(conn, name: str, *, here: str, caller_comp: str | None = None,
+                 now: float | None = None) -> list[str]:
     v = View(conn, here, now)
     p = v.by_name.get(cap.get(conn, name)["name"])
     s = status(v, p)
@@ -666,11 +741,16 @@ def start_answer(conn, name: str, *, here: str, caller_comp: str | None = None,
     return lines
 
 
-def release_answer(conn, name: str, ended: bool, *, here: str | None) -> list[str]:
+def release_answer(conn, name: str, ended: bool, *, here: str | None,
+                   outcome: str | None = None, recorded: bool = False,
+                   note: str | None = None) -> list[str]:
+    """`outcome`: the one given; `recorded`: whether it was kept."""
     v = View(conn, here)
     p = v.by_name.get(cap.get(conn, name)["name"])
     s = status(v, p)
     L = [f"released {p['name']}." if ended else f"you were not listed as using {p['name']}."]
+    if recorded:
+        L[0] = L[0][:-1] + f"; recorded: {outcome}."
     if s["users"]:
         L.append("still used by " + ", ".join(s["users"]) + ".")
     elif p.get("run") != "always":
@@ -678,6 +758,12 @@ def release_answer(conn, name: str, ended: bool, *, here: str | None) -> list[st
         L.append("no one else is using it; if it no longer serves a purpose, ask it"
                  + (f" ({reach})" if reach else "")
                  + (f", then: {p['stop_how']}" if p.get("stop_how") else "") + ".")
+    if not recorded and (outcome or note or ended):
+        L.append(("the outcome was not recorded" if outcome
+                  else "your note was not kept: it needs an outcome" if note
+                  else "how it went was not said")
+                 + f"; to record it: `registry record {p['name']} --outcome "
+                 + f"{outcome or SAY_HOW} \"what was asked\"`.")
     return L
 
 
@@ -709,9 +795,20 @@ def blocked_lines(s: dict) -> list[str]:
             f"The owner lifts it: `registry start {n}` on the owner's terminal, answering yes."]
 
 
+def mark_left_down(conn, here: str | None, members: list[dict]) -> None:
+    """Say on each member whether it gave up, so no screen offers to start it."""
+    if not any(p.get("start_how") for p in members):
+        return
+    v = View(conn, here)
+    for p in members:
+        p["left_down"] = p["name"] in v.by_name and \
+            status(v, v.by_name[p["name"]])["kind"] == "gave-up"
+
+
 def show_lines(v: View, p: dict) -> list[str]:
     """Lines `registry show` adds: keeper, stopped, uses, the last runs."""
     s = status(v, p)
+    p["left_down"] = s["kind"] == "gave-up"     # for the state line above these
     L = []
     if p.get("held_at"):
         L.append(f"  {s['clause'] or 'stopped on purpose'}")
