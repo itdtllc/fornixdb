@@ -9,6 +9,17 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.27.1] - 2026-12-22
+
+*No more flashing windows.* On Windows, a computer that syncs with a server could have a console
+window appear for a moment over whatever was on the screen, a full-screen game included. The
+background work now runs without one. Nothing else changes, and the server does not need this
+update first.
+
+### Fixed
+- Windows: the background sync opened a console window for a moment: each run of the ten-minute
+  timer, and each sync a hook started. The calls `fornixdb upgrade` makes open none either.
+
 ## [1.27.0] - 2026-12-22
 
 *See how it went last time.* An agent that puts several registry members to work on one goal can

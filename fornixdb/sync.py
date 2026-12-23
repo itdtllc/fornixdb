@@ -1187,6 +1187,17 @@ def due(conn: sqlite3.Connection, interval: float = SYNC_INTERVAL) -> bool:
         return True
 
 
+def _apart(windows: bool) -> dict:
+    """How a background run is kept apart from its caller. On Windows never with
+    DETACHED_PROCESS: Windows then ignores CREATE_NO_WINDOW, and a venv's
+    python.exe, left with no console to share, opens one on the screen for the
+    real Python it starts."""
+    if not windows:
+        return {"start_new_session": True}
+    return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x8000000)}
+
+
 def spawn_background(db_path, conn: sqlite3.Connection | None = None) -> bool:
     """Start `fornixdb sync --quiet` detached, so a hook never waits on the
     network. Returns False when this store does not sync, or when
@@ -1201,12 +1212,7 @@ def spawn_background(db_path, conn: sqlite3.Connection | None = None) -> bool:
     cmd = [sys.executable, "-m", "fornixdb", "--db", str(db_path), "sync", "--quiet"]
     kw = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL,
           "stderr": subprocess.DEVNULL, "close_fds": True}
-    if os.name == "nt":
-        kw["creationflags"] = (getattr(subprocess, "DETACHED_PROCESS", 0x8)
-                               | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
-                               | getattr(subprocess, "CREATE_NO_WINDOW", 0x8000000))
-    else:
-        kw["start_new_session"] = True
+    kw.update(_apart(os.name == "nt"))
     try:
         subprocess.Popen(cmd, **kw)
     except OSError:

@@ -27,6 +27,7 @@ class FakeSystem:
 
     def __call__(self, cmd, capture_output=False, text=False, input=None, **kw):
         self.calls.append(cmd)
+        self.kw = getattr(self, "kw", []) + [(cmd[0], kw)]
         ok = subprocess.CompletedProcess(cmd, 0, "", "")
         bad = subprocess.CompletedProcess(cmd, 1, "", "no")
         if self.fail:
@@ -107,6 +108,13 @@ class TestEachSystem(TimerCase):
 
     def test_schtasks(self):
         self.roundtrip("schtasks")
+
+    def test_schtasks_never_opens_a_window(self):
+        with mock.patch.object(tm, "NO_WINDOW", 0x8000000):
+            self.roundtrip("schtasks")
+        kws = [kw for tool, kw in self.sys.kw if tool == "schtasks"]
+        self.assertTrue(kws)
+        self.assertEqual({kw.get("creationflags") for kw in kws}, {0x8000000})
 
     def test_task_is_hidden_and_never_runs_twice_at_once(self):
         x = tm.task_xml(self.d / "a & b" / "fornix.db")     # a path XML must escape

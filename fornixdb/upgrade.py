@@ -91,7 +91,8 @@ def _python(args: list[str], *, timeout: float, env: dict | None = None,
     with tempfile.TemporaryDirectory(prefix="fornixdb-upgrade-") as empty:
         return subprocess.run([python or sys.executable, *args], cwd=empty, env=full,
                               stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=timeout)
+                              encoding="utf-8", errors="replace", timeout=timeout,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
 
 def installed() -> dict:
@@ -134,7 +135,8 @@ def _latest_tag_from_git() -> str | None:
     with `git ls-remote`; None when git is missing or can't reach it."""
     try:
         r = subprocess.run(["git", "ls-remote", "--tags", "--refs", REPO + ".git"],
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, timeout=30,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError):
         return None
     if r.returncode:

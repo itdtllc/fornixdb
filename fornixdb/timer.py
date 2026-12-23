@@ -36,6 +36,11 @@ def disabled_by_env() -> bool:
     return os.environ.get("FORNIXDB_TIMER", "").strip().lower() in ("off", "0", "no", "false")
 
 
+# The timer's own run has no console (pythonw), and it asks schtasks whether the
+# task is current: without this every such run opens a window. 0 off Windows.
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
 def _key(db_path) -> str:
     from .sync import store_key
     return hashlib.sha256(store_key(db_path).encode()).hexdigest()[:12]
@@ -189,7 +194,7 @@ def _schtasks_install(db_path, run) -> None:
     try:
         Path(name).write_text(task_xml(db_path), encoding="utf-16")
         r = run(["schtasks", "/Create", "/TN", task_name(db_path), "/XML", name, "/F"],
-                capture_output=True, text=True)
+                capture_output=True, text=True, creationflags=NO_WINDOW)
     finally:
         Path(name).unlink(missing_ok=True)
     if r.returncode:
@@ -210,7 +215,7 @@ def _task_record(db_path) -> Path:
 
 def _schtasks_installed(db_path, run) -> list[str] | None:
     r = run(["schtasks", "/Query", "/TN", task_name(db_path)],
-            capture_output=True, text=True)
+            capture_output=True, text=True, creationflags=NO_WINDOW)
     if r.returncode:
         return None
     try:
@@ -223,7 +228,7 @@ def _schtasks_installed(db_path, run) -> list[str] | None:
 
 def _schtasks_remove(db_path, run) -> bool:
     r = run(["schtasks", "/Delete", "/TN", task_name(db_path), "/F"],
-            capture_output=True, text=True)
+            capture_output=True, text=True, creationflags=NO_WINDOW)
     _task_record(db_path).unlink(missing_ok=True)
     return r.returncode == 0
 

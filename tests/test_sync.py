@@ -134,6 +134,12 @@ class TestBackgroundSyncSwitch(unittest.TestCase):
             self.assertTrue(sy.spawn_background("/nowhere/fornix.db"))
         popen.assert_called_once()
 
+    def test_on_windows_it_opens_no_window(self):
+        flags = sy._apart(True)["creationflags"]
+        self.assertTrue(flags & 0x8000000)          # CREATE_NO_WINDOW
+        self.assertFalse(flags & 0x8)               # DETACHED_PROCESS would cancel it
+        self.assertEqual(sy._apart(False), {"start_new_session": True})
+
 
 class TestLocalOnlyIsUntouched(SyncCase):
     def test_a_store_that_never_syncs_gains_nothing(self):
