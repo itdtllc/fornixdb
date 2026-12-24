@@ -9,6 +9,84 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.28.0] - 2026-12-24
+
+*Ask a whole question.* Recall finds what a long question is about, a memory forgotten by mistake
+can be brought back, and many faults found in a review of the whole program are repaired: in sync
+and merge, reminders, pruning and the hosted server's checks. Update the server before the
+computers that sync with it.
+
+### Added
+- When an agent in Claude Code messages an admitted registry member, one line beside the tool's
+  result says how to record how it went: once a session a day, and once for each new member of an
+  open goal. Silent for replies, subagents and anyone who is not a member; it records and sends
+  nothing itself. Works after the upgrade where the per-tool hook is wired for every tool; elsewhere
+  `fornixdb doctor` prints the one settings entry it needs. `config registry_pointer off` turns it off.
+- `registry goal open "GOAL"` opens a goal, and every hint now says it that way: `registry goal
+  "GOAL"`, which still works, was taken for a search. `registry goal show g3f9c1` shows one.
+- `fornixdb restore ID` brings back a memory that was forgotten or replaced by mistake.
+- `serve --timezone America/Chicago` (or `FORNIXDB_TIMEZONE`): a server whose clock is set to
+  another zone, as most rented ones are, stores times and says reminders by its owner's. `sync`
+  and `sync status` say so when the two clocks differ, and `remind_me` names the zone it used.
+
+### Fixed
+- `registry goal show g3f9c1` opened a goal of that name.
+- Over MCP, the answers about goals gave command lines the caller could not type; they name the
+  tool's own fields.
+- The dream pass took minutes on a store of thousands of memories: looking for finished tasks
+  compared every pair before reading their words. It reads the words first now, and finds the same.
+- The dream pass no longer calls a memory "pushed but never used" while pushing is off (the
+  default): the count behind it also went up when a memory was only listed.
+- A memory that `brief`, `timeline`, `lineage` or the status list shows no longer counts as pushed,
+  so being listed does not make it harder to push later. Counts already in a store stay as they are.
+- `dream` and `consolidate propose` printed every gist to rewrite and session to distill, thousands
+  on a large store. They print ten of each and say how many more there are; `--json` still lists them all.
+- `dream` called a store with nothing in it tidy. It says there are no memories yet.
+- `registry goal done "GOAL" --with NAME` says so when another goal of yours is still open.
+- When the registry refuses an IP address, it says which one, and whose part it is in.
+- Recall leaves filler words out of a question and matches any of the words that matter, so a
+  long question finds what a short one did. Words of any script are searched.
+- A write that failed (a store locked too long) could keep the next memory from being saved.
+- A memory whose title is only digits no longer replaces the memory with that number.
+- Sync after the server's store was put back from a backup: each computer notices, sends its
+  memories again and reads the server's from the start, so both have what the backup missed. A
+  computer put back from a backup gets its memories back when it syncs both ways; one that only
+  sends finds them with `recall --hosted`. On either side, a change no longer lands on an
+  unrelated memory that was given the same number. Needs this version on both sides. Memories
+  the server had pruned come back too, from a computer that still holds them.
+- Merge and sync: a live memory is never folded onto a retired one, detail that was archived
+  travels along, and so do topics taken off and feedback taken back. Backups hold archived detail,
+  and it is found after a store is moved.
+- A resumed session's longer record reaches the server.
+- Pruning deletes only as many memories as it must: the search index is folded before the size is
+  measured again. It used to delete two to nine times too many.
+- A session record with an unusual line character in it is no longer lost from the offline outbox.
+- A disk budget counts what deleting can really free, stops when nothing is freed, and leaves a
+  small store alone when another store is the large one.
+- A due reminder is said even when the rest of that turn's recall fails. An urgent one is closed
+  only by a prompt in a session that showed it, not by one in any other window.
+- A change to a shared task or the registry that waits to be sent goes on waiting when the server
+  says no because of the login or a frozen store; it was dropped. Tasks of a computer that starts
+  to sync stay listed until the server has them.
+- A registry member that shows no sign of life and does not come up when started is given up after
+  one try, as a member that is down is.
+- An offline computer no longer loses a session capture when two sessions end close together.
+- A gist prints as one line everywhere.
+
+### Changed
+- `registry admit` admits a member only as it was shown to you: if it changed in between, it says
+  what changed and asks you to look again. A change to an admitted member's check line waits for
+  you, like its start and stop lines. The owner's commands are refused inside an agent's session,
+  even one with a terminal.
+- Hosted server: stricter checks on sign-in addresses and on what each login may do. A login that
+  may only read uses up no reminders. Uploading a store and reading an inbox need a computer's own
+  token. The MCP endpoint takes one message per request. A memory uploaded under another
+  writer's name is marked with the login that sent it. `server init` run again signs browser clients out. See HOSTING.md.
+- The secrets scan knows more of the ways a password is written.
+- `registry map` says how to use the registry in its first line, not its last, and the line an
+  agent sees with each prompt names `registry goal`. Agents that read only the top of a long
+  answer never learned that a goal could be recorded.
+
 ## [1.27.1] - 2026-12-22
 
 *No more flashing windows.* On Windows, a computer that syncs with a server could have a console

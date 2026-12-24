@@ -178,6 +178,8 @@ def pulse_block(store: MemoryStore, thought: str, session_id: str | None,
                 project: str | None, now: float | None = None) -> str | None:
     """The store side of the hook (run locally, or by a FornixDB server)."""
     import time
+    if not cadence.enabled(store):
+        return None                 # off: nothing to say, and nothing to save
     now = time.time() if now is None else now
     episode = load_episode(store, session_id, now)
     block = cadence.pulse(store, thought, episode, active_project=project,
@@ -200,6 +202,8 @@ def main(argv=None) -> int:
         payload = json.loads(sys.stdin.read() or "{}")
     except json.JSONDecodeError:
         payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
     event = payload.get("hook_event_name") or "PostToolUse"
     tool_name = payload.get("tool_name") or ""
     tool_input = payload.get("tool_input") or {}
@@ -210,6 +214,11 @@ def main(argv=None) -> int:
     thought = build_thought(event, tool_name, tool_input, tool_response)
     if not thought:
         return 0
+
+    note = block = None
+    if tool_name == "SendMessage":      # registry: how to keep a record of a member's help
+        from .claude_code_message import note as message_note
+        note = message_note(payload, args.db)
 
     try:
         project = active_project_from_cwd(cwd)
@@ -229,18 +238,18 @@ def main(argv=None) -> int:
                 # a session that runs tools but gets no prompts still syncs
                 from ..sync import maybe_background
                 maybe_background(args.db, store.conn)
-        if block:
-            # additionalContext for tool events lands next to the tool result,
-            # where the next reasoning step reads it (plain stdout is NOT shown
-            # for PreToolUse/PostToolUse — only via this field).
-            print(json.dumps({"hookSpecificOutput": {
-                "hookEventName": event,
-                "additionalContext": block,
-            }}))
     except Exception as e:  # never make a tool call look like it failed
         print(f"fornixdb rhythmic-recall: error: {e}", file=sys.stderr)
         from .. import errlog   # ...but never let it vanish either
         errlog.record(args.db, "hook rhythmic-recall", e)
+    if note or block:
+        # additionalContext for tool events lands next to the tool result,
+        # where the next reasoning step reads it (plain stdout is NOT shown
+        # for PreToolUse/PostToolUse — only via this field).
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": event,
+            "additionalContext": "\n\n".join(b for b in (note, block) if b),
+        }}))
     return 0
 
 

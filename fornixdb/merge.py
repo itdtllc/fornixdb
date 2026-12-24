@@ -45,6 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .db import _setup
+from .tiers import DetailReader, fold_cold
 
 _UUID_KEY = "store_uuid"
 
@@ -74,6 +75,7 @@ class MergeReport:
     jots: int = 0
     aliases: int = 0           # project-alias labels added to the target
     need_embed: int = 0        # inserted rows with no vector in the target's model
+    no_detail: int = 0         # inserted rows whose archived detail was not found
 
     def lines(self) -> list[str]:
         head = "DRY RUN — nothing written. " if self.dry_run else ""
@@ -90,13 +92,16 @@ class MergeReport:
                + (f" · aliases {self.aliases}" if self.aliases else "")]
         for old, new in self.renamed:
             out.append(f"  name taken in target: {old!r} kept as {new!r}")
+        if self.no_detail:
+            out.append(f"  {self.no_detail} inserted row(s) came without their detail: the "
+                       "source's archive files (<store name>.archive) were not beside it")
         if self.need_embed:
             out.append(f"  {self.need_embed} inserted row(s) have no vector in the "
                        "target's model — run `fornixdb embed` on the target")
         return out
 
 
-def _snapshot(path: Path) -> sqlite3.Connection:
+def _snapshot(path: Path, sync: bool = False) -> sqlite3.Connection:
     """A private, consistent, in-memory copy of the source, brought up to the
     current schema. Reading the copy means the merge never migrates, locks
     for long, or otherwise writes to the source store."""
@@ -106,6 +111,8 @@ def _snapshot(path: Path) -> sqlite3.Connection:
         src.backup(mem)
     finally:
         src.close()
+    if not sync:              # a sync page carries its detail in the rows
+        fold_cold(mem, path, beside_only=True)
     mem.row_factory = sqlite3.Row
     _setup(mem)
     return mem
@@ -124,12 +131,18 @@ def store_uuid(conn: sqlite3.Connection, *, create: bool = True) -> str | None:
     return new
 
 
-def _source_identity(path: Path) -> str:
+def _source_identity(path: Path, dry_run: bool = False) -> str:
     """The source store's stable id, created in place on first merge. If the
     source can't be written (read-only media), fall back to an id derived from
-    its oldest rows, which is stable across copies of the same store."""
+    its oldest rows, which is stable across copies of the same store. A dry run
+    writes nothing: a store with no id yet was never merged anywhere."""
     conn = sqlite3.connect(str(path))
     try:
+        if dry_run:
+            try:
+                return store_uuid(conn, create=False) or "none yet"
+            except sqlite3.Error:
+                return "none yet"
         conn.execute("CREATE TABLE IF NOT EXISTS meta "
                      "(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         return store_uuid(conn)
@@ -145,13 +158,98 @@ def _source_identity(path: Path) -> str:
 
 
 def _content_key(r) -> tuple:
-    return (r["kind"], r["event_time"], r["gist"], r["detail"] or "")
+    return (r["kind"], r["event_time"], r["gist"])
+
+
+def _same_memory(a, b) -> bool:
+    """Do two rows that a row number ties together hold one memory? A store that
+    went back to a backup gives its numbers out a second time, so a number alone
+    proves nothing. The time of recording survives an edit made in place; the
+    content is the same where equal rows were folded together."""
+    return a["recorded_time"] == b["recorded_time"] or _content_key(a) == _content_key(b)
+
+
+_ID_COLS = "recorded_time, kind, event_time, gist"
+
+
+def recorded_then(c, store: str, row: int) -> str | None:
+    """When row `row` of `store` was recorded, if `c` paired it by its text."""
+    try:
+        r = c.execute("SELECT recorded FROM merge_same WHERE source_store = ? "
+                      "AND source_row = ?", (store, row)).fetchone()
+    except sqlite3.OperationalError:            # a page from an older version
+        return None
+    return r[0] if r else None
+
+
+def note_pair(t, store: str, row: int, mid: int, recorded: str) -> None:
+    """Remember that row `row` of `store`, recorded at `recorded`, is #mid here."""
+    t.execute("INSERT OR REPLACE INTO merge_origin(source_store, source_row, memory_id) "
+              "VALUES (?, ?, ?)", (store, row, mid))
+    t.execute("INSERT OR REPLACE INTO merge_same(source_store, source_row, recorded) "
+              "SELECT ?, ?, ? FROM memory WHERE id = ? AND recorded_time <> ?",
+              (store, row, recorded, mid, recorded))
+
+
+def same_rows(src, t, pairs, *, src_id: str | None = None, t_id: str | None = None) -> dict:
+    """Of `pairs` {row of `src`: row of `t`}, those that are one memory. A row
+    missing on either side is not judged, and stays. `src_id`: the pairs are
+    `t`'s own, about rows of that store; `t_id`: they are `src`'s, about rows of
+    `t`. Either way a pair made by content also holds by its time of recording."""
+    out = {}
+    for sid, mid in pairs.items():
+        a, b = ([dict(zip(_ID_COLS.split(", "), r)) for r in c.execute(
+            f"SELECT {_ID_COLS} FROM memory WHERE id = ?", (i,))]
+            for c, i in ((src, sid), (t, mid)))
+        if not a or not b or _same_memory(a[0], b[0]) \
+                or (src_id and recorded_then(t, src_id, sid) == a[0]["recorded_time"]) \
+                or (t_id and recorded_then(src, t_id, mid) == b[0]["recorded_time"]):
+            out[sid] = mid
+    return out
+
+
+def _retired(r) -> bool:
+    return r["superseded_time"] is not None or r["superseded_by"] is not None
+
+
+class _Held:
+    """The target's rows by content, to recognise a memory that is here already.
+    A live memory and a retired one are never the same row, whatever their text:
+    folding them together retired the live one."""
+
+    def __init__(self, t, loose: bool):
+        self.t, self.loose = t, loose
+        self.rows: dict[tuple, list] = {}
+        self.detail = DetailReader(t, t.execute("PRAGMA database_list").fetchone()[2])
+        for r in t.execute("SELECT id, kind, event_time, gist, retention_tier, "
+                           "superseded_by, superseded_time FROM memory ORDER BY id"):
+            self.add(r, r["id"], here=True)
+
+    def add(self, r, mid: int, here: bool = False) -> None:
+        self.rows.setdefault(_content_key(r), []).append((mid, _retired(r), here))
+
+    def find(self, r, detail: str | None) -> int | None:
+        fallback = None
+        for mid, retired, here in self.rows.get(_content_key(r), ()):
+            same = retired == _retired(r)
+            if not same and not (self.loose and here):
+                continue
+            d = self.t.execute("SELECT detail, retention_tier FROM memory WHERE id = ?",
+                               (mid,)).fetchone()
+            mine = d[0] if d[0] is not None or d[1] == "hot" else self.detail.get(mid)
+            if (mine or "") != (detail or ""):
+                continue
+            if same:
+                return mid
+            fallback = fallback or mid
+        return fallback
 
 
 def merge_stores(source: str | os.PathLike, target_conn: sqlite3.Connection,
                  *, label: str | None = None, dry_run: bool = False,
                  target_name: str = "target", sync: bool = False,
-                 keep_journal: bool = True) -> MergeReport:
+                 keep_journal: bool = True, loose: bool = False,
+                 sent_by: str | None = None) -> MergeReport:
     """Merge the store at `source` into the open target connection. One
     transaction: it all lands or none of it does.
 
@@ -159,7 +257,10 @@ def merge_stores(source: str | os.PathLike, target_conn: sqlite3.Connection,
     SAME memories over time: a row merged before still takes on what happened
     to it since (superseded, reminder delivered). `keep_journal=False` keeps
     this merge out of the target's sync journal, so rows fetched from a server
-    are not sent straight back to it."""
+    are not sent straight back to it. `loose` is for a page from a server too
+    old to say which rows came from here: those can only be known by content,
+    whatever happened to them since. `sent_by` (a server taking a computer's
+    upload): note that computer on new rows that name another writer."""
     spath = Path(source).expanduser()
     if not spath.exists():
         raise FileNotFoundError(f"no store at {spath}")
@@ -173,18 +274,25 @@ def merge_stores(source: str | os.PathLike, target_conn: sqlite3.Connection,
         raise FrozenStoreError("target store is frozen (read-only) — "
                                "`config frozen off` to unfreeze")
 
-    src_id = _source_identity(spath)
-    tgt_id = store_uuid(target_conn)
+    src_id = _source_identity(spath, dry_run)
+    tgt_id = store_uuid(target_conn, create=not dry_run)
     if src_id == tgt_id:
         raise ValueError("source and target are the same store")
-    src = _snapshot(spath)
+    src = _snapshot(spath, sync)
     t = target_conn
     try:
         t.execute("BEGIN IMMEDIATE")
         from .sync import has_journal, journal_max
         journaled = has_journal(t)
         j0 = journal_max(t) if journaled else 0
-        idmap = _merge_memories(src, t, src_id, label, rep)
+        loose = loose and not src.execute(
+            "SELECT 1 FROM meta WHERE key = 'delta_origins'").fetchone()
+        idmap = _merge_memories(src, t, src_id, label, rep, spath,
+                                tgt_id if sync else None, loose)
+        if sent_by:
+            t.executemany("INSERT OR REPLACE INTO memory_sent_by(memory_id, sent_by, writer) "
+                          "SELECT id, ?, writer FROM memory WHERE id = ? AND writer <> ?",
+                          [(sent_by, mid, sent_by) for mid in rep._inserted.values()])
         if sync:
             _sync_state(src, t, idmap, src_id, rep)
         _merge_side_tables(src, t, idmap, rep, sync=sync)
@@ -203,15 +311,36 @@ def merge_stores(source: str | os.PathLike, target_conn: sqlite3.Connection,
     return rep
 
 
-def _merge_memories(src, t, src_id: str, label: str, rep: MergeReport) -> dict:
+def _merge_memories(src, t, src_id: str, label: str, rep: MergeReport, spath: Path,
+                    tgt_id: str | None = None, loose: bool = False) -> dict:
     """Copy memory rows; return {source id: target id} for every source row
     (inserted, already merged, or mapped onto a duplicate)."""
     origins = {r[0]: r[1] for r in t.execute(
         "SELECT source_row, memory_id FROM merge_origin WHERE source_store = ?",
         (src_id,))}
-    by_content = {}
-    for r in t.execute("SELECT id, kind, event_time, gist, detail FROM memory"):
-        by_content.setdefault(_content_key(r), r["id"])
+    ids = {r[0] for r in src.execute("SELECT id FROM memory")}
+    origins = {s: m for s, m in origins.items() if s in ids}
+    good = same_rows(src, t, origins, src_id=src_id)
+    t.executemany("DELETE FROM merge_origin WHERE source_store = ? AND source_row = ?",
+                  [(src_id, s) for s in origins if s not in good])
+    origins = good
+    # pairs made by content before merge_same existed: while the texts still agree
+    t.executemany("INSERT OR IGNORE INTO merge_same(source_store, source_row, recorded) "
+                  "SELECT ?, ?, ? FROM memory WHERE id = ? AND recorded_time <> ?",
+                  [(src_id, s, w, good[s], w) for s, w in src.execute(
+                      "SELECT id, recorded_time FROM memory").fetchall() if s in good])
+    if tgt_id:                # rows the source says it got from this very store
+        for r in src.execute("SELECT o.memory_id, o.source_row, m.recorded_time "
+                             "FROM merge_origin o JOIN memory m ON m.id = o.memory_id "
+                             "WHERE o.source_store = ? ORDER BY o.source_row",
+                             (tgt_id,)).fetchall():
+            if r[0] not in origins and t.execute(
+                    "SELECT 1 FROM memory WHERE id = ?", (r[1],)).fetchone() \
+                    and same_rows(src, t, {r[0]: r[1]}, t_id=tgt_id):
+                origins[r[0]] = r[1]
+                note_pair(t, src_id, r[0], r[1], r[2])
+    held = _Held(t, loose)
+    tiered = None if tgt_id else DetailReader(src, spath, beside_only=True)
     names = {r[0] for r in t.execute(
         "SELECT name FROM memory WHERE name IS NOT NULL")}
 
@@ -230,12 +359,19 @@ def _merge_memories(src, t, src_id: str, label: str, rep: MergeReport) -> dict:
             idmap[sid] = origins[sid]
             rep.already += 1
             continue
-        dup = by_content.get(_content_key(r))
+        detail = r["detail"]
+        if detail is None and r["retention_tier"] != "hot":
+            detail = tiered.get(sid) if tiered else None
+        dup = held.find(r, detail)
         if dup is not None:
             idmap[sid] = dup
             rep.duplicates += 1
         else:
             vals = {c: r[c] for c in cols}
+            # the archive stays behind, so the copy carries its detail itself
+            if r["detail"] is None and r["retention_tier"] != "hot":
+                rep.no_detail += detail is None
+            vals.update(detail=detail, retention_tier="hot")
             if not vals.get("writer"):
                 vals["writer"] = label
             if vals.get("name") and vals["name"] in names:
@@ -250,11 +386,9 @@ def _merge_memories(src, t, src_id: str, label: str, rep: MergeReport) -> dict:
                 names.add(vals["name"])
             cur = t.execute(insert, [vals[c] for c in cols])
             idmap[sid] = inserted[sid] = cur.lastrowid
-            by_content[_content_key(r)] = cur.lastrowid
+            held.add(r, cur.lastrowid)
             rep.inserted += 1
-        t.execute("INSERT OR IGNORE INTO merge_origin"
-                  "(source_store, source_row, memory_id) VALUES (?, ?, ?)",
-                  (src_id, sid, idmap[sid]))
+        note_pair(t, src_id, sid, idmap[sid], r["recorded_time"])
 
     # Second pass: supersede pointers, only on rows this run created — an
     # existing target row's history is the target's, never rewritten here.
@@ -264,9 +398,23 @@ def _merge_memories(src, t, src_id: str, label: str, rep: MergeReport) -> dict:
         if r["superseded_by"] is not None:
             rep.tombstoned += 1
             t.execute("UPDATE memory SET superseded_by = ? WHERE id = ?",
-                      (idmap.get(r["superseded_by"]), tid))
+                      (_successor(src, idmap, r["superseded_by"], tid), tid))
     rep._inserted = inserted        # for the side-table pass
     return idmap
+
+
+def _successor(src, idmap: dict, sid: int, tid: int) -> int | None:
+    """The target's row for the successor `sid` of the row that became `tid`.
+    Two retired editions with the same text are one row here, which must not
+    end up replacing itself: go on to the first edition that is another row."""
+    seen = set()
+    while sid is not None and sid not in seen:
+        if idmap.get(sid) != tid:
+            return idmap.get(sid)
+        seen.add(sid)
+        nxt = src.execute("SELECT superseded_by FROM memory WHERE id = ?", (sid,)).fetchone()
+        sid = nxt[0] if nxt else None
+    return None
 
 
 def _sync_state(src, t, idmap: dict, src_id: str, rep: MergeReport) -> None:
@@ -407,6 +555,15 @@ def _merge_side_tables(src, t, idmap: dict, rep: MergeReport, *,
             "INSERT OR IGNORE INTO recall_feedback"
             "(memory_id, query, model, vector, created, retracted) "
             "VALUES (?, ?, ?, ?, ?, ?)", (mid, *tuple(r)[1:])).rowcount
+        if sync and r[5]:                # taken back there since
+            t.execute("UPDATE recall_feedback SET retracted = ? WHERE memory_id = ? "
+                      "AND query = ? AND retracted IS NULL", (r[5], mid, r[1]))
+    if sync and src.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                            "AND name = 'sync_untag'").fetchone():
+        for r in src.execute("SELECT memory_id, topic FROM sync_untag").fetchall():
+            if idmap.get(r[0]) is not None:
+                t.execute("DELETE FROM memory_topic WHERE memory_id = ? AND topic_id = "
+                          "(SELECT id FROM topic WHERE name = ?)", (idmap[r[0]], r[1]))
 
     # Per-row companions: only for rows this run created (a duplicate already
     # has its own vectors / reminder state in the target). In sync, a row can

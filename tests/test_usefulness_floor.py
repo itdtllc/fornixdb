@@ -73,6 +73,15 @@ class TestRecordSurfaced(unittest.TestCase):
         self.s.record_surfaced([self.m])
         self.assertEqual(self._row()["surfaced_count"], 2)
 
+    def test_being_listed_is_not_being_pushed(self):
+        named = self.s.store("STATUS: painting the fence", name="status-fence")
+        self.s.brief()
+        self.s.timeline("2000-01-01", "2100-01-01")
+        self.s.lineage("status-fence")
+        rows = self.s.conn.execute("SELECT surfaced_count, last_surfaced FROM memory "
+                                   "WHERE id IN (?, ?)", (self.m, named)).fetchall()
+        self.assertEqual([tuple(r) for r in rows], [(0, None)] * 2)
+
     def test_does_not_touch_recall_count_or_salience(self):
         before = self._row()
         self.s.record_surfaced([self.m])

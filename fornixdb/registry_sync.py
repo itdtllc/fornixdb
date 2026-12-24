@@ -159,6 +159,10 @@ class Unreachable(RuntimeError):
     """The server can't take it now: keep the change and try again later."""
 
 
+class Blocked(Unreachable):
+    """The server answers, but takes no change from this computer for now."""
+
+
 class WrongServer(Unreachable):
     """This store syncs to another server than the one the copy is from. Said
     to the store that asked, never written into the shared copy: the store
@@ -216,7 +220,8 @@ _IP_CANDIDATE = re.compile(r"(?<![\w.:])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])"
 _ADDRESS_FIELDS = ("start_how", "stop_how", "check_how", "describe_at", "endpoint")
 
 
-def ip_in(text) -> bool:
+def ip_in(text) -> str | None:
+    """The first IP address in a text, or None."""
     import ipaddress
     for m in _IP_CANDIDATE.finditer(str(text or "")):
         t = m.group(0).strip(".")
@@ -225,10 +230,10 @@ def ip_in(text) -> bool:
             continue                        # "a::b" parses, but reads as text
         try:
             ipaddress.ip_address(t.split("%")[0])
-            return True
+            return t
         except ValueError:
             continue
-    return False
+    return None
 
 
 def _no_ip(fields: dict) -> None:
@@ -238,19 +243,25 @@ def _no_ip(fields: dict) -> None:
                           "Use a host name or a session name instead", 409)
 
 
-def _no_ip_said(c: dict) -> None:
+def _no_ip_said(c: dict, *, quote: bool = False) -> None:
     """The same for what a writer says about a member: why it is needed or
     stopped, what was asked, how it went. Checked where it is written, so the
-    writer learns at once, and again by the server."""
+    writer learns at once, and again by the server. `quote`: name the words to
+    take out, for the writer's own screen only."""
+    def words(found):
+        return f" ('{found}')" if quote else ""
     keys = {"use": ("why",), "hold": ("why",), "record": ("request", "note"),
             "goal": ("goal", "note", "check"), "verdict": ("note", "check"),
             "owner_verdict": ("note", "check")}
-    if any(ip_in(part) for _, part in c.get("with") or ()):
-        raise Refused("the hosted registry holds no IP addresses: a part has one", 409)
+    for name, part in c.get("with") or ():
+        if found := ip_in(part):
+            raise Refused(f"the hosted registry holds no IP addresses: the part of {name} has "
+                          f"one{words(found)}. Use a host name or a session name instead (a "
+                          "version number passes as v1.2.3.4)", 409)
     for k in keys.get(c.get("op"), ()):
-        if ip_in(c.get(k)):
+        if found := ip_in(c.get(k)):
             raise Refused(f"the hosted registry holds no IP addresses: the "
-                          f"{'reason' if k == 'why' else k} has one. Use a host name or a "
+                          f"{'reason' if k == 'why' else k} has one{words(found)}. Use a host name or a "
                           "session name instead (a version number passes as v1.2.3.4)", 409)
 
 
@@ -345,9 +356,10 @@ def dispatch(conn, c: dict, by: str | None, *, hold: bool = False,
                           memory_id=c.get("memory_id"), goal=under, made=made)
     if op == "admit":
         return cap.confirm(conn, name, by=by or "owner", own=c.get("own") or (),
-                           add=c.get("add") or ())
+                           add=c.get("add") or (), shown=c.get("shown"))
     if op == "admit_all":
-        return cap.confirm_all(conn, list(c.get("names") or []), by=by or "owner")
+        return cap.confirm_all(conn, list(c.get("names") or []), by=by or "owner",
+                               shown=c.get("shown"))
     if op == "decline":
         return cap.decline(conn, name, by=by or "owner")
     if op in ("goal", "verdict", "owner_verdict"):
@@ -998,8 +1010,14 @@ def adopt(conn, c: dict, *, computer: str | None, by: str) -> dict:
                               _clean(rc.get("note")), rc.get("model_version"),
                               rc.get("goal") if rc.get("goal") in goals else None))
             for pe in child_rows("reg_pending", old):
+                try:
+                    waits = cap.clean_pending(json.loads(pe.get("changes") or "{}"))
+                except ValueError:          # RegistryError too: not a change this store knows
+                    cap._event(conn, pid, "a waiting change was not moved up: it could not "
+                                          "be read", by)
+                    continue
                 conn.execute("INSERT OR REPLACE INTO reg_pending VALUES (?, ?, ?, ?)",
-                             (pid, pe.get("changes"), pe.get("by"), pe.get("at")))
+                             (pid, json.dumps(waits), pe.get("by"), pe.get("at")))
             cap._event(conn, pid, f"moved up from {computer}", by)
             cap._reindex(conn, pid)
     out["said"] = (f"{out['moved']} moved up as they were, {out['proposed']} offered as "
@@ -1081,6 +1099,7 @@ def flush(conn, cfg: dict, *, timeout: float = 15, only: str | None = None) -> d
     """Send what waits, oldest first. Raises Unreachable at the first failure
     (the rest stays, in order) and Refused when the server refuses the change
     `only`; any other refused change is kept with its reason until shown."""
+    from .remote import passing_refusal
     mine: dict = {}
     if not _has(conn, "reg_outbox"):
         return mine
@@ -1091,6 +1110,8 @@ def flush(conn, cfg: dict, *, timeout: float = 15, only: str | None = None) -> d
         try:
             out = _post(cfg, body, timeout)
         except Refused as e:
+            if r["op_id"] != only and passing_refusal(str(e)):
+                raise Blocked(str(e)) from e
             with conn:
                 if r["op_id"] == only:
                     conn.execute("DELETE FROM reg_outbox WHERE id = ?", (r["id"],))
@@ -1147,7 +1168,7 @@ def change(conn, cfg: dict | None, c: dict, *, by: str | None,
     check_writable(conn, cfg)
     if cfg is not None:
         try:
-            _no_ip_said(c)
+            _no_ip_said(c, quote=True)
         except Refused as e:
             raise cap.RegistryError(str(e)) from e
     try:
@@ -1173,6 +1194,14 @@ def change(conn, cfg: dict | None, c: dict, *, by: str | None,
         out = flush(conn, cfg, timeout=timeout, only=op)
         if out.get("ended"):                # the server knew of a use this copy lacked
             res = {**res, "ended": True}
+        if c.get("op") == "admit_all" and out.get("failed"):
+            bad = [tuple(x) for x in out["failed"]]     # the server's word counts
+            res = {"admitted": [n for n in res["admitted"] if n not in dict(bad)],
+                   "failed": [x for x in res["failed"] if x[0] not in dict(bad)] + bad}
+            try:
+                fetch(conn, cfg, here=here, timeout=timeout)
+            except Unreachable:
+                pass                         # right at the next fetch
     except Unreachable as e:
         return res, f"kept on this computer, sent when the server answers ({e})"
     except Refused as e:
@@ -1286,7 +1315,10 @@ def fetch(conn, cfg: dict, *, here: str | None, timeout: float = 15,
         _adopt_once(conn, cfg, here, timeout)
     except Refused as e:
         raise Unreachable(f"this computer's members could not be moved up: {e}") from e
-    flush(conn, cfg, timeout=timeout)
+    try:
+        flush(conn, cfg, timeout=timeout)
+    except Blocked:
+        pass                                # what waits goes on waiting; it can still be read
     if report_state:
         try:
             from .registry_run import run_rows

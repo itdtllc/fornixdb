@@ -29,7 +29,7 @@ import sys
 
 from .. import __version__
 from ..core import (AUTO_CAPTURE_SOURCES, DEFAULT_MAX_CHARS,
-                    FrozenStoreError, MemoryStore, recall_has_answer)
+                    FrozenStoreError, MemoryStore, one_line, recall_has_answer)
 from ..multistore import capture_mode, multi_recall, multi_timeline, open_stores
 from ..proactive import resolve_active_project
 from ..timeparse import parse_when
@@ -457,14 +457,30 @@ def _line(m: dict, reader: str | None = None) -> str:
         flag += " [auto-captured]"
     if m.get("writer") and m["writer"] != reader:
         flag += f" [by {m['writer']}]"
+    if m.get("sent_by"):
+        flag += f" [sent by {m['sent_by']}, which is not that writer]"
     if m.get("also_in"):
         flag += " (same fact also stored at " + ", ".join(
             f"#{x}" for x in m["also_in"]) + ")"
-    out = f"#{sid} {(m.get('event_time') or '')[:10]} {m['kind'][:3]}{flag}  {m['gist']}"
+    out = one_line(f"#{sid} {(m.get('event_time') or '')[:10]} {m['kind'][:3]}{flag}"
+                   f"  {m['gist']}")
     for ln in m.get("related") or []:
-        out += f"\n   -> {ln['relation']} #{ln['id']}: {ln['gist'][:70]}"
+        out += f"\n   -> {ln['relation']} #{ln['id']}: {one_line(ln['gist'], 70)}"
     return out
 
+
+
+def _writes():
+    """(id, connection) of recent saves, for `recent_writes`. A server's object
+    lives as long as the server does, so it keeps only the latest."""
+    from collections import deque
+    return deque(maxlen=500)
+
+
+def _conn() -> str | None:
+    """Which conversation is calling, on a server; None over stdio."""
+    from ..origin import CALL
+    return (CALL.get() or {}).get("conn")
 
 
 def _cut(cap, given: dict, p: dict) -> str:
@@ -498,7 +514,7 @@ class FornixMCP:
         self.stores = open_stores(self.store, shared=shared)
         # Ids written during this connection — the natural "this session"
         # boundary for an end-of-session dedup/supersede review (recent_writes).
-        self._session_writes: list[int] = []
+        self._session_writes = _writes()
 
     # ------------------------------------------------------------- tools
 
@@ -567,7 +583,8 @@ class FornixMCP:
         that the answer is the server's; otherwise, or offline, the hint."""
         from .. import sync as sy
         got = None
-        if target is self.stores[0][1]:
+        # a server answers for its own store, never with its own login elsewhere
+        if target is self.stores[0][1] and not self.origin:
             try:
                 got = sy.hosted_read(target.conn, "show", ref)
             except Exception:
@@ -605,10 +622,10 @@ class FornixMCP:
             return self._show_miss(target, str(ref))
         out = ([f"note: {note}"] if note else []) + [_line(mem, self.writer)]
         if mem.get("name"):
-            out.append(f"name: {mem['name']}")
-        out += [f"topics: {', '.join(mem['topics'])}" if mem.get("topics") else "",
-                mem.get("detail") or "(no detail)"]
-        out += [f"  {ln['relation']} -> #{ln['related_id']}: {ln['related_gist'][:70]}"
+            out.append(f"name: {one_line(mem['name'])}")
+        out += [f"topics: {one_line(', '.join(mem['topics']))}" if mem.get("topics") else "",
+                mem.get("detail") or f"({mem.get('detail_note') or 'no detail'})"]
+        out += [f"  {ln['relation']} -> #{ln['related_id']}: {one_line(ln['related_gist'], 70)}"
                 for ln in mem.get("links", [])]
         return "\n".join(s for s in out if s)
 
@@ -616,7 +633,8 @@ class FornixMCP:
         rows = self.store.conn.execute(
             "SELECT * FROM memory WHERE kind != 'episodic' "
             "AND superseded_time IS NULL ORDER BY salience DESC LIMIT 50")
-        return "\n".join(_line(dict(r), self.writer) for r in rows) or "(no standing memories)"
+        return "\n".join(_line(r, self.writer) for r in self.store.mark_rows(
+            [dict(r) for r in rows])) or "(no standing memories)"
 
     def _remember_one(self, title: str, content: str, kind: str = "semantic",
                       project: str | None = None,
@@ -631,14 +649,17 @@ class FornixMCP:
         # a new edition of a title keeps its chain's project unless one is given
         eff_project = project or (chain_project if held
                                   else resolve_active_project(self.store, None, None))
-        old = self.store.show(title, reinforce=False) if title else None
+        old = self.store.by_name(title)      # by name only: a title is never an id
+        # A holder that was replaced already has its successor; it only hands
+        # the title over. A live or a forgotten one gets this as its next edition.
+        takes_over = old is not None and old["superseded_by"] is None
         new_id = self.store.store(content[:120], content, kind=kind,
-                                  name=None if old else title or None,
+                                  name=title or None,
                                   topics=[str(t) for t in (topics or []) if str(t).strip()],
                                   project=eff_project, source=self.source,
                                   writer=self.writer, _in_txn=self._origin_txn(topics))
-        self._session_writes.append(new_id)
-        if old:
+        self._session_writes.append((new_id, _conn()))
+        if takes_over:
             self.store.supersede(old["id"], new_id)
             from ..consolidate import stale_status_note
             stale = stale_status_note(title, content)
@@ -664,13 +685,13 @@ class FornixMCP:
         if sug and sug.get("reason") == "resolves":
             out.append(
                 f"this MIGHT close open task memory #{sug['id']} "
-                f"\"{sug['gist'][:50]}\" — a guess from wording, so read that "
+                f"\"{one_line(sug['gist'], 50)}\" — a guess from wording, so read that "
                 f"memory before acting. If it really is closed by this one, "
                 f"`supersede {sug['id']} {new_id}` (old kept as history); "
                 f"otherwise leave it alone.")
         elif sug:
             out.append(
-                f"near-duplicate of #{sug['id']} \"{sug['gist'][:50]}\" "
+                f"near-duplicate of #{sug['id']} \"{one_line(sug['gist'], 50)}\" "
                 f"(cos {sug['cosine']}) — if it UPDATES that memory, re-remember "
                 f"under its title to supersede; if RELATED, link {new_id} {sug['id']}.")
         return out
@@ -770,7 +791,12 @@ class FornixMCP:
                 note(conn, r["id"])
         extra = (" — and I'll repeat it every few minutes until they respond"
                  if urgent else "")
-        return f"Reminder #{r['id']} set — I'll surface it at {r['due']}{extra}: {what}"
+        from datetime import datetime
+
+        from .. import clock
+        due = datetime.fromisoformat(r["due"])
+        return (f"Reminder #{r['id']} set — I'll surface it at {r['due']} "
+                f"({clock.offset_text(at=due)}){extra}: {what}")
 
     def remember_many(self, items: list, project: str | None = None) -> str:
         """Store several memories in one call — the friction-reducer for an
@@ -796,17 +822,18 @@ class FornixMCP:
         """Memories written this session (this connection), in write order —
         a checkpoint view for end-of-session dedup/supersede review (§4.4 of
         the dogfooding report). Marks any since superseded by a later write."""
-        if not self._session_writes:
-            return "(no memories written this session)"
+        here = _conn()
         lines = []
-        for sid in self._session_writes:
+        for sid, conn in list(self._session_writes):
+            if conn != here:
+                continue                # the same login's other conversations
             row = self.store.conn.execute(
                 "SELECT id, kind, gist, superseded_time FROM memory WHERE id = ?",
                 (sid,)).fetchone()
             if not row:
                 continue
             flag = " [superseded]" if row["superseded_time"] else ""
-            lines.append(f"#{row['id']} {row['kind'][:3]}{flag}  {row['gist']}")
+            lines.append(f"#{row['id']} {row['kind'][:3]}{flag}  {one_line(row['gist'])}")
         return "\n".join(lines) or "(no memories written this session)"
 
     def jot(self, note: str) -> str:
@@ -838,7 +865,8 @@ class FornixMCP:
         if mem is None:
             return f"no memory: {ref}"
         self.store.tombstone(mem["id"])
-        return (f"#{mem['id']} retired (tombstoned, recoverable). If this is "
+        return (f"#{mem['id']} retired (kept as history; `fornixdb restore "
+                f"{mem['id']}` brings it back). If this is "
                 "a replace-with-rewrite, store the rewrite now — a "
                 "near-identical row stored within the hour adopts this "
                 "tombstone into its lineage; otherwise prefer "
@@ -864,7 +892,9 @@ class FornixMCP:
 
     def memory_value(self) -> str:
         from ..value import format_report, report
-        return format_report(report(self.store, transcripts="~/.claude/projects"))
+        # on a server the transcripts would be the server account's own
+        return format_report(report(
+            self.store, transcripts=None if self.origin else "~/.claude/projects"))
 
     def memory_usage(self) -> str:
         from ..budget import machine_usage, status
@@ -877,8 +907,8 @@ class FornixMCP:
                f"(db {fp['db']} MB, WAL {fp['wal']} MB, archives "
                f"{fp['archive']} MB) holding {n} memories. {cap}."
                + (" Currently over budget." if st["over_budget"] else ""))
-        u = machine_usage()
-        if len(u["stores"]) > 1:
+        u = None if self.origin else machine_usage()     # other stores: not a client's to see
+        if u and len(u["stores"]) > 1:
             per = "; ".join(
                 f"{s['label']} {s['mb']} MB"
                 + (f" ({s['memories']} memories)" if s["memories"] is not None else "")
@@ -900,6 +930,8 @@ class FornixMCP:
                     "per recall (details: `fornixdb tokens`).")
         except Exception:
             pass
+        if self.origin:
+            return out              # what runs in the background there is the server's own
         # transparency: always say what (if anything) runs in the background, so
         # the user is never unaware of automatic activity (owner directive).
         try:
@@ -930,6 +962,13 @@ class FornixMCP:
             return (f"Done: {r['before_mb']} MB → {r['after_mb']} MB "
                     f"(target {r['target_mb']} MB). {forgot} memories were "
                     "permanently forgotten, least-salient first.")
+        why = r["pruned"] or {}
+        if why.get("refused"):
+            return (f"Not shrunk: {r['target_mb']} MB is {why['refused']}. "
+                    "Nothing was deleted.")
+        if why.get("stopped"):
+            return (f"Stopped at {r['after_mb']} MB of the {r['target_mb']} MB target after "
+                    f"permanently forgetting {forgot} memories: {why['stopped']}.")
         return (f"Shrunk {r['before_mb']} MB → {r['after_mb']} MB but could not "
                 f"reach {r['target_mb']} MB — that is below the store's floor "
                 f"even after forgetting {forgot} memories.")
@@ -947,7 +986,7 @@ class FornixMCP:
             lines = "\n".join(
                 f"{m['id']} {(m.get('event_time') or '')[:10]} {m['kind'][:3]}"
                 f"  [helpful x{m['helpful_count']}, recalled x{m['recall_count']}]"
-                f"  {(m.get('gist') or '')[:120]}" for m in useful)
+                f"  {one_line(m.get('gist'), 120)}" for m in useful)
             out += f"\nmost useful so far (endorsed / recalled):\n{lines}"
         # surface the consolidation trigger so the AI can act on the sleep-step
         # guidance — only when due AND there's real material (don't nag a near-
@@ -960,28 +999,31 @@ class FornixMCP:
                     "new links.")
         # prospective memory: deliver what came due while nobody was listening,
         # and preview what's ahead so the session starts oriented in time
+        # (a login that may only read looks at them, and uses none up)
+        from ..origin import CALL
         from ..prospective import due as _due, unacknowledged, upcoming as _upcoming
+        may_write = (CALL.get() or {}).get("may_write", True)
         try:
-            overdue = _due(self.store)
+            overdue = _due(self.store, deliver=may_write)
         except Exception:
             overdue = []
         # AFTER due (order matters): report the exhausted-and-never-answered
         # urgent reminders and re-arm their nag cycle — the new session is a
         # fresh chance the owner is present; the next heartbeat re-delivers.
         try:
-            never_answered = unacknowledged(self.store)
+            never_answered = unacknowledged(self.store) if may_write else []
         except Exception:
             never_answered = []
         if never_answered:
             out += ("\n⚠ URGENT reminders the owner NEVER ACKNOWLEDGED "
                     "(nagged a full cycle with no response — raise these "
                     "first, and keep raising until they answer):\n"
-                    + "\n".join(f"- {r['gist']} (was due {r['due']})"
+                    + "\n".join(f"- {one_line(r['gist'])} (was due {r['due']})"
                                 for r in never_answered))
         if overdue:
             out += ("\n⏰ REMINDERS DUE (came due while away — tell the owner "
                     "now, plainly):\n" + "\n".join(
-                        f"- {r['gist']} (was due {r['due']})"
+                        f"- {one_line(r['gist'])} (was due {r['due']})"
                         + (" [URGENT — repeats until they respond]"
                            if r["urgent"] else "")
                         for r in overdue))
@@ -991,7 +1033,7 @@ class FornixMCP:
             ahead = []
         if ahead:
             out += "\nupcoming reminders (next 48h):\n" + "\n".join(
-                f"- {r['gist']} (due {r['due']})" for r in ahead)
+                f"- {one_line(r['gist'])} (due {r['due']})" for r in ahead)
         from ..budget import machine_budget
         cap, _, defaulted = machine_budget()
         if defaulted and cap:
@@ -1192,8 +1234,11 @@ class FornixMCP:
                 p, w = send({"op": "seen", "name": name})
                 return f"{p['name']} marked as seen just now{w}"
             if action == "goal":
-                return self._provider_goal(cap, reg, by, outcome=outcome, request=request,
-                                           members=members, note=note, check=check, which=goal)
+                from ..registry_goal import for_mcp
+                with for_mcp():
+                    return self._provider_goal(cap, reg, by, outcome=outcome, request=request,
+                                               members=members, note=note, check=check,
+                                               which=goal)
             if action == "record":
                 from ..registry_goal import current, filed_line
                 self._registry_fresh(cap, reg)
@@ -1328,24 +1373,24 @@ class FornixMCP:
                                "(or accept a reviewed pair: link a b distinct)",
                 lambda m: f"supersede old=#{m['ids'][0]} new=#{m['ids'][1]} "
                           f"({m['kinds'][0]}/{m['kinds'][1]}): "
-                          f"{(m['gists'][0] or '')[:40]} | {(m['gists'][1] or '')[:40]}")
+                          f"{one_line(m['gists'][0], 40)} | {one_line(m['gists'][1], 40)}")
         section("contradictions", "outdated? supersede the stale one "
                                   "(or accept a reviewed pair: link a b distinct)",
                 lambda m: f"#{m['ids'][0]} ~ #{m['ids'][1]} ({m['kind']}): "
-                          f"{m['gists'][0][:45]} | {m['gists'][1][:45]}")
+                          f"{one_line(m['gists'][0], 45)} | {one_line(m['gists'][1], 45)}")
         section("reality", "reality check — memory points at a MISSING file "
                            "(fix/supersede, or accept via tag reality-ok)",
                 lambda m: f"#{m['id']} MISSING {m['path']}")
-        section("chronic", "chronic push-noise — pushed repeatedly, never used "
+        section("chronic", "chronic push-noise — shown repeatedly, never used "
                            "downstream (forget_memory/supersede if obsolete, "
                            "or accept via tag noise-ok)",
-                lambda m: f"#{m['id']} pushed {m['pushed']}x, pulled "
-                          f"{m['pulls']}x ({m['kind']}): {(m['gist'] or '')[:45]}")
+                lambda m: f"#{m['id']} pushed or listed {m['pushed']}x, pulled "
+                          f"{m['pulls']}x ({m['kind']}): {one_line(m['gist'], 45)}")
         section("reproject", "mis-scoped — content points at another project "
                              "(relabel the rows you accept)",
                 lambda m: f"#{m['id']} {m['current'] or '(none)'} -> "
                           f"{m['proposed']} (margin {m['margin']:.3f}): "
-                          f"{(m['gist'] or '')[:40]}")
+                          f"{one_line(m['gist'], 40)}")
         for d in rep.get("dials") or ():
             lines.append(f"🎛 {d['dial']} (current {d['current']}): "
                          f"{d['evidence']} — {d['suggestion']}")
@@ -1355,7 +1400,7 @@ class FornixMCP:
         section("merges", "merge near-duplicates",
                 lambda m: f"#{m['ids'][0]} + #{m['ids'][1]} ({m['kind']})")
         section("distill", "distill sessions",
-                lambda d: f"#{d['id']} {d['gist'][:55]}")
+                lambda d: f"#{d['id']} {one_line(d['gist'], 55)}")
         section("gists", "tidy gists", lambda g: f"#{g['id']} {g['problem']}")
         return "\n".join(lines)
 
@@ -1364,7 +1409,10 @@ class FornixMCP:
         n = self.store.show(new, reinforce=False)
         if o is None or n is None:
             return f"no memory: {old if o is None else new}"
-        self.store.supersede(o["id"], n["id"])  # FrozenStoreError if read-only
+        try:
+            self.store.supersede(o["id"], n["id"])  # FrozenStoreError if read-only
+        except ValueError as e:
+            return f"not superseded: {e}"
         return f"#{o['id']} superseded by #{n['id']} — old kept as history."
 
     def link(self, a: str, b: str, relation: str = "relates") -> str:
@@ -1441,13 +1489,13 @@ class FornixMCP:
             reading = {k: v for k, v in mp.read_battery().items() if v is not None}
         gist = senses.feel_gist(sensor, reading)
         mid = senses.feel(self.store, reading, sensor=sensor, gist=gist)
-        self._session_writes.append(mid)
+        self._session_writes.append((mid, _conn()))
         return f"{gist} (stored #{mid})"
 
     def see(self, image_path: str, model: str | None = None) -> str:
         from .. import senses
         mid = senses.see(self.store, image_path, captioner=self._captioner(model))
-        self._session_writes.append(mid)
+        self._session_writes.append((mid, _conn()))
         gist = self.store.conn.execute(
             "SELECT gist FROM memory WHERE id = ?", (mid,)).fetchone()[0]
         return f"saw: {gist} (stored #{mid})"
@@ -1520,9 +1568,11 @@ class FornixMCP:
                 return reply({"content": [{"type": "text", "text": text}],
                               "isError": False})
             except FrozenStoreError as e:   # policy refusals are tool results
+                self._drop_open_write()
                 return reply({"content": [{"type": "text", "text": f"refused: {e}"}],
                               "isError": True})
             except Exception as e:          # never crash the session over one call
+                self._drop_open_write()
                 from .. import errlog       # ...and never lose the failure either
                 errlog.record(self._db_path, f"mcp {name}", e)
                 return reply({"content": [{"type": "text", "text": f"error: {e}"}],
@@ -1531,6 +1581,17 @@ class FornixMCP:
             return None                     # notification (e.g. initialized): no reply
         return {"jsonrpc": "2.0", "id": mid, "error":
                 {"code": -32601, "message": f"method not found: {method}"}}
+
+
+    def _drop_open_write(self) -> None:
+        """After a failed call: this connection serves the next one too, and a
+        half-done write left open would swallow it and lock out other sessions."""
+        for _, st in self.stores:
+            try:
+                if st.conn.in_transaction:
+                    st.conn.rollback()
+            except Exception:
+                pass
 
 
 def main(argv: list[str] | None = None) -> int:

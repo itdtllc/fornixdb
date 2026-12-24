@@ -3,6 +3,16 @@
 The short version, newest first. The latest is on the [main page](README.md#whats-new),
 and [CHANGELOG.md](CHANGELOG.md) has every change in detail.
 
+## 1.27.0: see how it went last time (December 2026)
+
+When an AI puts several of your agents and tools to work on one goal, it can keep an account of
+it: the goal, who did which part, and how it turned out. The next AI with a goal like it sees
+that account beside its lookup, failures as readily as successes, and decides for itself. For
+example, an agent that made the weekly report records `fornixdb registry goal done "weekly
+report with charts" --with chart-maker="draw six charts" --check "opened the PDF"`, and a week
+later `fornixdb registry "report with charts"` shows who was used and whether it worked. 1.27.1
+stopped the background sync from flashing a console window on Windows.
+
 ## 1.26.0: say which AI agents should always run (December 2026)
 
 Your registry can say which of your AI sessions should always be running and which start only

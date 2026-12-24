@@ -49,6 +49,16 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS memory_origin (
     at              REAL NOT NULL
 )"""
 
+# A computer may send memories that others wrote (it fetched them, or merged
+# another store), so an uploaded row's writer can't be corrected: recall says
+# which computer sent it instead. `writer` is here so that the mark ends if a
+# pruned memory's id goes to a new one.
+SENT_BY = """CREATE TABLE IF NOT EXISTS memory_sent_by (
+    memory_id INTEGER PRIMARY KEY,
+    sent_by   TEXT NOT NULL,
+    writer    TEXT NOT NULL
+)"""
+
 # The ways in that can reach an inbox: a connector login, and a token the owner
 # made for an assistant. A computer's own token never can.
 DELIVERS = ("connector", "assistant")
@@ -65,6 +75,7 @@ SAVE_TOOLS = ("remember", "remember_many", "remind_me")
 def ensure(conn: sqlite3.Connection) -> None:
     with conn:
         conn.execute(SCHEMA)
+        conn.execute(SENT_BY)
 
 
 def has_origins(conn: sqlite3.Connection) -> bool:

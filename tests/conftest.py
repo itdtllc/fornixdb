@@ -32,3 +32,7 @@ os.environ["FORNIXDB_REGISTRY"] = os.path.join(_home, "fornix-stores.json")
 # the registry's host adapter reads Claude Code's running-session files: never
 # this computer's real ones from a test
 os.environ["CLAUDE_CONFIG_DIR"] = os.path.join(_home, "claude-config")
+
+# The suite is often run by a session. What a command does on the owner's
+# terminal must not depend on that: tests that need a session id set their own.
+os.environ.pop("CLAUDE_CODE_SESSION_ID", None)

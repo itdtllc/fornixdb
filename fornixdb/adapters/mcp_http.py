@@ -55,6 +55,7 @@ every tool needs the matching scope (read, write, owner-admin).
 from __future__ import annotations
 
 import html
+import io
 import ipaddress
 import json
 import os
@@ -75,6 +76,8 @@ MAX_BODY = 1 << 20                 # 1 MiB
 SESSION_IDLE = 24 * 3600
 MAX_SESSIONS = 2000
 MAX_IMPORT = 4 << 30               # 4 GiB: a whole store, uploaded in chunks
+MAX_SYNC = 1 << 30                 # 1 GiB: one computer's changes in one sync
+MAX_UPLOADS = 4                    # unfinished uploads kept per login; the oldest goes first
 IMPORT_TTL = 24 * 3600             # an unfinished upload is discarded after this
 
 # Never over HTTP: they read or write the server's filesystem, camera, sensors
@@ -116,6 +119,7 @@ def required_scope(tool: str) -> str | None:
 DEFAULT_LIMITS = {
     # bucket: (refill per second, burst)
     "mcp": (10.0, 40),            # per client
+    "upload": (20.0, 100),        # per client: pieces (1 MiB each) of a store or a sync
     "authorize": (5 / 60, 5),     # per IP: login attempts
     "token": (30 / 60, 10),       # per IP
     "register": (10 / 3600, 5),   # per IP
@@ -146,6 +150,27 @@ class _CappedIO:
 
     def getvalue(self) -> str:
         return "".join(self.parts)
+
+
+class _TimedReader(io.RawIOBase):
+    """A request's incoming bytes, against a deadline for all of them: a peer
+    that sends one byte now and then would otherwise hold its connection, and
+    enough of them every connection there is."""
+    def __init__(self, sock, timeout: float):
+        self.sock, self.timeout, self.end = sock, timeout, None
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b) -> int:
+        left = self.end - time.monotonic() if self.end is not None else self.timeout
+        if left <= 0:
+            raise TimeoutError("the request took too long to arrive")
+        self.sock.settimeout(min(left, self.timeout))
+        try:
+            return self.sock.recv_into(b)
+        finally:
+            self.sock.settimeout(self.timeout)      # answers keep the full time
 
 
 class RateLimiter:
@@ -193,6 +218,7 @@ class Hub:
         self._sess_lock = threading.Lock()
         self.import_dir = auth.path.with_name("imports")
         self._import_lock = threading.Lock()
+        self._merged: dict = {}            # upload id -> (client, answer), the latest few
         self._cli_lock = threading.Lock()
         pub = urlsplit(auth.public_url)
         self.allowed_origins = {f"{pub.scheme}://{pub.netloc}"} | set(allowed_origins)
@@ -209,28 +235,45 @@ class Hub:
         finally:
             c.close()
 
-    def sync_info(self) -> dict:
+    def sync_info(self, since: int = 0) -> dict:
+        """Which store this is. `journal` lets a computer that read up to entry
+        `since` see whether this store was put back from a backup."""
+        from .. import clock
         from ..db import connect
         from ..merge import store_uuid
+        from ..sync import journal_state
         c = connect(self.db_path)
         try:
-            return {"store_uuid": store_uuid(c),
+            return {"journal": journal_state(c, since),
+                    "store_uuid": store_uuid(c),
                     "label": urlsplit(self.auth.public_url).hostname or "server",
+                    "utc_offset": clock.offset_minutes(),
                     "features": ["corrections", "inbox", "forgets", "origins",
                                  "tasks", "registry"]}
         finally:
             c.close()
 
+    def journal_state(self) -> dict:
+        from ..db import connect
+        from ..sync import journal_state
+        c = connect(self.db_path)
+        try:
+            return journal_state(c)
+        finally:
+            c.close()
+
     def sync_page(self, since: int, limit: int, *, client: str | None = None,
                   held=(), inbox: dict | None = None,
-                  client_id: str | None = None) -> tuple[bytes, dict]:
+                  client_id: str | None = None,
+                  asker: str | None = None) -> tuple[bytes, dict]:
         """One page of the server's changes after journal entry `since`, as a
         store file (bytes), plus {next, more, memories}. With `client` (a store
         identity): only corrections to what that store holds, and new memories
-        that match its `inbox`. `client_id` is the login that asks."""
+        that match its `inbox`. `client_id` is the login that asks. Without
+        `client`, `asker` is the asking store: the page names the rows it wrote."""
         import tempfile
         from ..db import connect
-        from ..sync import PULL_PAGE, corrections_page, server_page
+        from ..sync import PULL_PAGE, corrections_page, journal_mark, server_page
         limit = max(1, min(int(limit or PULL_PAGE), PULL_PAGE))
         c = connect(self.db_path)
         fd, name = tempfile.mkstemp(prefix="fornixdb-page-", suffix=".db")
@@ -238,10 +281,11 @@ class Hub:
         dest = Path(name)
         dest.unlink()
         try:
-            out = (server_page(c, since, dest, limit) if client is None else
+            out = (server_page(c, since, dest, limit, asker) if client is None else
                    corrections_page(c, since, client, held, dest, limit, inbox,
                                     client_id=client_id,
                                     blocked=self.auth.blocked_senders()))
+            out["mark"] = journal_mark(c, out["next"])
             return dest.read_bytes(), out
         finally:
             c.close()
@@ -358,13 +402,14 @@ class Hub:
     def _import_paths(self, uid: str):
         return self.import_dir / f"{uid}.part", self.import_dir / f"{uid}.json"
 
-    def import_start(self, client_id: str, size: int, sha256: str) -> dict:
+    def import_start(self, client_id: str, size: int, sha256: str,
+                     cap: int = MAX_IMPORT) -> dict:
         """Begin an upload, or resume the same client's upload of the same
         bytes. The id is derived, so a re-run after a dropped connection picks
         up where it stopped instead of starting over."""
         import hashlib
-        if not (0 < size <= MAX_IMPORT):
-            raise ValueError(f"size must be 1..{MAX_IMPORT} bytes")
+        if not (0 < size <= cap):
+            raise ValueError(f"size must be 1..{cap} bytes")
         if len(sha256) != 64 or any(c not in "0123456789abcdef" for c in sha256):
             raise ValueError("sha256 must be 64 lowercase hex digits")
         uid = hashlib.sha256(f"{client_id}\x1f{sha256}".encode()).hexdigest()[:32]
@@ -375,12 +420,28 @@ class Hub:
                 from ..db import _restrict_to_owner_path
                 _restrict_to_owner_path(self.import_dir, is_dir=True)
             part, meta = self._import_paths(uid)
+            self._merged.pop(uid, None)
             if not meta.exists():
+                self._drop_uploads(client_id, keep=MAX_UPLOADS - 1)
                 part.touch(mode=0o600)
                 meta.write_text(json.dumps({"client": client_id, "size": size,
                                             "sha256": sha256, "created": time.time()}))
             return {"id": uid, "received": part.stat().st_size,
                     "chunk_max": MAX_BODY}
+
+    def _drop_uploads(self, client_id: str, keep: int) -> None:
+        """Only this login's latest `keep` unfinished uploads stay."""
+        mine = []
+        for meta in self.import_dir.glob("*.json"):
+            try:
+                m = json.loads(meta.read_text())
+            except (OSError, ValueError):
+                continue
+            if m.get("client") == client_id:
+                mine.append((m.get("created", 0), meta))
+        for _, meta in sorted(mine, key=lambda x: x[0], reverse=True)[keep:]:
+            meta.with_suffix(".part").unlink(missing_ok=True)
+            meta.unlink(missing_ok=True)
 
     def _import_meta(self, uid: str, client_id: str):
         if len(uid) != 32 or any(c not in "0123456789abcdef" for c in uid):
@@ -419,6 +480,9 @@ class Hub:
         from ..db import connect
         from ..merge import merge_stores
         with self._import_lock:
+            done = self._merged.get(uid)
+            if done and done[0] == client_id:
+                return 200, done[1]          # asked again: the first answer was lost
             found = self._import_meta(uid, client_id)
             if not found:
                 return 404, {"error": "no such upload"}
@@ -440,7 +504,8 @@ class Hub:
             target = connect(self.db_path)
             try:
                 rep = merge_stores(part, target, label=label, dry_run=dry_run, sync=sync,
-                                   target_name="this server")
+                                   target_name="this server", loose=sync,
+                                   sent_by=label if sync else None)
             except (sqlite3.DatabaseError, KeyError, IndexError) as e:
                 return 400, {"error": f"not a FornixDB store ({type(e).__name__})"}
             except ValueError as e:              # merging a store into itself
@@ -455,8 +520,13 @@ class Hub:
             from dataclasses import asdict
             counts = asdict(rep)
             counts.pop("source", None)           # a server temp path, not theirs
-            return 200, {"report": [ln.replace(str(part), "upload")
-                                    for ln in rep.lines()], "counts": counts}
+            out = {"report": [ln.replace(str(part), "upload") for ln in rep.lines()],
+                   "counts": counts}
+            if not dry_run:
+                self._merged[uid] = (client_id, out)
+                while len(self._merged) > 50:
+                    self._merged.pop(next(iter(self._merged)))
+            return 200, out
 
     def _sweep_imports(self) -> None:
         if not self.import_dir.exists():
@@ -538,7 +608,8 @@ border-color:#444}} button{{background:#eee;color:#111}} .note{{color:#aaa}}
 
 def _consent_body(client, q: dict, scope: str, error: str = "") -> str:
     e = html.escape
-    host = urlsplit(q.get("redirect_uri", "")).netloc or "?"
+    u = urlsplit(q.get("redirect_uri", ""))      # the host a browser goes to
+    host = (u.hostname or "?") + (f":{u.port}" if u.port else "")
     hidden = "".join(
         f'<input type="hidden" name="{e(k)}" value="{e(v)}">'
         for k, v in q.items()
@@ -571,8 +642,25 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "FornixDB"
     sys_version = ""
-    timeout = 30                          # per-socket: a silent or trickling peer is dropped
+    timeout = 30                          # per read: a silent peer is dropped
+    head_deadline = 60                    # for a whole request head: so is a trickling one
+    body_deadline = 300                   # ... and for a whole body
     hub: Hub = None                       # set by make_server
+    _used = None                          # the client's tools this request used
+
+    def setup(self):
+        super().setup()
+        self.rfile.close()
+        self._in = _TimedReader(self.connection, self.timeout)
+        self.rfile = io.BufferedReader(self._in)
+
+    def handle_one_request(self):
+        self._in.end = time.monotonic() + self.head_deadline
+        super().handle_one_request()
+
+    def _tools(self, p: Principal):
+        self._used = self.hub.mcp_for(p)
+        return self._used
 
     def log_message(self, fmt, *args):   # the access log replaces stderr noise
         pass
@@ -598,6 +686,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, status: int, body: bytes = b"", ctype: str | None = None,
               headers: dict | None = None) -> None:
+        for k, v in (headers or {}).items():
+            if any(ch in "\r\n\0" for ch in f"{k}{v}"):
+                raise ValueError(f"line break in the {k} header")
         self.send_response(status)
         if ctype:
             self.send_header("Content-Type", ctype)
@@ -634,7 +725,13 @@ class Handler(BaseHTTPRequestHandler):
         if n < 0 or n > MAX_BODY:
             self._send(413 if n > MAX_BODY else 400)
             return None
-        data = self.rfile.read(n) if n else b""
+        self._in.end = time.monotonic() + self.body_deadline
+        try:
+            data = self.rfile.read(n) if n else b""
+        except TimeoutError:
+            self.close_connection = True
+            self._send(408)
+            return None
         if len(data) != n:                     # peer hung up mid-body
             self.close_connection = True
             self._send(400)
@@ -706,6 +803,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _route(self, method: str) -> None:
         t0 = time.monotonic()
+        self._used = None
         self._status, self._rec, self._body_read = 0, {}, False
         path = urlsplit(self.path).path.rstrip("/") or "/"
         if path == "/":
@@ -733,6 +831,9 @@ class Handler(BaseHTTPRequestHandler):
             if not self._status:
                 self._send(500)
         finally:
+            if self._used is not None:
+                # this thread's connection serves the client's next request too
+                self._used._drop_open_write()
             if not self._body_read and self.headers.get("Content-Length", "0") not in ("", "0"):
                 # A body we answered without reading (refused early) must not be
                 # parsed as the next request on a kept-alive connection.
@@ -929,19 +1030,17 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return self._json(400, {"jsonrpc": "2.0", "id": None,
                                     "error": {"code": -32700, "message": "parse error"}})
-        batch = isinstance(msg, list)
-        out, headers = [], {}
-        for m in (msg if batch else [msg]):
-            if not isinstance(m, dict):
-                out.append({"jsonrpc": "2.0", "id": None,
-                            "error": {"code": -32600, "message": "invalid request"}})
-                continue
-            r = self._rpc(p, m, headers)
-            if r is not None:
-                out.append(r)
-        if not out:
+        if not isinstance(msg, dict):
+            # A list would be many calls behind one rate-limit token and one
+            # log line. No current client sends one.
+            why = "send one message per request" if isinstance(msg, list) else "invalid request"
+            return self._json(400, {"jsonrpc": "2.0", "id": None,
+                                    "error": {"code": -32600, "message": why}})
+        headers: dict = {}
+        r = self._rpc(p, msg, headers)
+        if r is None:
             return self._send(202, headers=headers)
-        self._json(200, out if batch else out[0], headers)
+        self._json(200, r, headers)
 
     def _rpc(self, p: Principal, m: dict, headers: dict) -> dict | None:
         from ..auth import PASS_PREFIX
@@ -949,7 +1048,7 @@ class Handler(BaseHTTPRequestHandler):
         method, mid = m.get("method", ""), m.get("id")
         params = m.get("params") if isinstance(m.get("params"), dict) else {}
         self._rec["rpc"] = method
-        mcp = self.hub.mcp_for(p)
+        mcp = self._tools(p)
         sid = self.headers.get("Mcp-Session-Id")
         app = self.hub.session_app(sid)
         # Which app is calling, as far as it says: names only, no contents.
@@ -1023,7 +1122,8 @@ class Handler(BaseHTTPRequestHandler):
             ev = self.hub.evidence(p, name, args) if name in SAVE_TOOLS else {}
             if ev.get("hold"):
                 self._rec["hold"] = ev["hold"]
-            tok = CALL.set({**ev, "app": app, "conn": conn_tag(sid)})
+            tok = CALL.set({**ev, "app": app, "conn": conn_tag(sid),
+                            "may_write": "memory.write" in p.scope})
             try:
                 return mcp.handle({**m, "params": {**params, "arguments": args}})
             finally:
@@ -1054,7 +1154,7 @@ class Handler(BaseHTTPRequestHandler):
         d = self._json_body()
         if d is None:
             return
-        store = self.hub.mcp_for(p).store
+        store = self._tools(p).store
         from ..proactive import WRITE_CMD
         cmd = d.get("write_cmd")
         tok = WRITE_CMD.set(cmd[:300] if isinstance(cmd, str) and cmd.strip() else None)
@@ -1095,30 +1195,35 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "no command"})
         verb = argv[0]
         self._rec["cli"] = verb
-        if verb in cli.REMOTE_READ_VERBS and not (verb == "projects" and "--apply" in argv):
-            need = "memory.read"
-        elif verb == "task" and (argv[1:2] or ["list"])[0] in ("list", "show"):
-            need = "memory.read"
-        elif verb in cli.REMOTE_WRITE_VERBS or verb == "projects":
-            need = "memory.write"
-        else:
+        if verb not in cli.REMOTE_READ_VERBS and verb not in cli.REMOTE_WRITE_VERBS:
             return self._json(400, {"error": f"`{verb}` is not available remotely: it "
                                              "touches the server's own files or settings"})
-        if need not in p.scope:
-            return self._json(403, {"error": f"`{verb}` needs the {need} scope"})
-        if verb == "task" and need == "memory.write":
-            why = self._task_sender(p)
-            if why:
-                return self._json(403, {"error": why})
+
+        def guard(args):
+            """Decides on what was understood, not on how it was spelled."""
+            need = cli.remote_scope(args)
+            if need not in p.scope:
+                raise cli.RemoteRefused(f"`{verb}` needs the {need} scope")
+            for flag in ("shared", "hosted"):
+                if getattr(args, flag, False):
+                    raise cli.RemoteRefused(f"--{flag} is not available remotely")
+            if hasattr(args, "local"):
+                args.local = True         # a miss here never goes on to another server
+            if verb == "task" and need == "memory.write":
+                why = self._task_sender(p)
+                if why:
+                    raise cli.RemoteRefused(why)
+
         full = ["--db", str(self.hub.db_path)]
         if not self.hub.shared:
             full.append("--no-shared")
-        out, err = _CappedIO(), _CappedIO()
+        out, err, refused = _CappedIO(), _CappedIO(), None
         import contextlib
         with self.hub._cli_lock:              # stdout redirection is process-wide
             wtok = cli.REMOTE_WRITER.set(p.name)
             cwd = d.get("cwd")
             ctok = cli.REMOTE_CWD.set(cwd[:4096] if isinstance(cwd, str) and cwd else "/")
+            gtok = cli.REMOTE_GUARD.set(guard)
             stok = cli.REMOTE_SESSION.set(_short(d.get("session_id"), 100) or "")
             try:
                 with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -1126,6 +1231,8 @@ class Handler(BaseHTTPRequestHandler):
                         # _main: the large-answer guard is the asking
                         # computer's (its caller, its log), never the server's
                         rc = cli._main(full + lead + argv)
+                    except cli.RemoteRefused as e:
+                        refused = str(e)
                     except SystemExit as e:   # argparse: --help, bad arguments
                         rc = e.code if isinstance(e.code, int) else (0 if e.code is None else 2)
                     except Exception as e:     # already journaled by cli._main
@@ -1135,6 +1242,9 @@ class Handler(BaseHTTPRequestHandler):
                 cli.REMOTE_WRITER.reset(wtok)
                 cli.REMOTE_CWD.reset(ctok)
                 cli.REMOTE_SESSION.reset(stok)
+                cli.REMOTE_GUARD.reset(gtok)
+        if refused:
+            return self._json(403, {"error": refused})
         if out.cut:     # a cut answer is not the answer: say so, never rc 0
             rc = 3
             print(f"fornixdb: the answer was {out.total:,} characters, past this server's "
@@ -1208,7 +1318,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._rec["client"] = p.name
         self._rec["hook"] = "tasks"
-        store = self.hub.mcp_for(p).store
+        store = self._tools(p).store
         try:
             if d.get("list"):
                 return self._json(200, tasks.snapshot(
@@ -1246,7 +1356,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._rec["client"] = p.name
         self._rec["hook"] = "registry"
-        conn = self.hub.mcp_for(p).store.conn
+        conn = self._tools(p).store.conn
         try:
             if d.get("list"):
                 return self._json(200, rs.snapshot(conn))
@@ -1323,7 +1433,7 @@ class Handler(BaseHTTPRequestHandler):
                        self._www_auth("insufficient_scope",
                                       "store import needs owner-admin", "owner-admin"))
             return None
-        if self._limited("mcp", p.client_id):
+        if self._limited("upload", p.client_id):
             return None
         return p
 
@@ -1365,9 +1475,13 @@ class Handler(BaseHTTPRequestHandler):
         p = self._scoped("memory.read")
         if p is None:
             return
-        self._body()
+        d = self._json_body()
+        if d is None:
+            return
+        since = d.get("since")
+        since = since if type(since) is int and 0 <= since < 2 ** 63 else 0
         from ..sync import auto_topic
-        self._json(200, {**self.hub.sync_info(), "inbox": auto_topic(p.name)})
+        self._json(200, {**self.hub.sync_info(since), "inbox": auto_topic(p.name)})
 
     def h_sync_corrections(self):
         self.h_sync_pull(corrections=True)
@@ -1394,21 +1508,40 @@ class Handler(BaseHTTPRequestHandler):
                                                  "list of integers"})
             from ..sync import clean_inbox
             try:
+                # a topic of an unusual shape was allowed once: it still gets its
+                # notes, and AuthStore.inboxes() shows it to nobody
                 inbox = clean_inbox(d.get("inbox"))
             except ValueError as e:
                 return self._json(400, {"error": str(e)})
+            if inbox and p.kind != "static":
+                return self._json(403, {"error": "an inbox needs a computer's own token "
+                                                 "(`server token create --name NAME`)"})
         store = d.get("store")
-        if isinstance(store, str) and store:
+        if isinstance(store, str) and 0 < len(store) <= 100 and p.kind == "static":
             self.hub.auth.note_inbox(p.client_id, store, inbox)   # two-way has none
         data, out = self.hub.sync_page(since, limit, client=client, held=held,
-                                       inbox=inbox, client_id=p.client_id)
+                                       inbox=inbox, client_id=p.client_id,
+                                       asker=store if isinstance(store, str) else None)
         self._rec.update(sync="corrections" if corrections else "pull",
                          rows=out["memories"])
         self._send(200, data, "application/octet-stream",
-                   {"X-Sync-Next": str(out["next"]), "X-Sync-More": "1" if out["more"] else "0"})
+                   {"X-Sync-Next": str(out["next"]), "X-Sync-More": "1" if out["more"] else "0",
+                    "X-Sync-Mark": out["mark"] or ""})
+
+    def _computer(self) -> Principal | None:
+        """The caller, if it is a computer that may send its memories here: its
+        own token, not a browser sign-in."""
+        p = self._scoped("memory.read", "memory.write")
+        if p is None:
+            return None
+        if p.kind != "static":
+            self._json(403, {"error": "sending a store needs a computer's own token "
+                                      "(`server token create --name NAME`)"})
+            return None
+        return None if self._limited("upload", p.client_id) else p
 
     def h_sync_push_start(self):
-        p = self._scoped("memory.read", "memory.write")
+        p = self._computer()
         if p is None:
             return
         d = self._json_body()
@@ -1416,14 +1549,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             out = self.hub.import_start(p.client_id, int(d.get("size", 0)),
-                                        str(d.get("sha256", "")))
+                                        str(d.get("sha256", "")), MAX_SYNC)
         except (TypeError, ValueError) as e:
             return self._json(400, {"error": str(e)})
         self._rec["sync"] = "push-start"
         self._json(200, out)
 
     def h_sync_push_chunk(self):
-        p = self._scoped("memory.read", "memory.write")
+        p = self._computer()
         if p is None:
             return
         q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
@@ -1439,7 +1572,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(status, out)
 
     def h_sync_push_commit(self):
-        p = self._scoped("memory.read", "memory.write")
+        p = self._computer()
         if p is None:
             return
         d = self._json_body()
@@ -1448,6 +1581,8 @@ class Handler(BaseHTTPRequestHandler):
         # rows that carry no writer are stamped with the token's client name
         status, out = self.hub.import_commit(str(d.get("id", "")), p.client_id,
                                              p.name, False, sync=True)
+        if status == 200:
+            out = {**out, "journal": self.hub.journal_state()}
         self._rec["sync"] = "push"
         self._json(status, out)
 

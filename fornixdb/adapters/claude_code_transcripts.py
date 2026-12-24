@@ -26,6 +26,7 @@ import re
 from datetime import datetime
 from pathlib import Path
 
+from .. import clock
 from ..core import MemoryStore
 from ..proactive import active_project_from_cwd
 
@@ -42,7 +43,7 @@ def _to_local(ts: str) -> str:
     owner's yesterday, not UTC's."""
     try:
         return (datetime.fromisoformat(ts.replace("Z", "+00:00"))
-                .astimezone().replace(tzinfo=None, microsecond=0).isoformat())
+                .astimezone(clock.zone()).replace(tzinfo=None, microsecond=0).isoformat())
     except ValueError:
         return ts
 

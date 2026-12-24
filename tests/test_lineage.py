@@ -81,7 +81,7 @@ class TestLineage(unittest.TestCase):
         self.s.conn.commit()
         self.assertLessEqual(len(self.s.lineage(self.eds[0], depth=50)), 50)
 
-    def test_listing_a_chain_is_an_impression_not_a_recall(self):
+    def test_listing_a_chain_is_neither_a_push_nor_a_recall(self):
         """Same rule `timeline` follows: walking editions lists them, it does
         not engage with any one of them, so it must not pump recall_count."""
         before = self.s.conn.execute(
@@ -92,7 +92,7 @@ class TestLineage(unittest.TestCase):
             "SELECT recall_count, surfaced_count FROM memory WHERE id = ?",
             (self.eds[-1],)).fetchone()
         self.assertEqual(after[0], before)
-        self.assertGreater(after[1], 0)
+        self.assertEqual(after[1], 0)
 
     def test_detail_is_not_loaded_for_a_listing(self):
         """The whole point is to cost a fraction of reading the details."""

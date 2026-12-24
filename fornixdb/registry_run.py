@@ -249,7 +249,11 @@ def status(v: View, p: dict) -> dict:
     if s == "quiet" and claimed:
         out.update(kind="being-started", clause=started)
         return out
-    if s == "quiet":
+    # started since the owner last lifted it, long enough ago, and no sign of it
+    never_up = (wanted and last_start and not came_up
+                and now - last_start["at"] > CLAIM
+                and (last_start.get("lifts") or 0) == (p.get("lifts") or 0))
+    if s == "quiet" and not never_up:
         out["kind"] = "quiet" if wanted else "down"
         if wanted:
             out["clause"] = f"no sign since {cap._when(since, now)}: check before starting"
@@ -259,7 +263,7 @@ def status(v: View, p: dict) -> dict:
         ended = (sess or {}).get("ended_at") if came_up else None
         if came_up and ended and ended - last_start["at"] <= GIVE_UP_WINDOW:
             out.update(kind="gave-up", gave_up=(last_start["at"], ended))
-        elif not came_up and now - last_start["at"] > CLAIM and wanted:
+        elif never_up:
             out.update(kind="gave-up", gave_up=(last_start["at"], None))
         if out["kind"] == "gave-up":
             a, b = out["gave_up"]
@@ -542,9 +546,9 @@ def not_now(conn, name: str, *, by: str | None, why: str, here: str) -> dict:
     if not w:
         raise cap.RegistryError("say why in a few words: `registry not-now NAME \"too hot\"`")
     from . import registry_sync as rs
-    if rs.mirror_of(conn) and rs.ip_in(w):      # it goes up with this computer's report
+    if rs.mirror_of(conn) and (found := rs.ip_in(w)):      # it goes up with this computer's report
         raise cap.RegistryError("the hosted registry holds no IP addresses: the reason has "
-                                "one. Use a host name or a session name instead")
+                                f"one ('{found}'). Use a host name or a session name instead")
     p = cap.get(conn, name)
     if _home(p) != cap.computer_slug(here):
         raise cap.RegistryError(f"{p['name']} lives on {_home(p) or 'no computer'}: only its "
@@ -694,7 +698,7 @@ def start_answer(conn, name: str, *, here: str, caller_comp: str | None = None,
     return _start_lines(conn, name, here=here, caller_comp=caller_comp, now=now) + [
         "when done: " + RELEASE_HINT.format(cap.get(conn, name)["name"]),
         rg.filed_line(goal) if goal else
-        "using several for one goal? `registry goal \"GOAL\"` keeps how it went"]
+        "using several for one goal? `registry goal open \"GOAL\"` keeps how it went"]
 
 
 def _start_lines(conn, name: str, *, here: str, caller_comp: str | None = None,

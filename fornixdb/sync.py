@@ -61,6 +61,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -108,13 +109,21 @@ END;
 CREATE TRIGGER IF NOT EXISTS sync_j_feedback AFTER INSERT ON recall_feedback BEGIN
     INSERT INTO sync_journal(memory_id, what) VALUES (new.memory_id, 'feedback');
 END;
+CREATE TRIGGER IF NOT EXISTS sync_j_untag AFTER DELETE ON memory_topic BEGIN
+    INSERT INTO sync_journal(memory_id, what)
+        SELECT old.memory_id, 'untag:' || name FROM topic WHERE id = old.topic_id;
+END;
+CREATE TRIGGER IF NOT EXISTS sync_j_retract
+AFTER UPDATE OF retracted ON recall_feedback WHEN new.retracted IS NOT old.retracted BEGIN
+    INSERT INTO sync_journal(memory_id, what) VALUES (new.memory_id, 'feedback');
+END;
 CREATE TRIGGER IF NOT EXISTS sync_j_reminder
 AFTER UPDATE OF delivered_at ON prospective WHEN new.delivered_at IS NOT NULL BEGIN
     INSERT INTO sync_journal(memory_id, what) VALUES (new.memory_id, 'reminder');
 END;
 """
 _TRIGGERS = ("sync_j_memory", "sync_j_supersede", "sync_j_link", "sync_j_topic",
-             "sync_j_feedback", "sync_j_reminder")
+             "sync_j_feedback", "sync_j_untag", "sync_j_retract", "sync_j_reminder")
 
 
 def has_journal(conn: sqlite3.Connection) -> bool:
@@ -149,6 +158,13 @@ def enable_journal(conn: sqlite3.Connection) -> int:
     return n
 
 
+def _outdated(conn: sqlite3.Connection) -> bool:
+    """Was this journal made by a version that did not record all of it?"""
+    have = {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger'")}
+    return _misses_forgets(conn) or not set(_TRIGGERS) <= have
+
+
 def _misses_forgets(conn: sqlite3.Connection) -> bool:
     r = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'trigger' "
                      "AND name = 'sync_j_supersede'").fetchone()
@@ -181,6 +197,28 @@ def _split(script: str) -> list[str]:
     return out
 
 
+def journal_mark(conn: sqlite3.Connection, seq: int) -> str | None:
+    """What journal entry `seq` was about, as a short code. A store put back from
+    a backup gives the same numbers to other entries, and the code tells. None
+    when there is no such entry or its memory was pruned, also when a newer memory
+    has been given that one's number: nothing to compare."""
+    r = conn.execute("SELECT j.memory_id, j.what, m.recorded_time FROM sync_journal j "
+                     "JOIN memory m ON m.id = j.memory_id WHERE j.seq = ? AND NOT EXISTS "
+                     "(SELECT 1 FROM sync_journal n WHERE n.memory_id = j.memory_id "
+                     "AND n.what = 'memory' AND n.seq > j.seq)",
+                     (int(seq),)).fetchone()
+    return hashlib.sha256("\x1f".join(map(str, r)).encode()).hexdigest()[:16] if r else None
+
+
+def journal_state(conn: sqlite3.Connection, seq: int | None = None) -> dict:
+    """What a computer needs to notice, next time, that this store went back to a
+    backup: the last entry number ever given out (entries already sent on to
+    another server are gone) and the mark of entry `seq`, or of that last one."""
+    r = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'sync_journal'").fetchone()
+    top = int(r[0]) if r else 0
+    return {"top": top, "mark": journal_mark(conn, top if seq is None else seq)}
+
+
 def journal_max(conn: sqlite3.Connection) -> int:
     if not has_journal(conn):
         return 0
@@ -191,7 +229,7 @@ def journal_max(conn: sqlite3.Connection) -> int:
 
 def build_delta(conn: sqlite3.Connection, ids, dest: Path, *,
                 closed: bool = False, origins: dict | None = None,
-                topics: dict | None = None) -> dict:
+                topics: dict | None = None, untag: dict | None = None) -> dict:
     """Write the memories `ids` (and every row they point at) to a new store
     file at `dest`, keeping their ids and this store's identity, so `merge`
     on the other side maps them exactly as it maps a whole store. Returns
@@ -201,7 +239,8 @@ def build_delta(conn: sqlite3.Connection, ids, dest: Path, *,
     push-only machine is never sent a memory it has no claim to. `origins`
     ({id: (store, row)}) records which rows came from the receiving store.
     `topics` ({id: [name]}) replaces the rows' own topics and leaves feedback
-    out: both can hold what other machines added."""
+    out: both can hold what other machines added. `untag` ({id: [name]}) are
+    topics taken off since the last sync; one put back since is left out."""
     from .db import _setup
     from .merge import store_uuid
     uid = store_uuid(conn)                 # may write: before the read snapshot
@@ -209,14 +248,17 @@ def build_delta(conn: sqlite3.Connection, ids, dest: Path, *,
     if own:
         conn.execute("BEGIN")              # one consistent view of the source
     try:
-        return _build_delta(conn, ids, dest, uid, _setup, closed, origins or {}, topics)
+        return _build_delta(conn, ids, dest, uid, _setup, closed, origins, topics,
+                            untag or {})
     finally:
         if own:
             conn.rollback()
 
 
 def _build_delta(conn, ids, dest: Path, uid: str, _setup, closed: bool,
-                 origins: dict, topics: dict | None) -> dict:
+                 origins: dict | None, topics: dict | None, untag: dict) -> dict:
+    from .merge import recorded_then
+    from .tiers import DetailReader
     ids = {int(i) for i in ids}
     if ids:
         have = set()
@@ -250,7 +292,11 @@ def _build_delta(conn, ids, dest: Path, uid: str, _setup, closed: bool,
         if al and not closed:
             out.execute("INSERT INTO meta(key, value) VALUES ('project_aliases', ?) "
                         "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (al[0],))
+        if origins is not None:       # rows not named here did not come from there
+            out.execute("INSERT INTO meta(key, value) VALUES ('delta_origins', '1')")
         cols = [c for c in _cols(conn, "memory") if c in set(_cols(out, "memory"))]
+        at = {c: i for i, c in enumerate(cols)}
+        archived = DetailReader(conn, conn.execute("PRAGMA database_list").fetchone()[2])
         ins = f"INSERT INTO memory ({', '.join(cols)}) VALUES ({_q(cols)})"
         sel = f"SELECT {', '.join(cols)} FROM memory WHERE id IN "
         # superseded_by may point at a row outside the delta: insert without
@@ -259,7 +305,13 @@ def _build_delta(conn, ids, dest: Path, uid: str, _setup, closed: bool,
         sessions = set()
         for chunk in _chunks(rows):
             for r in conn.execute(sel + f"({_q(chunk)})", chunk):
-                out.execute(ins, tuple(r))
+                vals = list(r)
+                if vals[at["retention_tier"]] != "hot":
+                    # the archive stays here, so its detail travels in the row
+                    if vals[at["detail"]] is None:
+                        vals[at["detail"]] = archived.get(vals[at["id"]])
+                    vals[at["retention_tier"]] = "hot"
+                out.execute(ins, vals)
             sessions |= {r[0] for r in conn.execute(
                 f"SELECT DISTINCT session_id FROM memory WHERE id IN ({_q(chunk)}) "
                 f"AND session_id IS NOT NULL", chunk)}
@@ -306,10 +358,21 @@ def _build_delta(conn, ids, dest: Path, uid: str, _setup, closed: bool,
             if r:
                 out.execute("INSERT OR IGNORE INTO session VALUES (?, ?, ?, ?, ?, ?)",
                             tuple(r))
-        for mid, (store, row) in origins.items():
+        gone = [(m, t) for m, names in untag.items() if m in ids for t in names
+                if not conn.execute("SELECT 1 FROM memory_topic mt JOIN topic tp ON "
+                                    "tp.id = mt.topic_id WHERE mt.memory_id = ? AND "
+                                    "tp.name = ?", (m, t)).fetchone()]
+        if gone:
+            out.execute("CREATE TABLE sync_untag (memory_id INTEGER, topic TEXT)")
+            out.executemany("INSERT INTO sync_untag VALUES (?, ?)", gone)
+        for mid, (store, row) in (origins or {}).items():
             if mid in ids:
                 out.execute("INSERT OR IGNORE INTO merge_origin(source_store, source_row, "
                             "memory_id) VALUES (?, ?, ?)", (store, row, mid))
+                then = recorded_then(conn, store, row)
+                if then:
+                    out.execute("INSERT OR IGNORE INTO merge_same VALUES (?, ?, ?)",
+                                (store, row, then))
         out.commit()
         out.execute("PRAGMA journal_mode = DELETE")      # one self-contained file
     finally:
@@ -319,23 +382,44 @@ def _build_delta(conn, ids, dest: Path, uid: str, _setup, closed: bool,
     return {"memories": len(ids), "referenced": len(refs - ids), "links": n_links}
 
 
+def _untagged(rows) -> dict:
+    """{memory id: [topic]} from journal rows (memory_id, what)."""
+    out: dict = {}
+    for mid, what in rows:
+        if what.startswith("untag:"):
+            out.setdefault(mid, []).append(what[6:])
+    return out
+
+
 def server_page(conn: sqlite3.Connection, since: int, dest: Path,
-                limit: int = PULL_PAGE) -> dict:
+                limit: int = PULL_PAGE, client: str | None = None) -> dict:
     """One page of what changed on this (server) store after journal entry
-    `since`, written to `dest`. Returns {next, more, memories}."""
-    rows = conn.execute("SELECT seq, memory_id FROM sync_journal WHERE seq > ? "
+    `since`, written to `dest`, naming the rows that came from the store
+    `client`. Returns {next, more, memories}."""
+    rows = conn.execute("SELECT seq, memory_id, what FROM sync_journal WHERE seq > ? "
                         "ORDER BY seq LIMIT ?", (int(since), int(limit))).fetchall()
     nxt = rows[-1][0] if rows else int(since)
     more = conn.execute("SELECT 1 FROM sync_journal WHERE seq > ? LIMIT 1",
                         (nxt,)).fetchone() is not None
-    counts = build_delta(conn, {r[1] for r in rows}, dest)
+    own = None if not client else {r[1]: (client, r[0]) for r in conn.execute(
+        "SELECT source_row, memory_id FROM merge_origin WHERE source_store = ? "
+        "ORDER BY source_row", (client,))}
+    counts = build_delta(conn, {r[1] for r in rows}, dest, origins=own,
+                         untag=_untagged(r[1:] for r in rows))
     return {"next": nxt, "more": more, "memories": counts["memories"]}
 
 
-def clean_inbox(raw) -> dict | None:
+# What an inbox topic looks like (auto_topic makes these), and a writer's name:
+# both are shown to every client of the server, so neither is free text.
+_TOPIC_SHAPE = re.compile(r"[^\W_][\w.-]{0,63}")
+_WRITER_MAX = 60
+
+
+def clean_inbox(raw, *, strict: bool = False) -> dict | None:
     """An inbox setting in its one canonical form, or None when it names no
     topic. Raises ValueError on anything that isn't {topics: [str], from: [str]},
-    plus `direct: true` for one that takes only notes written on the server."""
+    plus `direct: true` for one that takes only notes written on the server.
+    `strict` (a new setting, and the server) also checks the topics' shape."""
     if not raw:
         return None
     if not isinstance(raw, dict):
@@ -347,6 +431,14 @@ def clean_inbox(raw) -> dict | None:
                 and all(isinstance(v, str) for v in vals)):
             raise ValueError(f"inbox {key} must be a list of at most {INBOX_MAX} strings")
         out[key] = sorted({v.strip().lower() for v in vals if v.strip()})
+    if strict:
+        for t in out["topics"]:
+            if not _TOPIC_SHAPE.fullmatch(t):
+                raise ValueError(f"inbox topic {t[:70]!r}: use letters, digits and "
+                                 "hyphens, no spaces, at most 64 characters")
+        if any(len(w) > _WRITER_MAX or not w.isprintable() for w in out["from"]):
+            raise ValueError(f"inbox from: a writer's name is one line of at most "
+                             f"{_WRITER_MAX} characters")
     if not out["topics"]:
         if out["from"]:
             raise ValueError("inbox needs at least one topic")
@@ -359,7 +451,6 @@ def clean_inbox(raw) -> dict | None:
 def auto_topic(name: str | None) -> str | None:
     """The inbox topic of the client the owner named `name`: "Studio PC" gets
     for-studio-pc. None when the name has nothing to make one from."""
-    import re
     slug = re.sub(r"[\W_]+", "-", (name or "").lower()).strip("-")
     return f"for-{slug}" if slug else None
 
@@ -465,8 +556,8 @@ def corrections_page(conn: sqlite3.Connection, since: int, client: str, held,
     from .origin import Origins
     top = journal_max(conn)
     own = {r[1]: (client, r[0]) for r in conn.execute(
-        "SELECT source_row, memory_id FROM merge_origin WHERE source_store = ?",
-        (client,))}
+        "SELECT source_row, memory_id FROM merge_origin WHERE source_store = ? "
+        "ORDER BY source_row", (client,))}
     origins = Origins(conn, client_id, blocked)
     chains = _Chains(conn, own, (int(h) for h in held), origins)
     theirs = chains.own | chains.held
@@ -541,7 +632,7 @@ def apply_corrections(conn: sqlite3.Connection, delta: Path, server: str, *,
     replacement. Anything else in it is dropped, so push-only stays push-only
     whatever the server sends. A server that records no origins says nothing
     about who wrote a row, so from one only what is already here is updated."""
-    from .merge import merge_stores, store_uuid
+    from .merge import merge_stores, note_pair, same_rows, store_uuid
     here = {r[0] for r in conn.execute("SELECT id FROM memory")}
     d = sqlite3.connect(str(delta))
     try:
@@ -550,14 +641,14 @@ def apply_corrections(conn: sqlite3.Connection, delta: Path, server: str, *,
         mail = _addressed(d, inbox) & vouched
         # a row this store wrote is found by the id it had here, so an edit
         # made in place since can't turn it into a second copy
-        known = {r[0]: r[1] for r in d.execute(
+        known = same_rows(d, conn, {r[0]: r[1] for r in d.execute(
             "SELECT memory_id, source_row FROM merge_origin WHERE source_store = ?",
-            (store_uuid(conn),)) if r[1] in here}
+            (store_uuid(conn),)) if r[1] in here}, t_id=store_uuid(conn))
         sids = {r[0] for r in d.execute("SELECT id FROM memory")}
-        for r in conn.execute("SELECT source_row, memory_id FROM merge_origin "
-                              "WHERE source_store = ?", (server,)):
-            if r[0] in sids:
-                known[r[0]] = r[1]
+        known.update(same_rows(d, conn, {r[0]: r[1] for r in conn.execute(
+            "SELECT source_row, memory_id FROM merge_origin WHERE source_store = ?",
+            (server,)) if r[0] in sids}, src_id=server))
+        recorded = dict(d.execute("SELECT id, recorded_time FROM memory"))
         may = set(known) | vouched
         keep = _with_successors(d, set(known) | mail, only=may) & may
         delivered = len(mail - set(known))
@@ -574,9 +665,8 @@ def apply_corrections(conn: sqlite3.Connection, delta: Path, server: str, *,
     if not keep:
         return {"corrected": 0, "inserted": 0, "delivered": 0, "arrived": []}
     with conn:
-        conn.executemany("INSERT OR IGNORE INTO merge_origin(source_store, source_row, "
-                         "memory_id) VALUES (?, ?, ?)",
-                         [(server, sid, mid) for sid, mid in known.items()])
+        for sid, mid in known.items():
+            note_pair(conn, server, sid, mid, recorded[sid])
 
     def retired() -> int:
         return conn.execute("SELECT COUNT(*) FROM memory WHERE superseded_by IS NOT NULL "
@@ -747,7 +837,7 @@ def save(db_path, url: str, token: str, *, ca_file: str | None = None,
     if inbox is None:
         inbox = (allc.get(store_key(db_path)) or {}).get("inbox", "auto")
     if inbox != "auto":
-        d["inbox"] = clean_inbox(inbox) or False        # False: turned off
+        d["inbox"] = clean_inbox(inbox, strict=True) or False        # False: turned off
     allc[store_key(db_path)] = d
     p = config_path()
     _owner_only_write(p, json.dumps(allc, indent=2) + "\n")
@@ -820,6 +910,40 @@ def _client(cfg: dict, timeout: float = 120.0) -> _SyncClient:
     return _SyncClient(cfg["url"], cfg["token"], cfg.get("ca_file"), timeout=timeout)
 
 
+def _clocks(theirs) -> str | None:
+    """The warning when the server's clock is in another zone than this one's:
+    stored times carry no zone, so they shift by the difference."""
+    from . import clock
+    mine = clock.offset_minutes()
+    if not isinstance(theirs, int) or abs(theirs - mine) < 5:
+        return None
+    return (f"the server's clock is on {clock.offset_text(theirs)} and this computer's on "
+            f"{clock.offset_text(mine)}: times and reminders set on one are off by the "
+            "difference on the other. If the server is not in its owner's zone, start it "
+            "with `serve --timezone` (such as America/Chicago)")
+
+
+def _server_went_back(conn: sqlite3.Connection, journal, marked: str) -> bool:
+    """Was the server's store put back from a backup since the last sync? Its
+    journal then ends before the entry this store read last (`marked`), or has
+    another entry under that number. A server that says nothing is not judged."""
+    if not isinstance(journal, dict) or not isinstance(journal.get("top"), int):
+        return False
+    seq, _, mark = marked.partition(":")
+    read = int(seq or _meta(conn, "sync_down_seq", "0") or 0)
+    return read > journal["top"] or bool(
+        mark and journal.get("mark") and journal["mark"] != mark)
+
+
+def _start_over(conn: sqlite3.Connection) -> None:
+    """Send every memory again and read the server's journal from the start. What
+    the other side has is recognised, so only what it lost arrives."""
+    with conn:
+        conn.execute("INSERT INTO sync_journal(memory_id, what) "
+                     "SELECT id, 'memory' FROM memory ORDER BY id")
+    _set_meta(conn, sync_down_seq=0, sync_down_mark=None)
+
+
 def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
         progress=None) -> dict:
     """One sync: send this store's journaled changes, then fetch the server's
@@ -829,11 +953,12 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
     from .merge import merge_stores, store_uuid
     if not has_journal(conn):
         raise SyncError("this store has no sync journal: run `fornixdb sync set` first")
-    if _misses_forgets(conn):
+    if _outdated(conn):
         enable_journal(conn)
     cli = _client(cfg)
     work = Path(work_dir or tempfile.gettempdir())
-    info = cli.get("/sync/info", {})
+    marked = _meta(conn, "sync_down_mark") or ""        # "ENTRY:what it was"
+    info = cli.get("/sync/info", {"since": int(marked.partition(":")[0] or 0)})
     server = str(info.get("store_uuid") or "")
     mine = store_uuid(conn)
     if not server:
@@ -842,8 +967,12 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
         raise SyncError("the server's store has the same identity as this one (one is "
                         "a copy of the other); sync needs two different stores")
     if _meta(conn, "sync_server_uuid") not in (None, server):
-        _set_meta(conn, sync_down_seq=0)          # a different server store: start over
+        _set_meta(conn, sync_down_seq=0, sync_down_mark=None)     # another server store
+        marked = ""
     _set_meta(conn, sync_server_uuid=server)
+    went_back = _server_went_back(conn, info.get("journal"), marked)
+    if went_back:
+        _start_over(conn)
     features = info.get("features") or ()
     # The first time this store and a server that both carry forgets meet: send
     # everything forgotten here, and ask for the server's from the start. An
@@ -861,22 +990,32 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
     else:
         _set_meta(conn, sync_origins=None)
     rep = {"server": cli.base, "mode": mode(cfg), "sent": 0, "fetched": 0,
-           "inserted": 0, "corrected": 0, "delivered": 0, "pages": 0, "arrived": []}
+           "inserted": 0, "corrected": 0, "delivered": 0, "pages": 0, "arrived": [],
+           "clocks": _clocks(info.get("utc_offset")), "server_restored": went_back}
+    _set_meta(conn, sync_clocks=rep["clocks"])
 
     # ---- up: everything journaled so far
     top = journal_max(conn)
-    ids = {r[0] for r in conn.execute("SELECT DISTINCT memory_id FROM sync_journal "
-                                      "WHERE seq <= ?", (top,))}
+    changed = conn.execute("SELECT DISTINCT memory_id, what FROM sync_journal "
+                           "WHERE seq <= ?", (top,)).fetchall()
+    ids = {r[0] for r in changed}
     if ids:
         fd, name = tempfile.mkstemp(prefix="fornixdb-sync-", suffix=".db", dir=work)
         os.close(fd)
         delta = Path(name)
         delta.unlink()
         try:
-            c = build_delta(conn, ids, delta)
-            _upload(cli, delta, progress)
+            # name the rows that came from this server: a memory retired here
+            # must find ITS row there, not one that merely reads the same
+            came = {m: (server, sid) for sid, m in conn.execute(
+                "SELECT source_row, memory_id FROM merge_origin WHERE source_store = ? "
+                "ORDER BY source_row", (server,))}
+            c = build_delta(conn, ids, delta, origins=came, untag=_untagged(changed))
+            after = _upload(cli, delta, progress).get("journal")
             with conn:
                 conn.execute("DELETE FROM sync_journal WHERE seq <= ?", (top,))
+            if isinstance(after, dict) and after.get("top"):    # in case the fetch fails
+                _set_meta(conn, sync_down_mark=f"{int(after['top'])}:{after.get('mark') or ''}")
             rep["sent"] = c["memories"]
         finally:
             delta.unlink(missing_ok=True)
@@ -925,14 +1064,17 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
                     rep["inserted"] += c["inserted"]
                 else:
                     m = merge_stores(name, conn, label=label, sync=True,
-                                     keep_journal=False, target_name="this store")
+                                     keep_journal=False, target_name="this store",
+                                     loose=True)
                     rep["fetched"] += m.memories
                     rep["inserted"] += m.inserted
             finally:
                 Path(name).unlink(missing_ok=True)
         rep["pages"] += 1
         since = nxt
-        _set_meta(conn, sync_down_seq=since)
+        mark = headers.get("X-Sync-Mark")
+        _set_meta(conn, sync_down_seq=since,
+                  sync_down_mark=f"{since}:{mark}" if mark else None)
         if not more:
             break
     _set_meta(conn, sync_last=time.strftime("%Y-%m-%dT%H:%M:%S"), sync_last_error=None)
@@ -1147,6 +1289,7 @@ def status(conn: sqlite3.Connection, db_path) -> dict:
             "old_origins": bool(cfg) and mode(cfg) == "push"
             and _meta(conn, "sync_server_uuid") is not None
             and _meta(conn, "sync_origins") is None,
+            "clocks": _meta(conn, "sync_clocks") if cfg else None,
             "last": _meta(conn, "sync_last"), "last_error": _meta(conn, "sync_last_error"),
             "down_seq": int(_meta(conn, "sync_down_seq", "0") or 0)}
 

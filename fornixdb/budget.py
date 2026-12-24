@@ -34,11 +34,13 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 from pathlib import Path
 
 from .core import DiskBudgetExceededError, MemoryStore
+from .db import _restrict_to_owner_path
 from .multistore import get_config
-from .tiers import archive_dir_for, tier_down
+from .tiers import archive_dir_for, cold_file, tier_down
 
 POLICIES = ("freeze", "prune")
 DEFAULT_POLICY = "freeze"     # prune requires the owner's explicit consent
@@ -74,6 +76,38 @@ def footprint_bytes(store: MemoryStore) -> dict:
     return out
 
 
+def store_bytes(store: MemoryStore) -> int:
+    """The size this store settles at: its database pages, with the write-ahead
+    log folded in, plus the cold archive. Decisions about forgetting use this
+    and never the file sizes: a log that cannot be emptied yet (another program
+    is reading) is not memory, and deleting memories only makes it grow."""
+    pages = store.conn.execute("PRAGMA page_count").fetchone()[0]
+    size = store.conn.execute("PRAGMA page_size").fetchone()[0]
+    shm = _store_files(store)[0]
+    shm = shm.with_name(shm.name + "-shm")     # there while the store is open
+    return (pages * size + footprint_bytes(store)["archive"]
+            + (min(shm.stat().st_size, 32768) if shm.exists() else 0))
+
+
+_FLOOR: list[int] = []
+
+
+def floor_bytes() -> int:
+    """What a store with no memories at all takes up."""
+    if not _FLOOR:
+        import sqlite3
+        from .db import _setup
+        c = sqlite3.connect(":memory:")
+        try:
+            c.row_factory = sqlite3.Row
+            _setup(c)
+            _FLOOR.append(c.execute("PRAGMA page_count").fetchone()[0]
+                          * c.execute("PRAGMA page_size").fetchone()[0])
+        finally:
+            c.close()
+    return _FLOOR[0]
+
+
 def budget_bytes(store: MemoryStore) -> float | None:
     raw = get_config(store, "disk_budget_mb")
     try:
@@ -96,7 +130,7 @@ def status(store: MemoryStore) -> dict:
         "budget_mb": round(b / 1e6, 3) if b else None,
         "policy": policy(store),
         "frozen": store.frozen(),
-        "over_budget": bool(b and fp["total"] > b),
+        "over_budget": bool(b and store_bytes(store) > b),
     }
 
 
@@ -118,7 +152,8 @@ def machine_usage() -> dict:
     Registry entries whose files are gone are pruned."""
     import json as _json
     import sqlite3
-    from .db import _read_path_list, registry_ignore_path, registry_path
+    from .db import (_read_path_list, _write_path_list, registry_ignore_path,
+                     registry_path)
     from .multistore import shared_db_path
 
     reg = registry_path()
@@ -165,7 +200,7 @@ def machine_usage() -> dict:
             current = _json.loads(reg.read_text() or "[]")
             kept = [p for p in current if Path(p).exists()]
             if kept != current:
-                reg.write_text(_json.dumps(sorted(kept), indent=1))
+                _write_path_list(reg, kept)     # never a torn file for a reader
         except Exception:
             pass
     cap, pol, defaulted = machine_budget()
@@ -215,20 +250,26 @@ def _enforce_machine_cap(store: MemoryStore) -> None:
     cap, pol, _ = machine_budget()
     if cap is None:
         return
-    total = machine_usage()["total_mb"] * 1e6
-    if total <= cap:
+    if machine_usage()["total_mb"] * 1e6 <= cap:
         return
     tier_down(store, force_pressure=True)
     _vacuum(store)
-    if pol == "prune":
+    total = _machine_total(store)
+    if pol == "prune" and total > cap:
         # aim the MACHINE total at the usual anti-thrash headroom below the
-        # cap; this store sheds the difference (its own memories only)
-        needed = machine_usage()["total_mb"] * 1e6 - cap * PRUNE_HEADROOM
-        if needed > 0:
-            own = footprint_bytes(store)["total"]
-            _prune(store, max(own - needed, 0), False)
-    u = machine_usage()
-    if u["total_mb"] * 1e6 > cap:
+        # cap; this store sheds the difference (its own memories only). Only
+        # when that can work: a small store beside a large one would forget
+        # everything it holds and the write would be refused all the same.
+        # Owner rules (feedback) are never the price of another store's size.
+        cands = [c for c in prune_candidates(store)
+                 if c["_class"] < _KIND_CLASS["feedback"]]
+        can_free = _content_share(store, cands) * max(
+            store_bytes(store) - floor_bytes(), 0)
+        if can_free > total - cap:
+            _prune(store, max(store_bytes(store) - (total - cap * PRUNE_HEADROOM),
+                              floor_bytes()), False, cands)
+    if _machine_total(store) > cap:
+        u = machine_usage()
         per = "; ".join(f"{s['label']} {s['mb']} MB" for s in u["stores"])
         raise DiskBudgetExceededError(
             f"all FornixDB stores together are at the machine-wide cap "
@@ -237,14 +278,38 @@ def _enforce_machine_cap(store: MemoryStore) -> None:
             "(--shared), or shrink the larger stores (`budget shrink`).")
 
 
+def _machine_total(store: MemoryStore) -> float:
+    """All stores together, this one at the size it settles at."""
+    db, _ = _store_files(store)
+    mine = str(db.resolve())
+    return sum(store_bytes(store) if e["path"] == mine else e["mb"] * 1e6
+               for e in machine_usage()["stores"])
+
+
+def _content_share(store: MemoryStore, cands: list[dict]) -> float:
+    """The part of this store's text that `cands` hold, 0 to 1."""
+    total = store.conn.execute(
+        "SELECT COALESCE(SUM(length(gist) + length(COALESCE(detail, ''))), 0) "
+        "FROM memory").fetchone()[0]
+    return sum(map(_text_len, cands)) / total if total else 0.0
+
+
+def _text_len(row) -> int:
+    return len(row["gist"] or "") + len(row["detail"] or "")
+
+
 def make_room(store: MemoryStore) -> None:
     """Called before accepting a new memory. No budget or under budget: free.
     Over budget: tier-escalate, then apply the boundary policy — prune makes
     room for the newcomer; freeze refuses it (DiskBudgetExceededError).
     The per-store cap is checked first, then the machine-wide cap."""
     b = budget_bytes(store)
-    if b is not None and footprint_bytes(store)["total"] > b:
+    if b is not None and store_bytes(store) > b:
         result = enforce(store)
+        if (result["pruned"] or {}).get("refused"):
+            raise DiskBudgetExceededError(
+                f"disk_budget_mb ({result['budget_mb']} MB) is {result['pruned']['refused']}: "
+                "nothing was deleted, and no new memory can be accepted. Raise it.")
         if result["over_after"] and policy(store) == "freeze":
             raise DiskBudgetExceededError(
                 f"store is at its disk budget ({result['budget_mb']} MB) with policy "
@@ -261,7 +326,7 @@ def enforce(store: MemoryStore, dry_run: bool = False) -> dict:
            "policy": policy(store),
            "before_mb": round(fp["total"] / 1e6, 3),
            "tiered": None, "pruned": None, "dry_run": dry_run}
-    if b is None or fp["total"] <= b:
+    if b is None or store_bytes(store) <= b:
         out["over_after"] = False
         return out
 
@@ -271,10 +336,10 @@ def enforce(store: MemoryStore, dry_run: bool = False) -> dict:
         _vacuum(store)
 
     # 2) boundary policy
-    if footprint_bytes(store)["total"] > b and policy(store) == "prune":
+    if store_bytes(store) > b and policy(store) == "prune":
         out["pruned"] = _prune(store, b * PRUNE_HEADROOM, dry_run)
 
-    total = footprint_bytes(store)["total"]
+    total = store_bytes(store)
     out["after_mb"] = round(total / 1e6, 3)
     out["over_after"] = total > b
     return out
@@ -288,13 +353,13 @@ def shrink(store: MemoryStore, target_mb: float, dry_run: bool = False) -> dict:
     same consent `budget_policy prune` encodes), so the policy setting is not
     consulted: tier escalation first (compress before any forgetting), then
     prune straight to the target — no headroom, the target IS the ask — then
-    vacuum. If even deleting everything cannot reach the target (the db file
-    has a floor), `reached` is False and `after_mb` tells the truth."""
+    vacuum. A target below what an empty store takes is refused with nothing
+    deleted: `reached` is False and `pruned.refused` says why."""
     target = float(target_mb) * 1e6
     if target <= 0:
         raise ValueError("shrink target must be a positive number of MB")
     store._check_writable()  # a frozen store refuses content mutation
-    fp = footprint_bytes(store)["total"]
+    fp = store_bytes(store)
     out = {"target_mb": round(target / 1e6, 3),
            "before_mb": round(fp / 1e6, 3),
            "tiered": None, "pruned": None, "dry_run": dry_run}
@@ -302,13 +367,14 @@ def shrink(store: MemoryStore, target_mb: float, dry_run: bool = False) -> dict:
         out.update(after_mb=out["before_mb"], reached=True)
         return out
 
-    out["tiered"] = tier_down(store, dry_run=dry_run, force_pressure=True)
-    if not dry_run:
-        _vacuum(store)
-    if footprint_bytes(store)["total"] > target:
+    if target > floor_bytes():
+        out["tiered"] = tier_down(store, dry_run=dry_run, force_pressure=True)
+        if not dry_run:
+            _vacuum(store)
+    if store_bytes(store) > target:
         out["pruned"] = _prune(store, target, dry_run)
 
-    total = footprint_bytes(store)["total"]
+    total = store_bytes(store)
     out["after_mb"] = round(total / 1e6, 3)
     out["reached"] = total <= target if not dry_run else None
     return out
@@ -327,13 +393,26 @@ def prune_candidates(store: MemoryStore) -> list[dict]:
     return rows
 
 
-def _prune(store: MemoryStore, target_bytes: float, dry_run: bool) -> dict:
-    cands = prune_candidates(store)
+def _prune(store: MemoryStore, target_bytes: float, dry_run: bool,
+           cands: list[dict] | None = None) -> dict:
+    """Forget candidates until the store fits `target_bytes`. Stops early, and
+    says why in `stopped`, when deleting does not do what it should: the store
+    is in use by a reader (so nothing can be reclaimed yet), batches free
+    nothing, or three times the text that had to go is already gone."""
+    if target_bytes < floor_bytes():
+        return {"candidates": 0, "first": [], "deleted": 0, "ids": [], "exhausted": False,
+                "refused": f"less than the {round(floor_bytes() / 1e6, 2)} MB an "
+                           "empty store takes"}
+    if cands is None:
+        cands = prune_candidates(store)
     if dry_run:
         return {"candidates": len(cands),
                 "first": [c["id"] for c in cands[:10]], "deleted": 0}
     deleted: list[int] = []
-    while cands and footprint_bytes(store)["total"] > target_bytes:
+    size, stopped, idle, gone = store_bytes(store), None, 0, 0
+    enough = 3 * (size - target_bytes)
+    while cands and size > target_bytes and not stopped:
+        gone += sum(map(_text_len, cands[:PRUNE_BATCH]))
         batch = [c["id"] for c in cands[:PRUNE_BATCH]]
         cands = cands[PRUNE_BATCH:]
         ph = ",".join("?" * len(batch))
@@ -351,10 +430,21 @@ def _prune(store: MemoryStore, target_bytes: float, dry_run: bool) -> dict:
             conn.execute(f"DELETE FROM memory WHERE id IN ({ph})", batch)
         deleted += batch
         for path in arc_paths:
-            _compact_archive(store, Path(path))
-        _vacuum(store)
+            _compact_archive(store, cold_file(path, _store_files(store)[0]))
+        clear = _vacuum(store)
+        was, size = size, store_bytes(store)
+        idle = idle + 1 if size >= was else 0
+        if size <= target_bytes:
+            break
+        if not clear:
+            stopped = "another program is reading the store; try again when it is done"
+        elif idle >= 3:
+            stopped = "deleting memories freed no space"
+        elif gone > enough:
+            stopped = "deleted three times the text that had to go"
     return {"deleted": len(deleted), "ids": deleted,
-            "exhausted": not cands and footprint_bytes(store)["total"] > target_bytes}
+            "exhausted": not cands and size > target_bytes,
+            **({"stopped": stopped} if stopped else {})}
 
 
 def _compact_archive(store: MemoryStore, path: Path) -> None:
@@ -370,13 +460,27 @@ def _compact_archive(store: MemoryStore, path: Path) -> None:
                                   (mid,)).fetchone():
                 keep.append(line)
     if keep:
-        with gzip.open(path, "wt", encoding="utf-8") as fh:
-            fh.writelines(keep)
+        # a new file, then a rename: a crash halfway must not cost the other
+        # memories in this month's file their only copy
+        tmp = path.with_name(path.name + ".part")
+        with open(tmp, "wb") as raw:
+            with gzip.open(raw, "wt", encoding="utf-8") as fh:
+                fh.writelines(keep)
+            raw.flush()
+            os.fsync(raw.fileno())
+        _restrict_to_owner_path(tmp)
+        os.replace(tmp, path)
     else:
         path.unlink()
 
 
-def _vacuum(store: MemoryStore) -> None:
+def _vacuum(store: MemoryStore) -> bool:
+    """Reclaim free pages and fold the write-ahead log back. False when another
+    connection is still reading, so the log could not be emptied."""
     store.conn.commit()
+    # deleted rows stay in the search index until it is merged; measured before
+    # that, a prune sees little freed and goes on deleting
+    with store.write_txn() as conn:
+        conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('optimize')")
     store.conn.execute("VACUUM")
-    store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    return not store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]

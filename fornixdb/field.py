@@ -39,6 +39,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field as _dcfield
 from datetime import datetime, timedelta
 
+from . import clock
 from .core import RHYTHMIC_RECALL_COS, STRUCTURAL_TOPICS, MemoryStore
 from .multistore import get_config
 from .proactive import (HEADER, _is_low_information, _log_floor_decision,
@@ -183,7 +184,7 @@ def run_field(store: MemoryStore, thought: str, *,
     emb = store._resolve_embedder(None)
     shared = _SharedEmbedder(emb) if emb is not None else False
     has_vectors = emb is not None
-    cut = (datetime.now() - timedelta(days=recent_days)).isoformat(timespec="seconds")
+    cut = (clock.now() - timedelta(days=recent_days)).isoformat(timespec="seconds")
 
     domains = configured_domains(store)
     aliases: set[str] = set()

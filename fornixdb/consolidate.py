@@ -19,6 +19,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta
 
+from . import clock
 from .core import (GIST_MAX_CHARS as WRITE_PATH_GIST_MAX, HELPFUL_USE_WEIGHT,
                    REFERENCED_USE_WEIGHT, MemoryStore, _content_terms, now_iso,
                    split_gist)
@@ -30,7 +31,7 @@ DEFAULT_DAYS = 7
 DEFAULT_SESSIONS = 10
 
 # §13.3 thresholds (provisional, same spirit as core's ranking constants)
-GIST_MAX_CHARS = 200          # longer gists are summaries that failed
+GIST_MAX_CHARS = WRITE_PATH_GIST_MAX   # longer gists are summaries that failed
 GIST_NONALPHA_FRAC = 0.30     # hash/jargon density that hurts embeddings + scanning
 MERGE_COSINE = 0.88           # near-duplicate: propose a merge
 CONTRA_COSINE = 0.70          # same-topic band: AI checks for contradiction
@@ -216,7 +217,7 @@ def status(store: MemoryStore) -> dict:
     sessions_cfg = int(get_config(store, "consolidate_sessions", str(DEFAULT_SESSIONS)))
 
     if last:
-        days_since = (datetime.now() - datetime.fromisoformat(last)).days
+        days_since = (clock.now() - datetime.fromisoformat(last)).days
         new_sessions = store.conn.execute(
             "SELECT count(*) c FROM session WHERE started > ?", (last,)
         ).fetchone()["c"]
@@ -296,17 +297,23 @@ def gist_backfill(store: MemoryStore, apply: bool = False,
 
     Dry run unless `apply` — propose-not-dispose."""
     rows = store.conn.execute(
-        "SELECT id, gist, detail FROM memory "
+        "SELECT id, gist, detail, retention_tier FROM memory "
         "WHERE superseded_time IS NULL AND length(gist) > ? "
         "ORDER BY length(gist) DESC", (WRITE_PATH_GIST_MAX,)).fetchall()
     proposals = []
+    from .tiers import load_detail
     for r in rows:
-        gist, detail = split_gist(r["gist"] or "", r["detail"])
+        old_detail, tiered = r["detail"], False
+        if old_detail is None and r["retention_tier"] != "hot":
+            old_detail, tiered = load_detail(store, dict(r)), True
+            if old_detail is None:
+                continue      # its detail is out of reach: the overflow would hide it
+        gist, detail = split_gist(r["gist"] or "", old_detail)
         if gist == (r["gist"] or ""):      # nothing the split can improve
             continue
         proposals.append({"id": r["id"], "old_chars": len(r["gist"] or ""),
                           "new_chars": len(gist), "gist": gist, "detail": detail,
-                          "had_detail": bool(r["detail"])})
+                          "had_detail": bool(old_detail), "tiered": tiered})
         if limit and len(proposals) >= limit:
             break
     out = {"candidates": proposals, "applied": 0, "reembedded": 0,
@@ -318,6 +325,10 @@ def gist_backfill(store: MemoryStore, apply: bool = False,
         for p in proposals:
             conn.execute("UPDATE memory SET gist = ?, detail = ? WHERE id = ?",
                          (p["gist"], p["detail"], p["id"]))
+            if p["tiered"]:       # the whole detail is in the row again
+                conn.execute("UPDATE memory SET retention_tier = 'hot' WHERE id = ?",
+                             (p["id"],))
+                conn.execute("DELETE FROM detail_archive WHERE memory_id = ?", (p["id"],))
     out["applied"] = len(proposals)
     # After the commit, mirroring store(): an embedding failure must never undo
     # a write that already landed. A row left with its old vector is stale, not
@@ -355,7 +366,7 @@ def meta_gc(store: MemoryStore, keep_days: int = META_GC_KEEP_DAYS,
     counted and reported, never deleted.
 
     Dry run unless `apply`."""
-    cutoff = (datetime.now() - timedelta(days=keep_days)).replace(
+    cutoff = (clock.now() - timedelta(days=keep_days)).replace(
         microsecond=0).isoformat()
     collectable: list[str] = []
     for prefix in SESSION_SCOPED_META_PREFIXES:
@@ -625,32 +636,37 @@ def _resolution_scan(store: MemoryStore, exclude_ids: set[int]) -> list:
            WHERE m.superseded_time IS NULL""",
         (model_row["model"],)).fetchall()
     rows = [r for r in rows if r["id"] not in exclude_ids]
-    vecs = {r["id"]: from_blob(r["vector"]) for r in rows}
     # cosine runs on the full-text embeddings (above); the lifecycle gates read
     # only the HEADLINE (see _headline) — incidental "shipped"/"backlog" keywords
     # buried in a long status memory must not pass as task/closure direction.
     head = {r["id"]: _headline(r["gist"], r["detail"]) for r in rows}
+    # Words first, vectors second. The language gates read one memory at a time
+    # and few pass, so only task x closure pairs are ever compared. Comparing
+    # every pair and reading the words after took minutes on a store of
+    # thousands, for the same answers.
+    order = {r["id"]: ((r["recorded_time"] or ""), i)
+             for i, r in enumerate(rows)}
+    tasks = [r for r in rows if _TASK_RE.search(head[r["id"]])]
+    closures = [r for r in rows if _closes(head[r["id"]])]
+    vecs = {r["id"]: from_blob(r["vector"]) for r in tasks + closures}
     supersede_linked = {(r["memory_id"], r["related_id"]) for r in store.conn.execute(
         "SELECT memory_id, related_id FROM memory_link WHERE relation='supersedes'")}
     distinct_linked = _distinct_pairs(store)
 
     out = []
-    for i, a in enumerate(rows):
-        for b in rows[i + 1:]:
-            cos = cosine(vecs[a["id"]], vecs[b["id"]])
-            if cos < RESOLUTION_COSINE:
-                continue
-            if frozenset((a["id"], b["id"])) in distinct_linked:
-                continue
+    for older in tasks:
+        for newer in closures:
             # the NEWER memory is the resolution; order by recorded_time so the
             # supersede direction is unambiguous (the closure entry wins)
-            older, newer = (a, b) if (a["recorded_time"] or "") <= (b["recorded_time"] or "") \
-                else (b, a)
-            if not (_TASK_RE.search(head[older["id"]])
-                    and _closes(head[newer["id"]])):
+            if order[older["id"]] >= order[newer["id"]]:
                 continue
             if not _lifecycle_pair_ok(older["kind"], older["source"],
                                       newer["kind"], newer["source"]):
+                continue
+            cos = cosine(vecs[older["id"]], vecs[newer["id"]])
+            if cos < RESOLUTION_COSINE:
+                continue
+            if frozenset((older["id"], newer["id"])) in distinct_linked:
                 continue
             if not _subject_corroborated(cos, head[older["id"]],
                                          head[newer["id"]]):
@@ -661,7 +677,7 @@ def _resolution_scan(store: MemoryStore, exclude_ids: set[int]) -> list:
             out.append({"ids": [older["id"], newer["id"]], "cosine": round(cos, 3),
                         "kinds": [older["kind"], newer["kind"]],
                         "gists": [older["gist"], newer["gist"]]})
-    out.sort(key=lambda e: e["cosine"], reverse=True)
+    out.sort(key=lambda e: (-e["cosine"], e["ids"]))    # a tie never changes the list
     return out[:MAX_PAIR_PROPOSALS]
 
 
@@ -783,7 +799,14 @@ def _chronic_scan(store: MemoryStore) -> list:
     REPORTED but never exempt a row: a frequently-pulled memory whose pushes
     are all ignored is exactly the "keep, but leave it quiet" case the reviewer
     should see and settle. Rows tagged `noise-ok` are the reviewed-and-accepted
-    ones (the reality-ok analogue) — skipped so an accepted row stays accepted."""
+    ones (the reality-ok analogue) — skipped so an accepted row stays accepted.
+
+    Empty while every push rung (L3-L5) is off, the shipped default:
+    in earlier versions `surfaced_count` also went up when `brief`, `timeline` or
+    `lineage` listed a row, and those counts stay in older stores."""
+    from .levels import is_on
+    if not any(is_on(store, rung) for rung in ("L3", "L4", "L5")):
+        return []
     out = []
     for r in store.conn.execute(
             """SELECT id, kind, project, gist, surfaced_count, recall_count,
@@ -1042,7 +1065,7 @@ def dial_report(store: MemoryStore, scan_channels: dict | None = None,
 def propose(store: MemoryStore) -> dict:
     """Emit the §13.3 worklist. Read-only: nothing is tagged, rewritten, or
     embedded here — the reviewing AI applies what survives its judgment."""
-    now = datetime.now()
+    now = clock.now()
     _, floors = store._decay_cfg()
 
     distill = []
@@ -1096,10 +1119,12 @@ def propose(store: MemoryStore) -> dict:
 # ------------------------------------------------------------- sleep / dream
 
 def _dream_narrative(st: dict, counts: dict, woven: int = 0,
-                     pair_totals: dict | None = None) -> str:
+                     pair_totals: dict | None = None, empty: bool = False) -> str:
     """The user-facing 'dreaming' read-back (owner's framing 2026-06-14)."""
     when = "first dream" if st.get("last_consolidated") is None \
         else f"last dream {st['last_consolidated'][:10]}"
+    if empty:
+        return f"\U0001f4a4 FornixDB has no memories to dream about yet ({when})."
     if counts["total"] == 0 and not woven:
         return ("\U0001f4a4 FornixDB drifted off and found nothing to "
                 f"reconcile — memories are tidy ({when}).")
@@ -1152,8 +1177,8 @@ def _dream_narrative(st: dict, counts: dict, woven: int = 0,
         # the judgment half of push-noise: the floor already quiets these; the
         # dream asks whether they should keep living at all
         parts.append(plural(counts["chronic"],
-                            "chronically ignored push to judge",
-                            "chronically ignored pushes to judge"))
+                            "memory shown often but never used, to judge",
+                            "memories shown often but never used, to judge"))
     if counts.get("reproject"):
         # the other root of cross-project noise: the label is wrong/missing
         parts.append(plural(counts["reproject"],
@@ -1333,7 +1358,9 @@ def dream(store: MemoryStore, weave: bool = False, done: bool = False) -> dict:
             narrative = "\n".join(lines)
     else:
         narrative = _dream_narrative(st, counts, woven,
-                                     work.get("pair_totals"))
+                                     work.get("pair_totals"),
+                                     empty=store.conn.execute(
+                                         "SELECT 1 FROM memory LIMIT 1").fetchone() is None)
     if credit:
         narrative += (f"\n(pass open: refreshed push use-credit from "
                       f"{credit['sessions']} transcript session"
@@ -1399,9 +1426,8 @@ def supersede_suggestion(store: MemoryStore, new_id: int, text: str,
     two legitimately distinct memories, and only the writer knows. Model-free
     safe: with no embedder (or no stored vectors) it returns None, like the
     dream pass."""
-    if embedder is _UNSET:
-        from .vectors import get_default_embedder
-        embedder = get_default_embedder()
+    if embedder is _UNSET:      # the store's own choice: vectors off stays off
+        embedder = store._resolve_embedder(None)
     if embedder is None or not text:
         return None
     try:

@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from pathlib import Path
 
 from .adapters.mcp_server import TOOLS, active_tools
@@ -170,6 +171,39 @@ def _proactive_setting(store) -> str:
     return (get_config(store, "proactive_recall", d) or d)
 
 
+# the note a messaged registry member's sender gets; either module gives it
+MESSAGE_HOOKS = ("fornixdb.adapters.claude_code_message",
+                 "fornixdb.adapters.claude_code_cadence")
+
+
+def _message_hook_row(store, paths) -> list[dict]:
+    """Is the hook after a message to a registry member wired? Said only on a
+    computer whose registry has an admitted member."""
+    from .capability import admitted_count, open_registry
+    conn, mine = open_registry(store.conn)
+    try:
+        if not admitted_count(conn):
+            return []
+    finally:
+        if mine:
+            conn.close()
+    for p in paths:
+        try:
+            text = Path(p).expanduser().read_text(encoding="utf-8")
+        except (OSError, ValueError):
+            continue
+        if any(m in text for m in MESSAGE_HOOKS):
+            return [{"level": "ok", "msg": f"registry message hook wired ({p})"}]
+    db = getattr(store, "_db_path", None) or "/FULL/PATH/fornix.db"
+    entry = {"matcher": "SendMessage", "hooks": [{
+        "type": "command", "timeout": 5,
+        "command": f"{sys.executable} -m {MESSAGE_HOOKS[0]} --db {db}"}]}
+    return [{"level": "info",
+             "msg": "an agent that messages a registry member is not told how to record how it "
+                    "went. In Claude Code, add this to the PostToolUse list under hooks in "
+                    f"~/.claude/settings.json: {json.dumps(entry)}"}]
+
+
 def host_hook_status(paths=DEFAULT_HOST_SETTINGS) -> list[dict]:
     """For each host hook: is FornixDB's adapter wired in any known settings
     file? Returns one row per hook with wired/where, plus which files existed."""
@@ -214,7 +248,7 @@ _INDIRECT_CONFIG_READERS = frozenset({
     "markdown_stale_flags",
     # the store's identity and local-first sync state, read with raw SQL by
     # merge.py and sync.py (the meta row is read before config helpers apply)
-    "store_uuid", "sync_down_seq", "sync_last", "sync_last_try",
+    "store_uuid", "sync_down_seq", "sync_down_mark", "sync_last", "sync_last_try",
     "sync_last_error", "sync_server_uuid", "sync_inbox", "sync_forgets", "sync_origins",
 })
 # Per-entity dynamic keys (prefix + session-id / kind), read via helper-built
@@ -327,6 +361,8 @@ def diagnose(store, *, host_paths=DEFAULT_HOST_SETTINGS) -> list[dict]:
             out.append({"level": "warn",
                         "msg": f"{row['hook']} hook NOT detected "
                                f"(looked in: {seen}) — that automation won't fire"})
+
+    out += _message_hook_row(store, host_paths)
 
     st = budget_status(store)
     if not st.get("budget_mb"):

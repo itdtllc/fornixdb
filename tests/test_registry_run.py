@@ -667,7 +667,7 @@ class NoKeeperTest(RunCase):
         self.assertEqual(rr.brief_line(self.conn, self.comp),
                          "registry: 1 thing waits for the owner: `registry map`")
         text = "\n".join(cap.map_lines(self.conn, self.comp, now=T))
-        self.assertTrue(text.startswith("For the owner:\n  notes on laptop"), text)
+        self.assertTrue(text.split("\n", 1)[1].startswith("For the owner:\n  notes on laptop"), text)
         self.assertIn("laptop (this computer); no keeper:", text)
 
     def test_keeper_down_is_named_and_not_restarted_by_anyone(self):

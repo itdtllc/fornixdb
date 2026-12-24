@@ -288,6 +288,18 @@ class Parts(GoalCase):
         self.assertIn("resizer [not admitted] (make thumbnails), sam [not admitted]", text)
         self.assertIn("done, says agent a (checked: opened it)", text)
 
+    def test_a_goal_recorded_after_the_fact_says_another_is_still_open(self):
+        g = self.open()
+        done = rg.closed_goal(self.conn, "monthly report", "done",
+                              rg.with_parts(["photo-sorter=sort"]), by=g["by"])
+        def text(by):
+            return "\n".join(rg.said_lines(self.conn, done, by=by, by_uid=None, here=None))
+        self.assertIn(f"your goal {rg.handle(g['uid'])}", text(g["by"]))
+        self.assertIn("is still open", text(g["by"]))
+        self.assertNotIn("still open", text("somebody else"))
+        self.say(g, "done")
+        self.assertNotIn("still open", text(g["by"]))
+
     def test_one_unknown_name_refuses_the_whole(self):
         with self.assertRaises(cap.RegistryError) as e:
             rg.closed_goal(self.conn, "monthly report", "done",
@@ -387,9 +399,36 @@ class CommandLine(GoalCase):
 
     def test_without_a_goal_nothing_is_filed(self):
         out = self.run_as("report", "start", "photo-sorter", "sort")[1]
-        self.assertIn('registry goal "GOAL"', out)
+        self.assertIn('registry goal open "GOAL"', out)
         self.run_as("report", "release", "photo-sorter", "done")
         self.assertIsNone(self.conn.execute("SELECT goal FROM reg_record").fetchone()[0])
+
+    def test_open_show_and_list(self):
+        self.run_as("report", "goal", "open", "done by friday")
+        g = rg.latest(self.conn)[0]
+        h = rg.handle(g["uid"])
+        self.assertEqual((g["goal"], g["closed"]), ("done by friday", None))
+        for words in (["show"], ["list"]):
+            self.assertEqual(self.run_as("report", "goal", *words)[1],
+                             self.run_as("report", "goal")[1])
+        self.assertEqual(self.run_as("other", "goal", "show", h)[1],
+                         self.run_as("other", "goal", h)[1])
+        for bad in (["show", "the", "charts"], ["show", "charts"], ["open"],
+                    ["open", "x", "--check", "y"]):
+            rc, _, err = self.run_as("other", "goal", *bad)
+            self.assertEqual(rc, 2, bad)
+        self.assertEqual(len(rg.latest(self.conn)), 1)
+        self.run_as("other", "goal", "open", h)             # even a handle is only its text
+        self.run_as("third", "goal", "open the door")       # bare text still opens
+        self.assertEqual({x["goal"] for x in rg.latest(self.conn)},
+                         {"done by friday", h, "open the door"})
+
+    def test_reading_is_no_write(self):
+        from fornixdb.cli import _registry_writes as w
+        for words in ([], ["show"], ["show", "g3f9c1"], ["list"], ["g3f9c1"]):
+            self.assertFalse(w("goal", words), words)
+        for words in (["open", "x"], ["x"], ["done"], ["list", "x"]):
+            self.assertTrue(w("goal", words), words)
 
     def test_after_the_fact_in_one_line(self):
         rc, out, err = self.run_as("report", "goal", "done", "monthly report", "--with",
@@ -643,6 +682,31 @@ class Mcp(GoalCase):
         g = self.whole_way(self.mcp(hosted=True))
         self.assertEqual((g["hosted"], g["by_uid"]), (1, None))
         self.assertFalse(any(v.get("owner") for v in g["verdicts"]))
+
+    def test_no_answer_names_a_command(self):
+        for hosted in (False, True):
+            m = self.mcp(hosted)
+            with mock.patch("fornixdb.capability.this_computer", return_value=self.comp):
+                def do(**kw):
+                    said = m.update_provider(action="goal", **kw)
+                    self.assertNotIn("`registry", said, kw)
+                    self.assertNotIn("--", said, kw)
+                    return said
+                do()
+                said = do(request="weekly report")
+                self.assertIn('action "record"', said)
+                self.assertIn('check "how you know"', said)
+                m.update_provider("photo-sorter", "start", note="sort")
+                for kw in ({}, {"request": "another"}, {"request": " ", "note": "x"},
+                           {"goal": "g00000", "outcome": "done"}, {"goal": "g00000"},
+                           {"request": "x", "with": ["chart-maker"]},
+                           {"request": "x", "outcome": "done", "with": ["nobody-here"]},
+                           {"request": "x", "outcome": "done", "with": ["=x"]},
+                           {"request": "x", "outcome": "nice"},
+                           {"outcome": "done", "note": "sent"}, {"outcome": "done"}):
+                    do(**kw)
+                m.update_provider("photo-sorter", "release")
+        self.assertIn("`registry goal", "\n".join(rg.opened_lines(rg.latest(self.conn)[0])))
 
     def test_after_the_fact_and_what_is_refused(self):
         m = self.mcp()

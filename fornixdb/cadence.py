@@ -75,6 +75,15 @@ class Episode:
     pulse_count: int = 0
 
 
+def enabled(store: MemoryStore) -> bool:
+    """Whether a beat can say anything at all on this store."""
+    if not auto_background_enabled(store):              # ingest_mode=explicit
+        return False
+    from .levels import dial_default
+    return get_config(store, "rhythmic_recall",
+                      dial_default("rhythmic_recall")) not in ("off", "0", "false")
+
+
 def pulse(store: MemoryStore, thought: str, episode: Episode, *,
           limit: int | None = None, max_chars: int | None = None,
           floor: float | None = None, max_pulses: int | None = None,
@@ -84,12 +93,9 @@ def pulse(store: MemoryStore, thought: str, episode: Episode, *,
     evolving `thought`, or None when disabled / the thought is trivial or hasn't
     moved / the episode's pulse budget is spent / nothing clears the floor.
     Mutates `episode` only when it actually returns a block."""
-    if not auto_background_enabled(store):              # ingest_mode=explicit
+    if not enabled(store):
         return None
     from .levels import dial_default
-    if get_config(store, "rhythmic_recall",
-                  dial_default("rhythmic_recall")) in ("off", "0", "false"):
-        return None
     if not thought or len(thought.strip()) < MIN_THOUGHT_CHARS:
         return None
 

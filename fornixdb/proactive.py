@@ -25,7 +25,7 @@ from pathlib import Path
 from . import context
 from .adapters.native_memory import auto_background_enabled
 from .core import (AUTO_CAPTURE_SOURCES, PROACTIVE_RECALL_COS, VECTOR_MIN_COS,
-                   MemoryStore)
+                   MemoryStore, one_line)
 from .multistore import CAPTURE_MODE_HELP, capture_mode, get_config, set_config
 
 
@@ -185,7 +185,9 @@ def writeback_hint(store: MemoryStore, session_id: str | None) -> str | None:
             f"Run with --help for the rest.]")
 
 
-REGISTRY_POINTER = " `registry map` shows what agents and tools this system has."
+REGISTRY_POINTER = (" `registry map` shows what agents and tools this system has. If you "
+                    "ask any of them to help, keep a record: `registry goal open \"GOAL\"` when you "
+                    "start, `registry goal done \"what happened\"` at the end.")
 
 
 def registry_pointer(store: MemoryStore) -> str:
@@ -412,14 +414,16 @@ def row_line(m: dict) -> str:
         flag += " [auto-captured]"
     if m.get("writer"):
         flag += f" [by {m['writer']}]"
+    if m.get("sent_by"):
+        flag += f" [sent by {m['sent_by']}, which is not that writer]"
     if m.get("stale_days"):
         flag += f" [stale {m['stale_days']}d]"
     if m.get("newer_on_server"):
         flag += " [newer version on the server]"
     sid = f"{m['_store']}:{m['id']}" if m.get("_store") else m["id"]
     gist = (m.get("gist") or "")[:MAX_GIST]
-    return (f"#{sid} {(m.get('event_time') or '')[:10]} "
-            f"{m['kind'][:3]}{flag}  {gist}")
+    return one_line(f"#{sid} {(m.get('event_time') or '')[:10]} "
+                    f"{m['kind'][:3]}{flag}  {gist}")
 
 
 def format_block(rows: list[dict], max_chars: int) -> str | None:
@@ -436,24 +440,24 @@ def format_block(rows: list[dict], max_chars: int) -> str | None:
 _format_block = format_block
 
 
-def due_reminder_block(store: MemoryStore) -> str | None:
+def due_reminder_block(store: MemoryStore, session_id: str | None = None) -> str | None:
     """Prospective-memory delivery on the per-turn heartbeat. The owner's
     prompt arriving IS the acknowledgment signal for anything urgent that was
-    delivered on a previous turn (they typed after seeing it), so ack() runs
-    first; then everything now due is formatted for injection. Normal
+    delivered on a previous turn OF THIS SESSION (they typed after seeing it), so
+    ack() runs first; then everything now due is formatted for injection. Normal
     reminders fire exactly once; urgent ones keep reappearing every nag
     interval until acknowledged. None when nothing is due — or when delivery
     can't be recorded (a frozen/read-only store must not re-chirp)."""
     from .prospective import ack, due
     try:
-        ack(store)
-        rows = due(store)
+        ack(store, session=session_id)
+        rows = due(store, session=session_id)
     except Exception:
         return None
     if not rows:
         return None
     lines = "\n".join(
-        f"- {r['gist']} (due {r['due']})"
+        f"- {one_line(r['gist'])} (due {r['due']})"
         + (f" [URGENT — delivery {r['deliveries']}; repeats until the owner "
            "responds]" if r["urgent"] else "")
         for r in rows)
@@ -473,7 +477,24 @@ def proactive_recall(store: MemoryStore, prompt: str, *,
     gates: a reminder is due by CLOCK, not by topical similarity to the prompt."""
     if not auto_background_enabled(store):              # ingest_mode=explicit
         return None
-    due_part = due_reminder_block(store)
+    due_part = due_reminder_block(store, session_id)
+    try:
+        return _with_memories(store, prompt, due_part, session_id=session_id, limit=limit,
+                              max_chars=max_chars, active_project=active_project)
+    except Exception as e:
+        # The reminder is already marked as said, so it is said whatever happens
+        # to the rest of this turn (a locked store, a setting that is no number).
+        if due_part is None:
+            raise
+        from . import errlog
+        errlog.record(store._db_path, "proactive recall (reminder kept)", e)
+        return due_part
+
+
+def _with_memories(store: MemoryStore, prompt: str, due_part: str | None, *,
+                   session_id: str | None, limit: int | None, max_chars: int | None,
+                   active_project: str | None) -> str | None:
+    """The memory part of `proactive_recall`, after the reminders."""
     from .levels import dial_default
     if get_config(store, "proactive_recall",
                   dial_default("proactive_recall")) in ("off", "0", "false"):

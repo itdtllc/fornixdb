@@ -23,7 +23,7 @@ Two grades of intention (v0.8.6):
   default 5) up to `nag_max_attempts` (default 6), the way a person nags
   themself about medication but not about the mail. `delivered_at` here means
   ACKNOWLEDGED: the host calls `ack()` when the owner responds with anything
-  at all after a delivery — the only observable evidence the reminder reached
+  at all after a delivery, in the session that showed it — the only observable evidence the reminder reached
   a person, and never something a model interprets. An urgent reminder that
   exhausts its attempts stops spamming the empty room but never silently
   dies: `unacknowledged()` surfaces it at the next session start and re-arms
@@ -36,6 +36,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 
+from . import clock
 from .core import MemoryStore
 from .timeparse import parse_due
 
@@ -74,7 +75,7 @@ def remind(store: MemoryStore, what: str, when: str, *,
     salience). Returns {"id", "due", "gist", "urgent"}. Raises ValueError when
     the phrase isn't understood or names the past, so the caller can ask the
     owner to rephrase rather than silently mis-scheduling."""
-    now = now or datetime.now()
+    now = now or clock.now()
     due_at = parse_due(when, now)
     gist = f"Reminder: {what.strip()}"
     due_iso = due_at.isoformat(timespec="seconds")
@@ -111,19 +112,27 @@ def _rows(store: MemoryStore, where: str, params: tuple) -> list[dict]:
             for r in cur.fetchall()]
 
 
+def _session_key(session: str | None) -> str | None:
+    """A session id as it stands in the space-separated `delivered_to`."""
+    return "".join(str(session).split()) or None if session else None
+
+
 def due(store: MemoryStore, now: datetime | None = None, *,
-        deliver: bool = True) -> list[dict]:
+        deliver: bool = True, session: str | None = None) -> list[dict]:
     """Everything that should be said right now, oldest first. Normal
     reminders appear once (`deliver` marks them delivered in the same call —
     the caller is about to say them). Urgent reminders reappear every nag
     interval until `ack()` closes them, up to the attempt cap; each row's
     `deliveries` is the count INCLUDING this delivery ("third time now:").
+    `session` is the host session they will be shown in, remembered so that
+    only its owner turn acknowledges an urgent one.
     Pass deliver=False to peek without consuming or counting."""
-    now = now or datetime.now()
+    now = now or clock.now()
     now_iso = now.isoformat(timespec="seconds")
     interval_min, cap = _nag_dials(store)
     renag_before = (now - timedelta(minutes=interval_min)
                     ).isoformat(timespec="seconds")
+    key = _session_key(session)
     where = ("p.due <= ? AND (p.urgent = 0 OR p.deliveries = 0 "
              "OR (p.deliveries < ? AND p.last_delivery <= ?))")
     params = (now_iso, cap, renag_before)
@@ -144,25 +153,33 @@ def due(store: MemoryStore, now: datetime | None = None, *,
             if nagging:
                 conn.executemany(
                     "UPDATE prospective SET deliveries = deliveries + 1, "
-                    "last_delivery = ? WHERE memory_id = ?",
-                    [(now_iso, i) for i in nagging])
+                    "last_delivery = ?, delivered_to = CASE "
+                    "WHEN ? IS NULL THEN delivered_to "
+                    "ELSE COALESCE(delivered_to, ' ') || ? || ' ' END "
+                    "WHERE memory_id = ?",
+                    [(now_iso, key, key, i) for i in nagging])
     for r in rows:
         if r["urgent"]:
             r["deliveries"] += 1        # count includes this delivery
     return rows
 
 
-def ack(store: MemoryStore, now: datetime | None = None) -> int:
+def ack(store: MemoryStore, now: datetime | None = None, *,
+        session: str | None = None) -> int:
     """The owner responded (any turn, any words) after urgent deliveries —
     the host's observable evidence the reminder reached them. Closes every
-    urgent reminder that has been delivered at least once. Returns how many
+    urgent reminder that has been delivered at least once; with `session`, only
+    those shown in that session (or by a host that names none): a prompt typed
+    in another window says nothing about whether it was seen. Returns how many
     were acknowledged. Call on each owner turn BEFORE polling due(); it is a
     cheap no-op when nothing is nagging."""
-    now_iso = (now or datetime.now()).isoformat(timespec="seconds")
+    now_iso = (now or clock.now()).isoformat(timespec="seconds")
+    key = _session_key(session)
     cur = store.conn.execute(
         "UPDATE prospective SET delivered_at = ? "
-        "WHERE delivered_at IS NULL AND urgent = 1 AND deliveries > 0",
-        (now_iso,))
+        "WHERE delivered_at IS NULL AND urgent = 1 AND deliveries > 0 "
+        "AND (? IS NULL OR delivered_to IS NULL OR instr(delivered_to, ' ' || ? || ' '))",
+        (now_iso, key, key))
     # Commit UNCONDITIONALLY: executing the UPDATE opens a write transaction
     # and takes the WAL write lock even when it matches 0 rows (the common
     # case — hosts call ack() every owner turn). Skipping the commit then
@@ -181,7 +198,7 @@ def unacknowledged(store: MemoryStore, now: datetime | None = None, *,
     ("still unacknowledged from 3pm: …") and, with `rearm` (the default),
     reset the nag cycle so the fresh session — a fresh chance the owner is
     present — nags again from attempt 1."""
-    now = now or datetime.now()
+    now = now or clock.now()
     _, cap = _nag_dials(store)
     where = "p.urgent = 1 AND p.deliveries >= ? AND p.due <= ?"
     params = (cap, now.isoformat(timespec="seconds"))
@@ -193,7 +210,8 @@ def unacknowledged(store: MemoryStore, now: datetime | None = None, *,
         rows = _rows(store, where, params)
         if rows:
             conn.executemany(
-                "UPDATE prospective SET deliveries = 0, last_delivery = NULL "
+                "UPDATE prospective SET deliveries = 0, last_delivery = NULL, "
+                "delivered_to = NULL "
                 "WHERE memory_id = ?", [(r["id"],) for r in rows])
     return rows
 
@@ -208,7 +226,7 @@ def audit(store: MemoryStore, now: datetime | None = None) -> list[dict]:
     (superseded before it fired — correct silence), or genuinely missed.
     This derives the distinction from state the store already has; it changes
     nothing and adds no columns."""
-    now_iso = (now or datetime.now()).isoformat(timespec="seconds")
+    now_iso = (now or clock.now()).isoformat(timespec="seconds")
     rows = store.conn.execute(
         "SELECT m.id, m.gist, p.due, p.urgent, p.deliveries, p.delivered_at, "
         "m.superseded_by, m.superseded_time "
@@ -254,7 +272,7 @@ def delivered_unresolved(store: MemoryStore, now: datetime | None = None, *,
     unbounded list would be chronic noise). Clears naturally when a follow-up
     row supersedes the reminder (the store() close-hint flow) or the owner
     forgets it."""
-    now = now or datetime.now()
+    now = now or clock.now()
     newest = (now - timedelta(hours=min_age_hours)).isoformat(timespec="seconds")
     oldest = (now - timedelta(days=max_age_days)).isoformat(timespec="seconds")
     cur = store.conn.execute(
@@ -272,7 +290,7 @@ def upcoming(store: MemoryStore, now: datetime | None = None, *,
     """Undelivered intentions still ahead of us, soonest first — for session
     startup ("two things coming up today") and "what's on my plate?" asks.
     Never marks anything delivered."""
-    now = now or datetime.now()
+    now = now or clock.now()
     horizon = now + timedelta(hours=within_hours)
     return _rows(store, "p.due > ? AND p.due <= ?",
                  (now.isoformat(timespec="seconds"),

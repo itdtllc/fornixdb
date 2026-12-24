@@ -81,6 +81,9 @@ class TestRemoteHooks(RemoteCase):
         self.assertFalse(Path(self.local_db).exists())           # never opened locally
 
     def test_pulse_runs_on_the_server(self):
+        from fornixdb.multistore import set_config
+        with MemoryStore(db_path=self.db) as s:
+            set_config(s, "rhythmic_recall", "on")      # off, it writes nothing
         rc, out, _ = run_hook(claude_code_cadence,
                               {"hook_event_name": "PostToolUse", "tool_name": "Read",
                                "tool_input": {"file_path": "/work/Widgets/a.py"},
@@ -105,7 +108,7 @@ class TestRemoteHooks(RemoteCase):
             gist, writer, project, ref = rows[0]
             self.assertIn("Fix the login bug", gist)
             self.assertEqual((writer, project, ref), ("laptop", "proj", str(path)))
-            # resumed session: refreshed in place on the server, not duplicated
+            # resumed session: one live record on the server, not two
             with path.open("a") as fh:
                 fh.write("\n" + json.dumps({"type": "user", "sessionId": "abc",
                                             "timestamp": "2026-06-03T15:00:00.000Z",
@@ -114,7 +117,8 @@ class TestRemoteHooks(RemoteCase):
             _, _, err = run_hook(claude_code_session_end,
                                  {"session_id": "abc", "transcript_path": str(path)})
         self.assertIn("refreshed #", err)
-        self.assertEqual(len(self.server_q("SELECT 1 FROM memory WHERE kind='episodic'")), 1)
+        self.assertEqual(len(self.server_q("SELECT 1 FROM memory WHERE kind='episodic' "
+                                           "AND superseded_time IS NULL")), 1)
         self.assertFalse(Path(self.local_db).exists())
 
     def test_server_switch_still_governs_capture(self):

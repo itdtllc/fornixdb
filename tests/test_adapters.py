@@ -398,19 +398,33 @@ class TestSessionEndCapture(unittest.TestCase):
             "SELECT project FROM memory WHERE id = ?", (rows[0]["id"],)).fetchone()[0]
         self.assertEqual(project, "proj")  # session cwd, not the launch dir
 
-    def test_resumed_session_refreshes_in_place(self):
+    def test_resumed_session_gets_a_new_edition(self):
         with tempfile.TemporaryDirectory() as d:
             path = write_session(d)
             self.capture(self.s, path)
+            self.s.tag(1, "billing")
+            self.s.mark_helpful(1)
+            self.assertIn("unchanged #1", self.capture(self.s, path))
             with path.open("a") as fh:  # the session resumed and grew
                 fh.write("\n" + _transcript_line(
                     "user", "2026-06-03T15:00:00.000Z", "One more fix"))
             out = self.capture(self.s, path)
         self.assertIn("refreshed #", out)
-        self.assertEqual(self.s.stats()["by_kind"]["episodic"], 1)  # same row
-        row = self.s.show("1", reinforce=False)
+        row = self.s.show("2", reinforce=False)
+        self.assertEqual((row["topics"], row["helpful_count"]), (["billing"], 1))
+        self.assertEqual(self.s.show(1)["superseded_by"], 2)    # history kept
+        listed = self.s.timeline("2026-06-03", "2026-06-04")    # one session, listed once
+        self.assertEqual([r["id"] for r in listed], [2])
         self.assertIn("One more fix", row["detail"])
         self.assertIn("3 user turns", row["gist"])
+
+    def test_a_forgotten_session_stays_forgotten(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = write_session(d)
+            self.capture(self.s, path)
+            self.s.tombstone(1)
+            self.assertIn("forgotten", self.capture(self.s, path))
+        self.assertEqual(self.s.stats()["memories"], 1)
 
     def test_session_capture_off_skips(self):
         from fornixdb.multistore import set_config

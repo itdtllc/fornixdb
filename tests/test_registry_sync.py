@@ -1617,12 +1617,14 @@ class TestLoop2Sync(RegCase):
                   {"op": "goal", "goal": "x", "result": "done", "with": [["px", "at 10.0.0.5"]]},
                   {"op": "goal", "goal": "x", "result": "done", "with": [["px", None]],
                    "check": "ping 10.0.0.5"}):
-            with self.assertRaises(cap.RegistryError):
+            with self.assertRaises(cap.RegistryError) as e:
                 self.ch(self.desk, c)
+            self.assertIn("'10.0.0.5'", str(e.exception))   # the writer learns which words
             with self.assertRaises(rs.Refused) as e:
                 rs.server_change(self.server_conn(), c, by="r [desktop]", computer="desktop",
                                  op_id=uuid.uuid4().hex)
             self.assertIn("no IP addresses", str(e.exception))
+            self.assertNotIn("10.0.0.5", str(e.exception))
 
     def test_a_goal_never_makes_a_waited_stop_late(self):
         with self.offline():

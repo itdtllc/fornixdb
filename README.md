@@ -8,11 +8,11 @@
 
 ## What's new
 
-**See how it went last time (1.27.0).** When an AI puts several of your agents and tools to work on one goal, it can now keep an account of it: what the goal was, who did which part, and how it turned out. The next AI with a goal like it sees that account beside its lookup, the failures as readily as the successes, and decides for itself. Anyone can add a second opinion, and yours counts ahead of the agents'. FornixDB only keeps the account: it picks nobody, ranks nobody and gives no scores.
+**Ask a whole question (1.28.0).** An AI can now ask its memory the way you would say it. Recall sets the filler words of a question aside and looks for any of the words that matter, so a long question finds what two well-chosen words did before, in any script. And a memory that was forgotten or replaced by mistake can be brought back with one command.
 
-*For example:* an agent has made the weekly report with a photo sorter and a chart maker. It records `fornixdb registry goal done "weekly report with charts" --with photo-sorter="sort the photos" --with chart-maker="draw six charts" --check "opened the PDF"`. A week later another agent asks `fornixdb registry "report with charts"` and sees who was used, for what, and that it worked, or that you later marked it wrong because two charts had the wrong axis.
+*For example:* `fornixdb recall "what was it again that the plumber said about the boiler in the basement"` finds the note "Plumber: boiler needs a new valve before winter", which has only two of those words. If that note had been forgotten by mistake as #412, `fornixdb restore 412` brings it back, its reminder included.
 
-Already on 1.19.0 or later? `fornixdb upgrade 1.27.1` gets this version, which also stops the background sync from flashing a console window on Windows. Update your server first: it keeps the goals for all your computers. [How to upgrade](#upgrading).
+This version also repairs many faults found in a review of the whole program, most of them in syncing, reminders and disk budgets, and makes the hosted server stricter about what each login may do. Already on 1.19.0 or later? `fornixdb upgrade 1.28.0` gets it. Update your server first. [How to upgrade](#upgrading).
 
 **[Earlier what's new](WHATS_NEW.md)** · [every change, in detail](CHANGELOG.md)
 
@@ -78,7 +78,7 @@ active development branch and can change through the day; for a stable checkout,
 install a tagged release instead:
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.27.1"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.28.0"
 ```
 
 Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
@@ -118,7 +118,7 @@ replaced that day. It applies to tags only; your branches and files stay.)
    first, or rename the file, which Windows allows while it runs. In the
    environment's `Scripts` folder: `Rename-Item fornixdb-mcp.exe fornixdb-mcp.old.exe`
    (if pip then fails, rename it back).
-3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.27.1"`
+3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.28.0"`
 4. Restart your AI apps, and delete the renamed file.
 
 ## Semantic recall (on by default)
@@ -159,6 +159,9 @@ python3 -m fornixdb timeline "last thursday"
 # storing under it again supersedes the old version (history kept, `lineage`)
 python3 -m fornixdb store --name job-4711 --topic decision --gist "rejected: job 4711"
 python3 -m fornixdb recall "rejected" --order recent --exclude-topic chatter
+
+# forgotten or replaced by mistake? bring it back as a live memory
+python3 -m fornixdb restore 4711
 
 # drill into detail
 python3 -m fornixdb show <id>
@@ -205,6 +208,8 @@ store lean:
   Propose-not-dispose: the owner reviews, the pass never deletes on its own.
 - **Retention tiers** — old, unused detail is compressed in place, then
   archived to cold storage; `show` restores it transparently if ever asked.
+  Words that stand only in detail put away like this are no longer found by a
+  keyword search, so keep the words that matter in the gist.
 
 True deletion exists only at the owner's explicit consent (the disk-budget
 `prune` policy and `budget shrink`), in humane order: least-salient first,

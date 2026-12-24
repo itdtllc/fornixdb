@@ -238,7 +238,8 @@ class TestReplacements(SourceCase):
 
     def test_an_older_server_then_an_upgrade(self):
         real = self.hub.sync_info
-        self.hub.sync_info = lambda: {**real(), "features": ["corrections", "inbox", "forgets"]}
+        self.hub.sync_info = lambda *a: {**real(), "journal": None,
+                                        "features": ["corrections", "inbox", "forgets"]}
         page = self.hub.sync_page
 
         def old_page(*a, **k):

@@ -14,11 +14,11 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from . import __version__
+from . import __version__, clock
 from .consolidate import META_GC_KEEP_DAYS, mark_done
 from .consolidate import status as consolidate_status
 from .core import (AUTO_CAPTURE_SOURCES, DEFAULT_MAX_CHARS,
-                   FrozenStoreError, GIST_MAX_CHARS, MemoryStore)
+                   FrozenStoreError, GIST_MAX_CHARS, MemoryStore, one_line)
 from .db import DEFAULT_DB_ENV, KINDS, RELATIONS, REGISTRY_ENV, default_db_path
 from .multistore import (CAPTURE_MODE_HELP, get_config, multi_brief, multi_recall,
                          multi_timeline, open_stores, resolve_ref, set_config,
@@ -81,12 +81,14 @@ def _fmt_gist_line(m: dict) -> str:
         flag += " [auto-captured]"
     if m.get("writer"):  # which agent put this in the shared tier
         flag += f" [by {m['writer']}]"
+    if m.get("sent_by"):  # on a server: a computer sent it under that name
+        flag += f" [sent by {m['sent_by']}, which is not that writer]"
     date = (m.get("event_time") or "")[:10]
     proj = f" ({m['project']})" if m.get("project") else ""
     sid = f"{m['_store']}:{m['id']}" if m.get("_store") else f"{m['id']}"
     if m.get("also_in"):  # the same fact deduped from another store
         flag += " (=" + ", ".join(f"#{x}" for x in m["also_in"]) + ")"
-    return f"#{sid:<7} {date}  {m['kind'][:3]}{proj}{flag}  {m['gist']}"
+    return one_line(f"#{sid:<7} {date}  {m['kind'][:3]}{proj}{flag}  {m['gist']}")
 
 
 import contextvars
@@ -102,11 +104,30 @@ REMOTE_CWD: contextvars.ContextVar = contextvars.ContextVar("remote_cwd", defaul
 REMOTE_SESSION: contextvars.ContextVar = contextvars.ContextVar("remote_session",
                                                                 default=None)
 
+# ...and what that login may do: called with the parsed arguments before
+# anything runs, it raises RemoteRefused.
+REMOTE_GUARD: contextvars.ContextVar = contextvars.ContextVar("remote_guard", default=None)
+
+
+class RemoteRefused(Exception):
+    """A command the server does not run for this login."""
+
+
+def remote_scope(args) -> str:
+    """The scope a remote command needs, from its PARSED arguments (its raw
+    words can say the same thing in other spellings)."""
+    if args.cmd == "projects":
+        return "memory.write" if args.apply else "memory.read"
+    if args.cmd == "task":
+        return "memory.read" if args.action in (None, "list", "show") else "memory.write"
+    return "memory.read" if args.cmd in REMOTE_READ_VERBS else "memory.write"
+
+
 # Verbs a remote machine may run on the server (`fornixdb <verb>` in remote
 # mode). Memory operations only: none reads or writes a file or device.
 REMOTE_READ_VERBS = frozenset({"recall", "timeline", "show", "lineage", "brief",
                                "topics", "stats", "projects", "secrets-scan"})
-REMOTE_WRITE_VERBS = frozenset({"store", "supersede", "link", "jot", "candidates",
+REMOTE_WRITE_VERBS = frozenset({"store", "supersede", "restore", "link", "jot", "candidates",
                                 "remind", "due", "ack", "tag", "untag", "set-gist",
                                 "irrelevant", "helpful", "task"})
 
@@ -142,7 +163,7 @@ def _time_bound(p, text: str, which: str) -> str:
 def _row_block(m: dict) -> str:
     out = _fmt_gist_line(m)
     for ln in m.get("related") or []:
-        out += f"\n        ↳ {ln['relation']} #{ln['id']}: {ln['gist'][:70]}"
+        out += f"\n        ↳ {ln['relation']} #{ln['id']}: {one_line(ln['gist'], 70)}"
     return out
 
 
@@ -288,6 +309,7 @@ def _main(argv: list[str] | None = None) -> int:
         except (AttributeError, ValueError):
             pass
 
+    guard = REMOTE_GUARD.get()
     p = argparse.ArgumentParser(
         prog="fornixdb",
         description="A persistent, human-like memory for any AI. Gist-first recall "
@@ -320,8 +342,9 @@ def _main(argv: list[str] | None = None) -> int:
     sp.add_argument("--name", help="optional unique slug handle")
     sp.add_argument("--topic", action="append", default=[], help="repeatable")
     sp.add_argument("--project")
-    sp.add_argument("--event-time", help="when it happened (ISO; default now)")
-    sp.add_argument("--event-time-end", help="end of span (ISO), e.g. for sessions")
+    sp.add_argument("--event-time", help="when it happened (ISO, or a phrase such as "
+                                             "'yesterday 3pm'; default now)")
+    sp.add_argument("--event-time-end", help="end of span, e.g. for sessions")
     sp.add_argument("--session-id")
     sp.add_argument("--salience", type=float, default=0.5)
     sp.add_argument("--source", default="cli")
@@ -431,10 +454,10 @@ def _main(argv: list[str] | None = None) -> int:
                           "rename, capability, conflicts, settle; start, release and stop NAME "
                           "(ask for a member to be running, say you are done with it, keep it "
                           "down on purpose); wanted, starting NAME, not-now NAME (for whoever "
-                          "starts members on a computer); goal \"WHAT YOU WANT DONE\" (you "
+                          "starts members on a computer); goal open \"WHAT YOU WANT DONE\" (you "
                           "are using several members for it), then goal done|partly|failed|"
                           "wrong|dropped \"what happened\"; goal alone lists the latest, "
-                          "goal g3f9c1 shows one. With nothing: the map")
+                          "goal show g3f9c1 shows one. With nothing: the map")
     rgp.add_argument("--kind", help="session, local-model, hosted-model, program, service, "
                                     "person (a filter when looking up)")
     rgp.add_argument("--nature", help="fixed, fuzzy or mixed")
@@ -520,6 +543,10 @@ def _main(argv: list[str] | None = None) -> int:
     up = sub.add_parser("supersede", help="newer memory replaces older (older kept, tombstoned)")
     up.add_argument("old_id", type=int)
     up.add_argument("new_id", type=int)
+
+    rsp = sub.add_parser("restore", help="bring a forgotten or wrongly replaced memory "
+                                         "back, as a live copy (the old row stays as history)")
+    rsp.add_argument("ref", help="memory id or name")
 
     lp = sub.add_parser("link", help="link two memories")
     lp.add_argument("memory_id", type=int)
@@ -782,6 +809,10 @@ def _main(argv: list[str] | None = None) -> int:
     svp.add_argument("--trust-proxy", action="store_true",
                      help="behind a local reverse proxy: take the client address "
                           "from X-Forwarded-For")
+    svp.add_argument("--timezone", metavar="ZONE",
+                     help="the owner's time zone, such as America/Chicago, when this computer's "
+                          "clock is set to another (or FORNIXDB_TIMEZONE): times are stored "
+                          "and reminders come due by it")
     srp = sub.add_parser("server", help="set up and manage the remote server's "
                                         "owner login and clients")
     srp.add_argument("--auth-db", help="credentials file (default: auth.db beside the store)")
@@ -1169,6 +1200,9 @@ def _main(argv: list[str] | None = None) -> int:
     if rest and not (args.cmd == "task" and _task_words(args, rest)):
         p.error("unrecognized arguments: " + " ".join(rest))
 
+    if guard is not None:
+        guard(args)
+
     if getattr(args, "hosted", False):
         return _run_hosted(args, sys.argv[1:] if argv is None else list(argv))
 
@@ -1287,6 +1321,10 @@ def _backup_cmd(args) -> int:
         extra = f", {info['memories']} memories" if "memories" in info else \
             (f", {info['clients']} clients" if "clients" in info else "")
         print(f"wrote {p} ({info['integrity']}{extra})")
+        if p in out["missing"]:
+            print(f"  warning: the archive files with the detail of {out['missing'][p]} "
+                  f"old memories were not found beside the store, so that detail is "
+                  f"not in this backup", file=sys.stderr)
     for p in out["pruned"]:
         print(f"removed old {p.name}")
     return 0
@@ -1306,6 +1344,13 @@ def _server_cmd(args) -> int:
     path = _auth_path(args)
     if args.cmd == "serve":
         from .adapters.mcp_http import serve
+        if args.timezone:
+            os.environ[clock.ENV] = args.timezone
+        try:
+            clock.zone()
+        except clock.ClockError as e:
+            print(f"serve: {e}", file=sys.stderr)
+            return 2
         return serve(args.db or str(default_db_path()), path, args.host, args.port,
                      tls_cert=args.tls_cert, tls_key=args.tls_key,
                      insecure_lan=args.insecure_lan, trust_proxy=args.trust_proxy,
@@ -1320,6 +1365,7 @@ def _server_cmd(args) -> int:
                 if pw != getpass.getpass("Again: "):
                     print("passwords differ; nothing changed", file=sys.stderr)
                     return 1
+            again = auth.initialized()
             secret = auth.init_owner(pw, args.public_url,
                                      allow_redirects=args.allow_redirect)
             print(f"credentials: {path}")
@@ -1328,6 +1374,11 @@ def _server_cmd(args) -> int:
             print(f"  secret: {secret}")
             print(f"  {totp_uri(secret, 'owner')}")
             print("Any earlier authenticator secret no longer works.")
+            if again:
+                print("Clients that signed in through a browser were signed out: each has "
+                      "to sign in again. Known browsers were forgotten too.\nComputers' and "
+                      "assistants' own tokens still work: `server revoke NAME` ends one, "
+                      "`server lock` stops them all.")
         elif sc == "token":
             out = Path(args.out).expanduser() if args.out else None
             if out is not None and out.exists():
@@ -1704,9 +1755,11 @@ _REG_NEED_WORDS = ("start", "release", "stop", "wanted")
 
 
 def _registry_writes(action, words: list) -> bool:
-    """Does it change the registry? `goal` alone, or with one handle, only reads."""
+    """Does it change the registry? `goal` alone, `goal list`, `goal show ...` and
+    `goal` with one handle only read."""
     from .registry_goal import is_handle
-    if action == "goal" and (not words or (len(words) == 1 and is_handle(words[0]))):
+    if action == "goal" and (not words or words[0].lower() == "show" or (
+            len(words) == 1 and (is_handle(words[0]) or words[0].lower() == "list"))):
         return False
     return action in _REG_WRITES
 
@@ -1729,10 +1782,13 @@ def _registry_action(words: list, conn) -> str | None:
 
 
 def _registry_by(args, store) -> str:
-    if args.by:
-        return args.by
     from .tasks import session_id
-    sid = session_id()
+    return args.by or session_writer(store, session_id())
+
+
+def session_writer(store, sid: str | None) -> str:
+    """The name a session writes to the registry under. The message hook asks
+    here too, so it and the commands agree whose goal is open."""
     label = REMOTE_WRITER.get() or _agent_label(store)
     return f"{label} session {sid[:8]}" if sid else label
 
@@ -1779,6 +1835,7 @@ def _registry_admit(cap, conn, name: str, send=None, fresh=None) -> int:
             print(stale)
     p = cap.get(conn, name)
     seen = (p.get("pending") or {}).get("changes")
+    shown = cap.shown_of(p) if p["status"] == "proposed" else None
     print("\n".join(cap.show_lines(p)))
     items = [i for i in cap.rule_items(p) if i["as"] != "root"]
     # the waiting change's lines go in with the yes: ask about them too
@@ -1802,9 +1859,9 @@ def _registry_admit(cap, conn, name: str, send=None, fresh=None) -> int:
         print("not admitted")
         return 1
     c = {"op": "admit", "name": name, "own": own, "add": [extra] if extra else [],
-         "seen": seen}
+         "seen": seen, "shown": shown}
     p, note = send(c, "owner") if send else (cap.confirm(conn, name, by="owner", own=own,
-                                                         add=c["add"]), None)
+                                                         add=c["add"], shown=shown), None)
     if note and note.startswith("the server refused"):
         print(f"not admitted: {note}", file=sys.stderr)
         return 1
@@ -1881,7 +1938,8 @@ def _registry_remove_rule(cap, conn, name: str, send=None, fresh=None) -> int:
 
 
 def _owner_terminal(action: str) -> bool:
-    if sys.stdin.isatty() and sys.stdout.isatty():
+    from .tasks import session_id
+    if _on_terminal() and not session_id():
         return True
     print(f"registry {action} is the owner's, and asks on a terminal: run it in "
           "your own Terminal window. (A guard against mistakes, not a lock: "
@@ -1889,11 +1947,14 @@ def _owner_terminal(action: str) -> bool:
     return False
 
 
-def _registry_admit_all(cap, conn, action: str, send=None) -> int:
+def _registry_admit_all(cap, conn, action: str, send=None, fresh=None) -> int:
     """`registry admit --all`: every proposed member on one screen, one yes.
     No limit line becomes the owner's rule this way."""
     if not _owner_terminal(f"{action} --all"):
         return 2
+    stale = fresh and fresh()
+    if stale:
+        print(stale)
     plan = cap.admit_all_plan(conn)
     waiting = plan["waiting"]
     note = (f"{len(waiting)} member(s) have changes waiting ({', '.join(waiting)}): "
@@ -1912,9 +1973,10 @@ def _registry_admit_all(cap, conn, action: str, send=None) -> int:
     if input(f"\nAdmit these {n} members? Type yes: ").strip().lower() != "yes":
         print("none admitted")
         return 1
-    c = {"op": "admit_all", "names": [p["name"] for p in plan["proposed"]]}
-    res, note = send(c, "owner") if send else (cap.confirm_all(conn, c["names"], by="owner"),
-                                               None)
+    c = {"op": "admit_all", "names": [p["name"] for p in plan["proposed"]],
+         "shown": {p["name"]: cap.shown_of(p) for p in plan["proposed"]}}
+    res, note = send(c, "owner") if send else (cap.confirm_all(
+        conn, c["names"], by="owner", shown=c["shown"]), None)
     print(f"admitted {len(res['admitted'])} members")
     if note:
         print(note, file=sys.stderr)
@@ -1954,18 +2016,34 @@ def _registry_brief_line(store) -> str | None:
 
 def _registry_me(cap, conn, stores):
     """The member this session is, or None."""
+    from .tasks import session_id
     try:
-        from .tasks import session_id
-        from .adapters.claude_code_sessions import session_facts
-        sid = session_id()
         comp = cap.this_computer(conn, *(st.conn for _, st in stores))
-        return cap.here(conn, session_facts(sid, os.getcwd(), comp), sid).get("member")
+        return session_member(cap, conn, comp, session_id(), os.getcwd())
     except Exception:
         return None
 
 
+def session_member(cap, conn, comp: str, sid: str | None, cwd: str | None):
+    """The member session `sid` is on this computer, or None (see session_writer)."""
+    from .adapters.claude_code_sessions import session_facts
+    return cap.here(conn, session_facts(sid, cwd, comp), sid).get("member")
+
+
 def _on_terminal() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+LONG_LIST_SHOWN = 10
+
+
+def _print_some(rows: list[dict], line) -> None:
+    """The first few of a list that can run to thousands on a large store,
+    where the rest of the report would scroll away."""
+    for r in rows[:LONG_LIST_SHOWN]:
+        print(f"#{r['id']:<5} {line(r)}")
+    if len(rows) > LONG_LIST_SHOWN:
+        print(f"      … and {len(rows) - LONG_LIST_SHOWN} more (--json lists them all)")
 
 
 def _typed_by_owner(args) -> bool:
@@ -2003,6 +2081,15 @@ def _registry_goal_cmd(args, cap, conn, words, by, send, here, stores, embedder=
     if args.outcome:
         raise cap.RegistryError("a goal's result is said as a word: `registry goal "
                                 f"{args.outcome} \"what happened\"`")
+    if first == "show":
+        words = words[1:]
+        first = words[0].lower() if words else ""
+        if words and not (len(words) == 1 and rg.is_handle(first)):
+            raise cap.RegistryError("`registry goal show g3f9c1` shows one goal, `registry goal` "
+                                    "the latest. To write down a new one: "
+                                    "`registry goal open \"GOAL\"`")
+    elif first == "list" and len(words) == 1:
+        words = []
     if not words:
         if args.with_:
             raise cap.RegistryError("say how it went and the goal: `registry goal done \"GOAL\" "
@@ -2011,7 +2098,9 @@ def _registry_goal_cmd(args, cap, conn, words, by, send, here, stores, embedder=
               if args.json else "\n".join(rg.goal_lines(conn, own)))
         return 0
     kw = {"members": args.with_, "note": args.note, "check": args.check}
-    if first in rg.RESULTS:
+    if first == "open":
+        c = rg.change_for(conn, own, text=" ".join(words[1:]), opening=True, **kw)
+    elif first in rg.RESULTS:
         c = rg.change_for(conn, own, res=first, text=" ".join(words[1:]), **kw)
     elif rg.is_handle(first) and (len(words) == 1 or words[1].lower() in rg.RESULTS):
         g = rg.find_handle(conn, first)
@@ -2108,7 +2197,7 @@ def _registry_run_cmd(args, cap, conn, action, name, more, by, send, here_comp,
     s = rr.status(rr.View(conn, here_comp), p)
     who = None
     if s["kind"] in ("held", "gave-up"):
-        if _on_terminal():
+        if _typed_by_owner(args):
             print(f"{p['name']}: {s['clause']}.")
             if input("Start it anyway? Type yes: ").strip().lower() != "yes":
                 print("left as it is")
@@ -2235,7 +2324,8 @@ def _registry_cmd(args, store, stores) -> int:
                   else "\n".join(cap.list_lines(rows)))
             return 0
         if action in ("confirm", "admit") and args.all and not words:
-            return _registry_admit_all(cap, conn, action, send)
+            return _registry_admit_all(cap, conn, action, send, fresh=(lambda: rs.refresh(
+                conn, cfg, here=here_comp, force=True)) if cfg else None)
         if action == "conflicts":
             print("\n".join(rs.conflicts_full(conn)))
             return 0
@@ -2470,7 +2560,8 @@ def _sync_cmd(args, store) -> int:
             old = {} if auto else sy.inbox(have) or {}
             try:
                 box = sy.clean_inbox({"topics": args.inbox or old.get("topics"),
-                                      "from": args.inbox_from or old.get("from")})
+                                      "from": args.inbox_from or old.get("from")},
+                                     strict=True)
                 if auto and not box:
                     box = "auto"
             except ValueError as e:
@@ -2544,6 +2635,8 @@ def _sync_cmd(args, store) -> int:
         print(f"  {_timer_text(tm, path, conn)}")
         if st["last_error"]:
             print(f"  last error: {st['last_error']}")
+        if st["clocks"]:
+            print(f"  {st['clocks']}")
         return 0
     cfg = sy.load(path)
     if not cfg:
@@ -2579,9 +2672,14 @@ def _sync_cmd(args, store) -> int:
         print(f"synced with {rep['server']}: sent {rep['sent']}, {back}")
         for a in rep.get("arrived", [])[:20]:
             print(f"  arrived: server #{a['server']} -> #{a['local']} here  "
-                  f"{a['gist'][:70]}")
+                  f"{one_line(a['gist'], 70)}")
         if len(rep.get("arrived", [])) > 20:
             print(f"  … and {len(rep['arrived']) - 20} more")
+        if rep.get("server_restored"):
+            print("  the server's store was put back from a backup: everything here was "
+                  "sent again, so it has what the backup missed")
+        if rep.get("clocks"):
+            print(f"  {rep['clocks']}", file=sys.stderr)
         if rep["old_server"]:
             print("  note: this server is older than push-only sync, so corrections "
                   "made there can't come back until it is upgraded", file=sys.stderr)
@@ -2758,6 +2856,17 @@ def _remote_cmd(args) -> int:
     return 0
 
 
+def _event_arg(text: str | None, flag: str) -> str | None:
+    """An event time as typed (ISO, or a phrase such as "yesterday 3pm") as ISO."""
+    if not text:
+        return None
+    from .timeparse import parse_event
+    try:
+        return parse_event(text).isoformat()
+    except ValueError as e:
+        raise ValueError(f"{flag}: {e}") from None
+
+
 def _dispatch(p, args, store, stores) -> int:
     if args.cmd == "init":
         print(f"store ready: {args.db or default_db_path()}")
@@ -2783,10 +2892,16 @@ def _dispatch(p, args, store, stores) -> int:
         elif args.project == "":
             args.project = None
         try:
+            when, when_end = (_event_arg(args.event_time, "--event-time"),
+                              _event_arg(args.event_time_end, "--event-time-end"))
+        except ValueError as e:
+            print(f"not stored: {e}", file=sys.stderr)
+            return 2
+        try:
             mem_id = target.store(
                 args.gist, args.detail, kind=args.kind, name=args.name,
                 topics=args.topic, project=args.project,
-                event_time=args.event_time, event_time_end=args.event_time_end,
+                event_time=when, event_time_end=when_end,
                 session_id=args.session_id, salience=args.salience,
                 source=args.source, source_ref=args.source_ref,
                 # every agent reads the shared tier with full trust, so shared
@@ -2845,11 +2960,11 @@ def _dispatch(p, args, store, stores) -> int:
                                    args.kind)
         if sug and sug.get("reason") == "resolves":
             print(f"  note: this MIGHT close open task memory #{sug['id']} "
-                  f"\"{sug['gist'][:60]}\" — a guess from wording; read that "
+                  f"\"{one_line(sug['gist'], 60)}\" — a guess from wording; read that "
                   f"memory first, then `supersede {sug['id']} {mem_id}` only if "
                   f"it really is closed", file=sys.stderr)
         elif sug:
-            print(f"  note: closely matches #{sug['id']} \"{sug['gist'][:60]}\" "
+            print(f"  note: closely matches #{sug['id']} \"{one_line(sug['gist'], 60)}\" "
                   f"(cos {sug['cosine']}) — if this updates it, "
                   f"`supersede {sug['id']} {mem_id}`; if related, "
                   f"`link {mem_id} {sug['id']}`", file=sys.stderr)
@@ -2892,19 +3007,20 @@ def _dispatch(p, args, store, stores) -> int:
             print(f"not stored: {e}", file=sys.stderr)
             return 1
         tag = " URGENT (nags until `fornixdb ack`)" if args.urgent else ""
-        print(f"reminder #{r['id']} due {r['due']}{tag}: {r['gist']}")
+        print(f"reminder #{r['id']} due {r['due']}{tag}: {one_line(r['gist'])}")
 
     elif args.cmd == "due":
         from .prospective import audit, due as due_now, upcoming
+        from .tasks import session_id as host_session
         if args.audit:
             arows = audit(store)
             if not arows:
                 print("no reminders ever stored.")
             for r in arows:
                 urg = " URGENT" if r["urgent"] else ""
-                print(f"#{r['id']} due {r['due']}{urg}  [{r['status']}]  {r['gist']}")
+                print(f"#{r['id']} due {r['due']}{urg}  [{r['status']}]  {one_line(r['gist'])}")
             return 0
-        rows = due_now(store, deliver=not args.peek)
+        rows = due_now(store, deliver=not args.peek, session=host_session())
         if not rows:
             print("nothing due.")
         for r in rows:
@@ -2912,13 +3028,13 @@ def _dispatch(p, args, store, stores) -> int:
             if r["urgent"]:
                 mark = ("(peek)" if args.peek else
                         f"(URGENT — delivery {r['deliveries']}, repeats until ack)")
-            print(f"#{r['id']} due {r['due']} {mark}  {r['gist']}")
+            print(f"#{r['id']} due {r['due']} {mark}  {one_line(r['gist'])}")
         if args.upcoming is not None:
             ahead = upcoming(store, within_hours=args.upcoming)
             if ahead:
                 print(f"upcoming (next {args.upcoming:g}h):")
                 for r in ahead:
-                    print(f"  #{r['id']} due {r['due']}  {r['gist']}")
+                    print(f"  #{r['id']} due {r['due']}  {one_line(r['gist'])}")
 
     elif args.cmd == "ack":
         from .prospective import ack
@@ -2984,7 +3100,7 @@ def _dispatch(p, args, store, stores) -> int:
                     eds = f"{m.get('editions') or 1}{'+' if m.get('editions_capped') else ''}"
                     print(f"#{sid:<7} {(m['event_time'] or '')[:10]}  "
                           f"{str(m.get('project') or '-')[:14]:<15} "
-                          f"{(m.get('gist') or '')[:76]}  [{eds} ed.]")
+                          f"{one_line(m.get('gist'), 76)}  [{eds} ed.]")
             open_tasks = tasks.brief_lines(store, args.project or active, here=remote)
             if open_tasks:
                 print("--- open shared tasks (`task done NAME STEP` as soon as a step is "
@@ -3006,7 +3122,7 @@ def _dispatch(p, args, store, stores) -> int:
                     sid = f"{m['_store']}:{m['id']}" if m.get("_store") else m["id"]
                     print(f"#{sid} [helpful x{m['helpful_count']}, "
                           f"used x{m.get('referenced_count') or 0}, "
-                          f"recalled x{m['recall_count']}]  {(m.get('gist') or '')[:80]}")
+                          f"recalled x{m['recall_count']}]  {one_line(m.get('gist'), 80)}")
             st = consolidate_status(store)
             if st["due"]:
                 print(f"--- consolidation DUE: {st['reason']} "
@@ -3038,7 +3154,7 @@ def _dispatch(p, args, store, stores) -> int:
             from .prospective import delivered_unresolved
             for r in delivered_unresolved(store):
                 print(f"--- reminder delivered {r['delivered_at']} but never "
-                      f"followed up: #{r['id']} {r['gist'][:90]} "
+                      f"followed up: #{r['id']} {one_line(r['gist'], 90)} "
                       f"(close with a supersede, or forget it) ---")
             from .sync import hosted_hint
             hint = hosted_hint(store.conn)
@@ -3056,11 +3172,11 @@ def _dispatch(p, args, store, stores) -> int:
                 print(json.dumps(work, indent=2, default=str))
             else:
                 print(f"--- distill sessions ({len(work['distill'])}) ---")
-                for d in work["distill"]:
-                    print(f"#{d['id']:<5} eff {d['eff_salience']:.2f}  {d['gist'][:90]}")
+                _print_some(work["distill"], lambda d: f"eff {d['eff_salience']:.2f} "
+                                                       f" {one_line(d['gist'], 90)}")
                 print(f"--- rewrite poor gists ({len(work['gists'])}) ---")
-                for g in work["gists"]:
-                    print(f"#{g['id']:<5} {g['problem']}: {g['gist'][:90]}")
+                _print_some(work["gists"],
+                            lambda g: f"{g['problem']}: {one_line(g['gist'], 90)}")
                 tl = work.get("topicless") or []
                 if tl:
                     n_sug = sum(1 for t in tl if t["suggest"])
@@ -3070,7 +3186,7 @@ def _dispatch(p, args, store, stores) -> int:
                     for t in tl[:20]:
                         sug = (" ".join(f"--topic {x}" for x in t["suggest"])
                                or "(no suggestion — needs a human eye)")
-                        print(f"#{t['id']:<5} {sug}   {(t['gist'] or '')[:60]}")
+                        print(f"#{t['id']:<5} {sug}   {one_line(t['gist'], 60)}")
                     if len(tl) > 20:
                         print(f"      … and {len(tl) - 20} more")
                 print(f"--- close completed tasks ({len(work.get('resolutions', []))}) ---")
@@ -3078,22 +3194,22 @@ def _dispatch(p, args, store, stores) -> int:
                     print(f"supersede old=#{m['ids'][0]} new=#{m['ids'][1]} "
                           f"cos {m['cosine']:.2f} ({m['kinds'][0]}/{m['kinds'][1]})")
                     for g in m["gists"]:
-                        print(f"        {(g or '')[:90]}")
+                        print(f"        {one_line(g or '', 90)}")
                 print(f"--- merge near-duplicates ({len(work['merges'])}) ---")
                 for m in work["merges"]:
                     print(f"#{m['ids'][0]} + #{m['ids'][1]} cos {m['cosine']:.2f} ({m['kind']})")
                     for g in m["gists"]:
-                        print(f"        {g[:90]}")
+                        print(f"        {one_line(g, 90)}")
                 print(f"--- check for contradictions ({len(work['contradictions'])}) ---")
                 for m in work["contradictions"]:
                     print(f"#{m['ids'][0]} ~ #{m['ids'][1]} cos {m['cosine']:.2f} ({m['kind']})")
                     for g in m["gists"]:
-                        print(f"        {g[:90]}")
+                        print(f"        {one_line(g, 90)}")
                 print(f"--- reality check: pointers to missing files "
                       f"({len(work.get('reality', []))}) ---")
                 for m in work.get("reality", []):
                     print(f"#{m['id']:<5} MISSING {m['path']}")
-                    print(f"        {(m['gist'] or '')[:90]}")
+                    print(f"        {one_line(m['gist'], 90)}")
                 print(f"--- markdown staleness: open notes possibly overtaken "
                       f"({len(work.get('markdown_stale', []))}) ---")
                 for m in work.get("markdown_stale", []):
@@ -3101,19 +3217,19 @@ def _dispatch(p, args, store, stores) -> int:
                           f"still says: {m['marker'][:70]}")
                     print(f"        overtaken by #{m['overtaken_by']} "
                           f"({m['epi_time']}) cos {m['cosine']:.2f}: "
-                          f"{(m['epi_gist'] or '')[:70]}")
+                          f"{one_line(m['epi_gist'], 70)}")
                 print(f"--- chronic push-noise: judge disposition "
                       f"({len(work.get('chronic', []))}) ---")
                 for m in work.get("chronic", []):
-                    print(f"#{m['id']:<5} pushed {m['pushed']}x, used 0, "
+                    print(f"#{m['id']:<5} pushed or listed {m['pushed']}x, used 0, "
                           f"pulled {m['pulls']}x ({m['kind']})")
-                    print(f"        {(m['gist'] or '')[:90]}")
+                    print(f"        {one_line(m['gist'], 90)}")
                 print(f"--- re-project mis-scoped memories "
                       f"({len(work.get('reproject', []))}) ---")
                 for m in work.get("reproject", []):
                     print(f"#{m['id']:<5} {m['current'] or '(none)'} -> "
                           f"{m['proposed']}  margin {m['margin']:.3f}")
-                    print(f"        {(m['gist'] or '')[:90]}")
+                    print(f"        {one_line(m['gist'], 90)}")
                 _abl = (work.get("pair_totals") or {}).get("associations", 0)
                 _more = (f" of {_abl}" if _abl > len(work["associations"]) else "")
                 print(f"--- weave new associations "
@@ -3122,7 +3238,7 @@ def _dispatch(p, args, store, stores) -> int:
                     print(f"#{m['ids'][0]} <-> #{m['ids'][1]} cos {m['cosine']:.2f} "
                           f"({m['kinds'][0]}/{m['kinds'][1]})")
                     for g in m["gists"]:
-                        print(f"        {g[:90]}")
+                        print(f"        {one_line(g, 90)}")
         else:
             print(json.dumps(consolidate_status(store), indent=2, default=str))
 
@@ -3162,8 +3278,8 @@ def _dispatch(p, args, store, stores) -> int:
                 for m in work["resolutions"]:
                     print(f"supersede old=#{m['ids'][0]} new=#{m['ids'][1]} "
                           f"cos {m['cosine']:.2f} ({m['kinds'][0]}/{m['kinds'][1]})")
-                    print(f"        task:  {(m['gists'][0] or '')[:80]}")
-                    print(f"        close: {(m['gists'][1] or '')[:80]}")
+                    print(f"        task:  {one_line(m['gists'][0] or '', 80)}")
+                    print(f"        close: {one_line(m['gists'][1] or '', 80)}")
             if work["contradictions"] and not args.done:
                 print(f"\n--- possible outdated memories to reconcile "
                       f"({len(work['contradictions'])}) — supersede the stale one "
@@ -3172,14 +3288,14 @@ def _dispatch(p, args, store, stores) -> int:
                 for m in work["contradictions"]:
                     print(f"#{m['ids'][0]} ~ #{m['ids'][1]} cos {m['cosine']:.2f} ({m['kind']})")
                     for g in m["gists"]:
-                        print(f"        {g[:90]}")
+                        print(f"        {one_line(g, 90)}")
             if work.get("reality") and not args.done:
                 print(f"\n--- reality check ({len(work['reality'])}) — a live memory "
                       "points at a file that isn't there (fix or supersede it; "
                       "accept a reviewed one with: tag <id> reality-ok) ---")
                 for m in work["reality"]:
                     print(f"#{m['id']:<5} MISSING {m['path']}")
-                    print(f"        {(m['gist'] or '')[:90]}")
+                    print(f"        {one_line(m['gist'], 90)}")
             if work.get("markdown_stale") and not args.done:
                 print(f"\n--- markdown staleness ({len(work['markdown_stale'])}) "
                       "— a file's open PICKUP/NEXT block looks overtaken by a "
@@ -3191,23 +3307,23 @@ def _dispatch(p, args, store, stores) -> int:
                           f"still says: {m['marker'][:70]}")
                     print(f"        overtaken by #{m['overtaken_by']} "
                           f"({m['epi_time']}) cos {m['cosine']:.2f}: "
-                          f"{(m['epi_gist'] or '')[:70]}")
+                          f"{one_line(m['epi_gist'], 70)}")
             if work.get("secrets") and not args.done:
                 _print_secrets(work["secrets"],
                                "— looks like a credential (move it to a password "
                                "manager and supersede, or accept with: "
                                "tag <id> secret-ok)")
             if work.get("chronic") and not args.done:
-                print(f"\n--- chronic push-noise ({len(work['chronic'])}) — pushed "
+                print(f"\n--- chronic push-noise ({len(work['chronic'])}) — shown "
                       "over and over, never used downstream (the floor already "
                       "quiets these; decide their fate: supersede if obsolete, "
                       "reproject if mis-scoped, or accept with: "
                       "tag <id> noise-ok) ---")
                 for m in work["chronic"]:
-                    print(f"#{m['id']:<5} pushed {m['pushed']}x, used 0, "
+                    print(f"#{m['id']:<5} pushed or listed {m['pushed']}x, used 0, "
                           f"pulled {m['pulls']}x ({m['kind']}"
                           f"{', ' + m['project'] if m['project'] else ''})")
-                    print(f"        {(m['gist'] or '')[:90]}")
+                    print(f"        {one_line(m['gist'], 90)}")
             if work.get("reproject") and not args.done:
                 print(f"\n--- mis-scoped memories to re-project "
                       f"({len(work['reproject'])}) — content points at a "
@@ -3216,7 +3332,7 @@ def _dispatch(p, args, store, stores) -> int:
                 for m in work["reproject"]:
                     print(f"#{m['id']:<5} {m['current'] or '(none)'} -> "
                           f"{m['proposed']}  margin {m['margin']:.3f}")
-                    print(f"        {(m['gist'] or '')[:90]}")
+                    print(f"        {one_line(m['gist'], 90)}")
             if rep.get("dials") and not args.done:
                 print(f"\n--- 🎛 dial report ({len(rep['dials'])}) — evidence-"
                       "backed config suggestions; nothing flipped ---")
@@ -3236,21 +3352,21 @@ def _dispatch(p, args, store, stores) -> int:
                     print(f"#{m['ids'][0]} {arrow} #{m['ids'][1]} cos {m['cosine']:.2f} "
                           f"({m['kinds'][0]}/{m['kinds'][1]})")
                     for g in m["gists"]:
-                        print(f"        {g[:90]}")
+                        print(f"        {one_line(g, 90)}")
             if work["merges"] and not args.done:
                 print(f"\n--- near-duplicates to merge ({len(work['merges'])}) ---")
                 for m in work["merges"]:
                     print(f"#{m['ids'][0]} + #{m['ids'][1]} cos {m['cosine']:.2f} ({m['kind']})")
                     for g in m["gists"]:
-                        print(f"        {g[:90]}")
+                        print(f"        {one_line(g, 90)}")
             if work["distill"] and not args.done:
                 print(f"\n--- sessions to distill ({len(work['distill'])}) ---")
-                for d in work["distill"]:
-                    print(f"#{d['id']:<5} eff {d['eff_salience']:.2f}  {d['gist'][:90]}")
+                _print_some(work["distill"], lambda d: f"eff {d['eff_salience']:.2f} "
+                                                       f" {one_line(d['gist'], 90)}")
             if work["gists"] and not args.done:
                 print(f"\n--- gists to tidy ({len(work['gists'])}) ---")
-                for g in work["gists"]:
-                    print(f"#{g['id']:<5} {g['problem']}: {g['gist'][:90]}")
+                _print_some(work["gists"],
+                            lambda g: f"{g['problem']}: {one_line(g['gist'], 90)}")
             if work.get("topicless") and not args.done:
                 tl = work["topicless"]
                 n_sug = sum(1 for t in tl if t["suggest"])
@@ -3258,7 +3374,7 @@ def _dispatch(p, args, store, stores) -> int:
                       f"suggestion) — `tag <id> <name>`, `untag` to undo ---")
                 for t in tl[:10]:
                     sug = ", ".join(t["suggest"]) or "(no suggestion)"
-                    print(f"#{t['id']:<5} suggest: {sug}   {(t['gist'] or '')[:55]}")
+                    print(f"#{t['id']:<5} suggest: {sug}   {one_line(t['gist'], 55)}")
                 if len(tl) > 10:
                     print(f"      … and {len(tl) - 10} more")
 
@@ -3288,7 +3404,7 @@ def _dispatch(p, args, store, stores) -> int:
             for f in rows if not args.json else []:
                 state = " [retracted]" if f["retracted"] else ""
                 print(f"{f['id']:>4}  #{f['memory_id']}{state}  "
-                      f"irrelevant to: {f['query']!r}  ({f['gist'][:50]})")
+                      f"irrelevant to: {f['query']!r}  ({one_line(f['gist'], 50)})")
         else:
             if not args.ref or not args.query:
                 p.error("irrelevant needs <ref> <query> (or --list / --retract)")
@@ -3581,7 +3697,7 @@ def _dispatch(p, args, store, stores) -> int:
     elif args.cmd == "timeline":
         if args.since or args.until:
             start = _time_bound(p, args.since, "since") if args.since else "0000"
-            end = _time_bound(p, args.until, "until") if args.until else datetime.now().isoformat()
+            end = _time_bound(p, args.until, "until") if args.until else clock.now().isoformat()
         elif args.when:
             try:
                 s, e = parse_when(args.when)
@@ -3610,17 +3726,19 @@ def _dispatch(p, args, store, stores) -> int:
         else:
             print(_fmt_gist_line(mem))
             if mem.get("name"):
-                print(f"name:     {mem['name']}")
+                print(f"name:     {one_line(mem['name'])}")
             print(f"event:    {mem['event_time']}"
                   + (f" → {mem['event_time_end']}" if mem.get("event_time_end") else ""))
             print(f"recorded: {mem['recorded_time']}   salience: {mem['salience']:.2f}"
                   f"   recalls: {mem['recall_count']}")
             if mem.get("topics"):
-                print(f"topics:   {', '.join(mem['topics'])}")
+                print(f"topics:   {one_line(', '.join(mem['topics']))}")
             if mem.get("superseded_by"):
                 print(f"SUPERSEDED by #{mem['superseded_by']} at {mem['superseded_time']}")
             for ln in mem.get("links", []):
-                print(f"  {ln['relation']} → #{ln['related_id']}: {ln['related_gist'][:70]}")
+                print(f"  {ln['relation']} → #{ln['related_id']}: {one_line(ln['related_gist'], 70)}")
+            if mem.get("detail_note"):
+                print(f"({mem['detail_note']})")
             if mem.get("detail"):
                 print("-" * 60)
                 print(mem["detail"])
@@ -3683,7 +3801,7 @@ def _dispatch(p, args, store, stores) -> int:
                        if m.get("merged_siblings") else "")
                 proj = f"({m['project']}) " if m.get("project") else ""
                 print(f" {mark}#{m['id']:<5} {(m['event_time'] or '')[:10]}  {proj}"
-                      f"{(m.get('gist') or '')[:96]}{sib}")
+                      f"{one_line(m.get('gist'), 96)}{sib}")
             if len(chain) == args.depth:
                 print(f"--- stopped at --depth {args.depth}; "
                       "raise it to walk further back ---")
@@ -3692,10 +3810,21 @@ def _dispatch(p, args, store, stores) -> int:
     elif args.cmd == "supersede":
         try:
             store.supersede(args.old_id, args.new_id)
-        except FrozenStoreError as e:
+        except (FrozenStoreError, ValueError) as e:
             print(f"refused: {e}", file=sys.stderr)
             return 1
         print(f"#{args.old_id} superseded by #{args.new_id} (kept, tombstoned)")
+
+    elif args.cmd == "restore":
+        try:
+            r = store.restore(args.ref)
+        except (FrozenStoreError, ValueError) as e:
+            print(f"refused: {e}", file=sys.stderr)
+            return 1
+        print(f"#{r['restored']} is back as #{r['id']} (the old row stays as history)")
+        if r["successor"]:
+            print(f"  #{r['successor']}, which had replaced it, is still live too; "
+                  f"if that one is wrong: `supersede {r['successor']} {r['id']}`")
 
     elif args.cmd == "link":
         try:
@@ -3768,7 +3897,7 @@ def _dispatch(p, args, store, stores) -> int:
 
         def _on(ev):
             seen.append(ev)
-            print(f"  #{ev.memory_id:<5} {ev.reason:<9} {ev.gist}")
+            print(f"  #{ev.memory_id:<5} {ev.reason:<9} {one_line(ev.gist)}")
 
         dbrow = store.conn.execute("PRAGMA database_list").fetchone()
         dbfile = (dbrow[2] if dbrow and dbrow[2] else "in-memory store")
@@ -3799,7 +3928,7 @@ def _dispatch(p, args, store, stores) -> int:
                                   "gist": ev.gist}))
             else:
                 span = f"{ev.t_start:.1f}->{ev.t_end:.1f}s"
-                print(f"  #{ev.memory_id:<5} {ev.reason:<9} {span:<16} {ev.gist}")
+                print(f"  #{ev.memory_id:<5} {ev.reason:<9} {span:<16} {one_line(ev.gist)}")
 
         if not args.json:
             dbrow = store.conn.execute("PRAGMA database_list").fetchone()
@@ -3898,7 +4027,8 @@ def _dispatch(p, args, store, stores) -> int:
         if args.json:
             print(json.dumps(rows, indent=2))
         elif not rows:
-            print("No memory looks like it holds a credential.")
+            print("No memory looks like it holds a credential. (This looks for the common "
+                  "ways one is written; it can't promise that there is none.)")
         else:
             _print_secrets(rows, "— review each; nothing was changed. Accept a "
                                  "reviewed row with: tag <id> secret-ok")
@@ -4160,7 +4290,7 @@ def _dispatch(p, args, store, stores) -> int:
               f"`show` something to return")
         for c in cands[:max(args.show, 0)]:
             print(f"  #{c['id']:<6} {c['old_chars']:>5} -> {c['new_chars']:<4} "
-                  f"{c['gist'][:70]}")
+                  f"{one_line(c['gist'], 70)}")
         if len(cands) > args.show:
             print(f"  … and {len(cands) - args.show} more")
         if not args.apply:
@@ -4191,7 +4321,7 @@ def _dispatch(p, args, store, stores) -> int:
                         print(f"  #{r['id']:<5} pushed {r['suppressed_pushed']}, "
                               f"referenced {r['suppressed_referenced']}  "
                               f"since {(r['proactive_suppressed_at'] or '')[:10]}  "
-                              f"{(r['gist'] or '')[:60]}")
+                              f"{one_line(r['gist'], 60)}")
         else:   # --scan (default)
             sup_src = _transcripts_source(store, args.transcripts)
             if sup_src is None:

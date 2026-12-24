@@ -18,6 +18,8 @@ and never replaced, so a second opinion stands beside the first.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import json
 import re
 import sqlite3
@@ -62,6 +64,26 @@ def _uid(v) -> str:
     return str(v)
 
 
+# ------------------------------------------------------------------- wording
+
+# True while a tool call (MCP) is being answered: its caller cannot type a
+# command, so every hint names the tool's own fields.
+_MCP: contextvars.ContextVar = contextvars.ContextVar("goal_words_for_mcp", default=False)
+
+
+@contextlib.contextmanager
+def for_mcp():
+    token = _MCP.set(True)
+    try:
+        yield
+    finally:
+        _MCP.reset(token)
+
+
+def _say(cli: str, mcp: str) -> str:
+    return mcp if _MCP.get() else cli
+
+
 # ------------------------------------------------------------------ reading
 
 def _as_goal(r) -> dict:
@@ -86,7 +108,8 @@ def find_handle(conn, word: str) -> dict:
     rows = conn.execute("SELECT * FROM reg_goal WHERE substr(uid, 1, ?) = ?",
                         (len(w) - 1, w[1:])).fetchall() if _has(conn) and is_handle(w) else []
     if not rows:
-        raise cap.RegistryError(f"no goal {word} (`registry goal` lists the latest)")
+        raise cap.RegistryError(f"no goal {word} (" + _say(
+            "`registry goal`", 'update_provider action "goal" alone') + " lists the latest)")
     if len(rows) > 1:
         raise cap.RegistryError(f"{word} fits {len(rows)} goals: give more digits: "
                                 + ", ".join("g" + r["uid"][:12] for r in rows))
@@ -308,8 +331,13 @@ def like_lines(cases: dict | None, *, limits: bool = False) -> list[str]:
 
 # ------------------------------------------------------------------ writes
 
+_ANY_RESULT = ", ".join(RESULTS[:-1]) + " or " + RESULTS[-1]
+
+
 def _ways_to_close(g: dict) -> str:
-    return ("`registry goal " + "|".join(RESULTS) + " \"what happened\"` closes it")
+    return _say("`registry goal " + "|".join(RESULTS) + " \"what happened\"` closes it",
+                f'update_provider action "goal", outcome {_ANY_RESULT}, note "what happened" '
+                "closes it")
 
 
 def _insert(conn, uid, goal, by, by_uid, hosted, now) -> None:
@@ -325,7 +353,8 @@ def open_goal(conn, goal: str, *, by: str, by_uid: str | None = None, uid: str |
     cap.ensure(conn)
     g = cap._one("goal", goal)
     if not g:
-        raise cap.RegistryError("say the goal in one line: `registry goal \"what you want done\"`")
+        raise cap.RegistryError("say the goal in one line: " + _say(
+            "`registry goal open \"what you want done\"`", 'request "what you want done"'))
     uid = _uid(uid) if uid else uuid.uuid4().hex
     with cap._writing(conn):
         now = now or time.time()
@@ -419,7 +448,7 @@ def with_parts(items) -> list[tuple[str, str | None]]:
     for i in items or []:
         name, _, part = str(i).partition("=")
         if not name.strip():
-            raise cap.RegistryError("--with takes NAME or NAME=\"its part\"")
+            raise cap.RegistryError(_say("--with", "with") + " takes NAME or NAME=\"its part\"")
         out.append((name.strip(), part.strip() or None))
     return out
 
@@ -435,9 +464,16 @@ def closed_goal(conn, goal: str, res: str, members, *, by: str, by_uid: str | No
     note, check = cap._one("note", note), cap._one("check", check)
     if not goal:
         raise cap.RegistryError("say the goal in one line")
-    who = [(cap._need(conn, n), cap._one("part", part)) for n, part in members]
+    who = []
+    for n, part in members:
+        pid = cap._pid(conn, n)
+        if pid is None:
+            raise cap.RegistryError(f"no provider named '{cap.clean_name(n)}' (" + _say(
+                "`registry list` shows them)", "find_provider with no need shows them)"))
+        who.append((pid, cap._one("part", part)))
     if not who:
-        raise cap.RegistryError("say who had a part: --with NAME=\"its part\" (repeatable)")
+        raise cap.RegistryError("say who had a part: " + _say(
+            "--with NAME=\"its part\" (repeatable)", 'with ["NAME=its part", ...]'))
     if len({pid for pid, _ in who}) < len(who):
         raise cap.RegistryError("one member is named twice: give each one part")
     uid = _uid(uid) if uid else uuid.uuid4().hex
@@ -521,7 +557,9 @@ def case_lines(conn, g: dict, now: float | None = None, *, short: bool = False) 
     if vs:
         L.append("  " + "; ".join(_says(v, g["closed"], short) for v in vs))
     if left:
-        L.append(f"  and {', '.join(left)} (`registry goal {handle(g['uid'])}`)")
+        h = handle(g["uid"])
+        L.append(f"  and {', '.join(left)} ("
+                 + _say(f"`registry goal {h}`", f'find_provider name "{h}"') + ")")
     return L
 
 
@@ -543,15 +581,24 @@ def goal_lines(conn, own: dict | None, now: float | None = None) -> list[str]:
         L.append("latest goals:")
         L += ["  " + x for g in rest for x in case_lines(conn, g, now)]
         L.append(ACCOUNT)
-    return L or ["no goals yet. `registry goal \"what you want done\"` opens one before you put "
-                 "several members to work on it"]
+    return L or ["no goals yet. " + _say(
+        "`registry goal open \"what you want done\"`",
+        'update_provider action "goal", request "what you want done"')
+        + " opens one before you put several members to work on it"]
 
 
 ACCOUNT = "Each line is its writer's account; FornixDB checked none of it."
 
 
 def opened_lines(g: dict) -> list[str]:
-    return [f"goal kept ({handle(g['uid'])}); you are arranging it.",
+    kept = f"goal kept ({handle(g['uid'])}); you are arranging it."
+    if _MCP.get():
+        return [kept,
+                '  add a member: update_provider action "record", name, outcome, request '
+                '"its part" (once it is done)',
+                f'  close it: {_ways_to_close(g).removesuffix(" closes it")}, '
+                'check "how you know"']
+    return [kept + " This wrote a record; it searched nothing.",
             "  add a member: `registry start NAME \"its part\"`, or once it is done "
             "`registry record NAME --outcome done \"its part\"`",
             "  close it: `registry goal " + "|".join(RESULTS) + " \"what happened\" --check "
@@ -560,16 +607,19 @@ def opened_lines(g: dict) -> list[str]:
 
 def change_for(conn, own: dict | None, *, text: str | None = None, res: str | None = None,
                which: str | None = None, members=None, note: str | None = None,
-               check: str | None = None) -> dict:
+               check: str | None = None, opening: bool = False) -> dict:
     """The one change a `goal` request asks for, from the command line or MCP:
     open one, close the caller's own, a verdict on `which`, or (with members)
-    one already finished."""
+    one already finished. `opening`: `goal open` was said, so `text` is the
+    goal whatever it begins with."""
     text, res = (text or "").strip() or None, (res or "").strip().lower() or None
     if members and (which or not res):
-        raise cap.RegistryError("--with records a finished goal: say how it went and the goal, "
-                                "`registry goal done \"GOAL\" --with NAME=\"its part\"`")
+        raise cap.RegistryError(_say("--with", "with")
+                                + " records a finished goal: say how it went and the goal, "
+                                + _say("`registry goal done \"GOAL\" --with NAME=\"its part\"`",
+                                       'outcome done, request "GOAL"'))
     first = (text or "").split(" ")[0]
-    if not (which or res) and is_handle(first) and _names_one(conn, first):
+    if not (which or res or opening) and is_handle(first) and _names_one(conn, first):
         which, text = first, None           # a verdict with its result left out
     if which:
         if not res:
@@ -581,13 +631,13 @@ def change_for(conn, own: dict | None, *, text: str | None = None, res: str | No
                 "with": with_parts(members)}
     if not res:
         if check or note:
-            raise cap.RegistryError("a note and --check go with how the goal went, once it is "
+            raise cap.RegistryError(f"a note and {_say('--check', 'check')} go with how the goal went, once it is "
                                     "known: opening one takes only the goal")
         return {"op": "goal", "goal": text}
     if not own:
-        raise cap.RegistryError("you have no open goal. To record one after the fact: "
-                                f"`registry goal {res} \"GOAL\" --with NAME=\"its part\" "
-                                "--check \"how you know\"`")
+        raise cap.RegistryError("you have no open goal. To record one after the fact: " + _say(
+            f"`registry goal {res} \"GOAL\" --with NAME=\"its part\" --check \"how you know\"`",
+            f'outcome {res}, request "GOAL", with ["NAME=its part"], check "how you know"'))
     return {"op": "verdict", "uid": own["uid"], "result": res, "note": note or text,
             "check": check}
 
@@ -605,10 +655,52 @@ def said_lines(conn, g: dict, *, by: str, by_uid: str | None, here: str | None) 
     """After a verdict: the goal as everyone sees it now, and what the caller
     still holds. A close releases nothing."""
     L = case_lines(conn, g)
+    other = current(conn, by=by, by_uid=by_uid, here=here)
+    if other and other["uid"] != g["uid"]:
+        L.append(f"your goal {handle(other['uid'])} \"{cap._line(other['goal'], NOTE_GOAL)}\" is "
+                 f"still open: {_ways_to_close(other)}")
     held = [u["name"] for u in using(conn, g["uid"]) if _is(u, by, by_uid, here)]
     if held:
-        L.append("you still use " + ", ".join(held) + ": `registry release NAME --outcome ...`")
+        L.append("you still use " + ", ".join(held) + ": " + _say(
+            "`registry release NAME --outcome ...`",
+            'update_provider action "release", name, outcome'))
     return L
+
+
+NOTE_AGAIN = 24 * 3600          # the note without a goal: once a session in this long
+NOTE_GOAL = 60                  # characters of an open goal its note repeats
+
+
+def note_for(conn, member: dict, cmd: str, said: dict, *, by: str, by_uid: str | None = None,
+             here: str | None = None, now: float | None = None) -> str | None:
+    """What a host says to an agent that has just messaged an admitted member:
+    how to keep a record of it, once. None when there is nothing to say. `said`
+    is what this session was told before, changed in place: {"a": when,
+    "b": {goal uid: [member uids]}}. `cmd` runs FornixDB on this host. It
+    records nothing: a message is not yet a part in anything."""
+    now, name = now or time.time(), member["name"]
+    g = current(conn, by=by, by_uid=by_uid, here=here, now=now)
+    if g is None:
+        if now - (said.get("a") or 0) < NOTE_AGAIN:
+            return None
+        said["a"] = now
+        return (f"[FornixDB note: nothing was recorded, and this is not a search result.] {name} "
+                "is a member of this system's registry. If you asked it to do part of a job for "
+                "you, then before your final answer write down how it went, in one command: "
+                f"`{cmd} registry goal done \"THE JOB IN ONE LINE\" --with {name}=\"what it did\" "
+                "--check \"how you know\"` (partly or failed in place of done if so; one --with "
+                "for each member you used). It only writes a record for the next agent. For a "
+                "reply or a passing question, do nothing.")
+    told = said.setdefault("b", {}).setdefault(g["uid"], [])
+    if member["uid"] in told or any(p["uid"] == member["uid"] for p in parts(conn, g["uid"])) \
+            or any(u["name"] == name for u in using(conn, g["uid"])):
+        return None
+    told.append(member["uid"])
+    return (f"[FornixDB note: nothing was recorded.] {name} has no part yet in your open goal "
+            f"{handle(g['uid'])} \"{cap._line(g['goal'], NOTE_GOAL)}\". If this message is part of "
+            f"that goal, then once {name} has answered: `{cmd} registry record {name} --outcome "
+            "done \"what it did\"` (partly, declined or failed in place of done if so). "
+            "Otherwise do nothing.")
 
 
 def filed_line(g: dict | None) -> str:
@@ -632,7 +724,8 @@ def working_lines(conn, now: float | None = None, most: int = 5) -> list[str]:
                  + (" with " + ", ".join(names) if names else "")
                  + f" (since {cap._when(g['began'], now)})")
     if len(gs) > most:
-        L.append(f"  and {len(gs) - most} more (`registry goal`)")
+        L.append(f"  and {len(gs) - most} more ("
+                 + _say("`registry goal`", 'update_provider action "goal"') + ")")
     return L
 
 

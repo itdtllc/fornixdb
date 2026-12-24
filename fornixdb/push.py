@@ -103,12 +103,14 @@ def snapshot(conn: sqlite3.Connection, dest_dir: Path) -> Path:
     The store is given a stable identity first (in the real store, not just
     the copy) so the server recognizes this store on every later push."""
     from .merge import store_uuid
+    from .tiers import fold_cold
     store_uuid(conn)
     fd, name = tempfile.mkstemp(prefix="fornixdb-push-", suffix=".db", dir=dest_dir)
     os.close(fd)
     out = sqlite3.connect(name)
     try:
         conn.backup(out)
+        fold_cold(out, conn.execute("PRAGMA database_list").fetchone()[2])
         out.execute("PRAGMA journal_mode = DELETE")    # one self-contained file
     finally:
         out.close()

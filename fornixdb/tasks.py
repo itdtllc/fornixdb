@@ -108,6 +108,11 @@ class Unreachable(RuntimeError):
     """The server can't take it now: keep the change and try again later."""
 
 
+class Blocked(Unreachable):
+    """The server answers, but takes no change from this computer for now
+    (a login that may only read, a frozen store): what waits goes on waiting."""
+
+
 # ------------------------------------------------------------------ tables
 
 def _has(conn: sqlite3.Connection, table: str) -> bool:
@@ -449,8 +454,11 @@ def flush(conn, cfg: dict, *, timeout: float = 15, only: str | None = None,
     """Send what waits, oldest first. Raises Unreachable at the first failure
     (the rest stays, in order) and TaskError when the server refuses the change
     `only`; any other refused change is kept with its reason until it is shown.
+    A no that is not about the change itself (`Blocked`) keeps everything waiting.
     After `within` seconds no further change is started: the rest goes next time."""
+    from .remote import passing_refusal
     mine: dict = {}
+    held: dict = {}                      # adopted tasks the server would not add
     began = time.monotonic()
     if not _has(conn, "task_outbox"):
         return mine
@@ -460,9 +468,20 @@ def flush(conn, cfg: dict, *, timeout: float = 15, only: str | None = None,
             break
         body = {**json.loads(r["body"]), "op_id": r["op_id"],
                 "age": max(0.0, time.time() - r["at"])}
+        adopted, name = body.pop("adopted", None), body["change"].get("task")
+        if name in held:
+            if r["op_id"] == only:
+                raise Blocked(f"the server has not taken the task itself: {held[name]}")
+            continue
         try:
             out = _post(cfg, body, timeout)
         except TaskError as e:
+            if r["op_id"] != only:
+                if passing_refusal(str(e)):
+                    raise Blocked(str(e)) from e
+                if adopted:              # its only copy is here: never dropped
+                    held[name] = str(e)
+                    continue
             with conn:
                 if r["op_id"] == only:
                     conn.execute("DELETE FROM task_outbox WHERE id = ?", (r["id"],))
@@ -481,18 +500,21 @@ def flush(conn, cfg: dict, *, timeout: float = 15, only: str | None = None,
 
 def _adopt(conn) -> None:
     """A store that kept its own tasks and now syncs: hand them to the server.
-    In one transaction, so they are in exactly one of the two places."""
+    In one transaction, so they are in exactly one of the two places. The task as
+    it was goes with its first change (`adopted`), and is listed from there until
+    the server has it."""
     if not _has(conn, "task") or not conn.execute("SELECT 1 FROM task LIMIT 1").fetchone():
         return
     _ensure(conn, _CLIENT_SCHEMA)
     with _writing(conn):
-        def put(c, at):
+        def put(c, at, **more):
             conn.execute("INSERT INTO task_outbox(op_id, body, at) VALUES (?, ?, ?)",
-                         (uuid.uuid4().hex, json.dumps({"change": c, "session": None}), at))
+                         (uuid.uuid4().hex,
+                          json.dumps({"change": c, "session": None, **more}), at))
         for r in conn.execute("SELECT * FROM task ORDER BY id").fetchall():
             t = _as_dict(conn, r)
             put({"op": "add", "task": t["name"], "title": t["title"], "project": t["project"],
-                 "steps": [s["text"] for s in t["steps"]]}, r["created_at"])
+                 "steps": [s["text"] for s in t["steps"]]}, r["created_at"], adopted=t)
             for s in t["steps"]:
                 if s["done"]:
                     put({"op": "done", "task": t["name"], "step": s["text"],
@@ -520,14 +542,17 @@ def view(store, *, finished: bool = False, task: str | None = None, here: bool =
     _ensure(conn, _CLIENT_SCHEMA)
     _adopt(conn)
     m = conn.execute("SELECT * FROM task_mirror").fetchone()
-    now, problem, got = time.time(), None, None
+    now, problem, got, blocked = time.time(), None, None, None
     if hook and m and m["problem"] and 0 <= now - m["tried"] < BACKOFF:
         problem = m["problem"]
     elif hook and m and not m["problem"] and 0 <= now - m["at"] < FRESH:
         got = json.loads(m["body"])
     else:
         try:
-            flush(conn, cfg, timeout=timeout, within=timeout if hook else None)
+            try:
+                flush(conn, cfg, timeout=timeout, within=timeout if hook else None)
+            except Blocked as e:         # it takes no change, but it can still be read
+                blocked = str(e)
             got = _post(cfg, {"list": True, "since": 0, "finished": finished, "task": task},
                         timeout)
             if not finished and not task:
@@ -550,9 +575,16 @@ def view(store, *, finished: bool = False, task: str | None = None, here: bool =
         if task and got.get("tasks"):
             got["tasks"] = [t for t in got["tasks"] if t["name"] == task]
     box = conn.execute("SELECT * FROM task_outbox ORDER BY id").fetchall()
-    return {"seq": int(got.get("seq") or 0), "tasks": got.get("tasks") or [],
+    rows = got.get("tasks") or []
+    have = {t["name"] for t in rows}
+    for r in box:                        # moved out of this store, not yet at the server
+        t = json.loads(r["body"]).get("adopted")
+        if t and t["name"] not in have and (t["name"] == task if task else
+                                            t["open"] or finished):
+            rows = rows + [t]
+    return {"seq": int(got.get("seq") or 0), "tasks": rows,
             "events": got.get("events") or [], "more": bool(got.get("more")), "stale": stale,
-            "waiting": [json.loads(r["body"])["change"] for r in box if not r["error"]],
+            "blocked": blocked, "waiting": [json.loads(r["body"])["change"] for r in box if not r["error"]],
             "refused": [{"id": r["id"], "change": json.loads(r["body"])["change"],
                          "why": r["error"]} for r in box if r["error"]]}
 
@@ -632,6 +664,9 @@ def problems(v: dict) -> list[str]:
                     + time.strftime("%Y-%m-%d %H:%M", time.localtime(at)) if at else
                     "The shared task list could not be read")
                    + f" ({v['stale']['why']}).")
+    if v.get("blocked") and v["waiting"]:
+        out.append(f"The server takes no changes from this computer now ({v['blocked']}): "
+                   "they wait here until it does.")
     for c in v["waiting"]:
         out.append(f"Waiting to be sent from this computer: {_said(c)}")
     for r in v["refused"]:
@@ -705,7 +740,8 @@ def session_block(store, session: str | None, project: str | None,
         out += [p for p in problems({**v, "stale": None, "waiting": []}) if p not in out]
         shown_refusals(conn, v["refused"])
     now = time.time()
-    if seen is None or seen["seq"] != v["seq"]:
+    # An out-of-date list says nothing about what changed, so the bookmark waits.
+    if seen is None or (seen["seq"] != v["seq"] and not v["stale"]):
         with conn:
             conn.execute("INSERT INTO task_seen(session, seq, at) VALUES (?, ?, ?) "
                          "ON CONFLICT(session) DO UPDATE SET seq = excluded.seq, "

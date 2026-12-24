@@ -27,9 +27,12 @@ laptop on a plane still remembers.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import re
 import ssl
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -63,6 +66,14 @@ def _owner_only_write(path: Path, text: str) -> None:
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
     _restrict_to_owner_path(path)
+
+
+def passing_refusal(why: str) -> bool:
+    """A no that is about the login or the store, not about the change: a missing
+    scope, the wrong kind of token, a frozen store. The owner can put that right,
+    and then the same change is taken, so one that waits must go on waiting."""
+    return re.search(r"needs memory\.write|insufficient_scope|assistant's token|"
+                     r"store is frozen", why or "") is not None
 
 
 class RemoteClient:
@@ -115,40 +126,89 @@ class RemoteClient:
         box = outbox_path()
         if not box.exists():
             return 0, 0
-        lines = [ln for ln in box.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        keep, sent = [], 0
-        for i, ln in enumerate(lines):
+        lines = _outbox_lines(box)
+        done = []
+        for ln in lines:
             try:
                 cap = json.loads(ln)
             except ValueError:
                 continue                      # a torn line: nothing to save
             try:
                 self.hook("/hook/session", cap, timeout=15)
-                sent += 1
+                done.append(ln)
             except RemoteError:
-                keep = lines[i:]              # stop at the first failure, keep order
+                break                         # stop at the first failure, keep order
+        # Sending can take a while, and another session may have added its
+        # capture meanwhile: read again, and take out only what was sent.
+        with _outbox_lock(box):
+            keep = _outbox_lines(box)
+            for ln in done:
+                if ln in keep:
+                    keep.remove(ln)
+            keep = [ln for ln in keep if _whole(ln)]
+            if keep:
+                _owner_only_write(box, "\n".join(keep) + "\n")
+            else:
+                box.unlink(missing_ok=True)
+        return len(done), len(keep)
+
+
+def _whole(line: str) -> bool:
+    try:
+        json.loads(line)
+        return True
+    except ValueError:
+        return False
+
+
+def _outbox_lines(box: Path) -> list[str]:
+    try:
+        # not splitlines(): it also breaks at characters a capture may hold
+        return [ln for ln in box.read_text(encoding="utf-8").split("\n") if ln.strip()]
+    except FileNotFoundError:
+        return []
+
+
+@contextlib.contextmanager
+def _outbox_lock(box: Path, wait: float = 5.0, stale: float = 30.0):
+    """One session at a time reads and rewrites the outbox (never held while
+    sending). A lock nobody lets go of is passed over after `wait`: a capture
+    kept without it beats one not kept."""
+    lock, mine, end = box.with_name(box.name + ".lock"), False, time.monotonic() + wait
+    box.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    while not mine:
+        try:
+            os.close(os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            mine = True
+        except OSError:                       # held (Windows: or just being deleted)
+            try:
+                if time.time() - lock.stat().st_mtime > stale:
+                    lock.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() >= end:
                 break
-        if keep:
-            _owner_only_write(box, "\n".join(keep) + "\n")
-        else:
-            box.unlink(missing_ok=True)
-        return sent, len(keep)
+            time.sleep(0.02)
+    try:
+        yield
+    finally:
+        if mine:
+            try:
+                lock.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def spool(cap: dict) -> None:
     box = outbox_path()
-    lines = []
-    if box.exists():
-        lines = [ln for ln in box.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    lines.append(json.dumps(cap, ensure_ascii=False))
-    _owner_only_write(box, "\n".join(lines[-OUTBOX_MAX:]) + "\n")
+    with _outbox_lock(box):
+        lines = [*_outbox_lines(box), json.dumps(cap, ensure_ascii=False)]
+        _owner_only_write(box, "\n".join(lines[-OUTBOX_MAX:]) + "\n")
 
 
 def outbox_count() -> int:
-    box = outbox_path()
-    if not box.exists():
-        return 0
-    return sum(1 for ln in box.read_text(encoding="utf-8").splitlines() if ln.strip())
+    return len(_outbox_lines(outbox_path()))
 
 
 def load_config() -> dict | None:

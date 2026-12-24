@@ -1,7 +1,8 @@
 """Online backups of a store and its companions (shared tier, server credentials).
 
 Uses SQLite's backup API, so it is safe while a server or hooks are writing:
-the copy is a consistent snapshot, never a torn file. Each copy is checked with
+the copy is a consistent snapshot, never a torn file, and it holds archived
+detail too (a store keeps old detail in files beside it). Each copy is checked with
 `PRAGMA integrity_check` before it replaces anything, written owner-only, and
 older copies of the same file beyond `keep` are removed.
 
@@ -30,8 +31,12 @@ def _ro_uri(path: Path) -> str:
     return path.resolve().as_uri() + "?mode=ro"
 
 
-def _copy(src: Path, dest: Path) -> None:
+def _copy(src: Path, dest: Path) -> int:
+    """Copy one database. Detail that a store keeps in archive files beside it
+    is folded into the copy, so one file restores everything. Returns how many
+    memories' archive file was missing."""
     from .db import _restrict_to_owner_path
+    from .tiers import fold_cold
     tmp = dest.with_name(dest.name + ".part")
     if tmp.exists():
         tmp.unlink()
@@ -40,6 +45,7 @@ def _copy(src: Path, dest: Path) -> None:
         d = sqlite3.connect(str(tmp))
         try:
             s.backup(d)
+            missing = fold_cold(d, src)
             ok = d.execute("PRAGMA integrity_check").fetchone()[0]
             if ok != "ok":
                 raise RuntimeError(f"backup of {src.name} failed its integrity check: {ok}")
@@ -50,6 +56,7 @@ def _copy(src: Path, dest: Path) -> None:
         s.close()
     _restrict_to_owner_path(tmp)
     os.replace(tmp, dest)
+    return missing
 
 
 def _prune(dest_dir: Path, stem: str, keep: int) -> list[Path]:
@@ -65,14 +72,15 @@ def _prune(dest_dir: Path, stem: str, keep: int) -> list[Path]:
 def backup(sources: list[Path], dest_dir: Path, *, keep: int = 14,
            now: datetime | None = None) -> dict:
     """Copy each existing source into dest_dir as <stem>-<stamp>.db.
-    Returns {"written": [paths], "pruned": [paths], "skipped": [paths]}."""
+    Returns {"written": [paths], "pruned": [paths], "skipped": [paths],
+    "missing": {path: memories whose archived detail could not be found}}."""
     from .db import _restrict_to_owner_path
     dest_dir = Path(dest_dir).expanduser()
     if not dest_dir.exists():
         dest_dir.mkdir(parents=True, mode=0o700)
         _restrict_to_owner_path(dest_dir, is_dir=True)
     stamp = (now or datetime.now()).strftime(_STAMP)
-    out = {"written": [], "pruned": [], "skipped": []}
+    out = {"written": [], "pruned": [], "skipped": [], "missing": {}}
     seen: set[str] = set()
     for src in sources:
         src = Path(src).expanduser()
@@ -84,7 +92,8 @@ def backup(sources: list[Path], dest_dir: Path, *, keep: int = 14,
             stem = f"{src.parent.name}-{stem}"
         seen.add(stem)
         dest = dest_dir / f"{stem}-{stamp}.db"
-        _copy(src, dest)
+        if missing := _copy(src, dest):
+            out["missing"][dest] = missing
         out["written"].append(dest)
         out["pruned"].extend(_prune(dest_dir, stem, keep))
     return out

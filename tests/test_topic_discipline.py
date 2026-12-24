@@ -298,19 +298,19 @@ class TestMcpCanWriteTopics(unittest.TestCase):
     def test_remember_stores_topics(self):
         srv = self._server()
         srv.remember("a title", "some content", topics=["alpha", "bravo"])
-        mid = srv._session_writes[-1]
+        mid = srv._session_writes[-1][0]
         self.assertEqual(set(srv.store.topics_for([mid])[mid]), {"alpha", "bravo"})
 
     def test_remember_without_topics_still_works(self):
         srv = self._server()
         srv.remember("a title", "some content")
-        mid = srv._session_writes[-1]
+        mid = srv._session_writes[-1][0]
         self.assertEqual(srv.store.topics_for([mid]), {})
 
     def test_blank_topics_are_ignored(self):
         srv = self._server()
         srv.remember("a title", "some content", topics=["  ", "alpha"])
-        mid = srv._session_writes[-1]
+        mid = srv._session_writes[-1][0]
         self.assertEqual(srv.store.topics_for([mid])[mid], ["alpha"])
 
     def test_the_tool_schema_advertises_topics(self):

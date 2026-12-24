@@ -14,7 +14,7 @@ import threading
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 14  # v2: FTS gains name; chunked embeddings. v3: last_reinforced.
+SCHEMA_VERSION = 15  # v2: FTS gains name; chunked embeddings. v3: last_reinforced.
                     # v13: proactive_suppressed_at + justifying stats — a memory
                     #     chronically pushed (>=N) but never referenced is excluded
                     #     from the L3/L4/L5 PUSH channels (never from explicit
@@ -46,6 +46,8 @@ SCHEMA_VERSION = 14  # v2: FTS gains name; chunked embeddings. v3: last_reinforc
                     # v14: redeemed_pushes — a redemption resets the suppression
                     #     clock, so the next scan cannot re-suppress a memory on
                     #     the same stale evidence the redemption overruled
+                    # v15: prospective.delivered_to — the sessions an urgent
+                    #     reminder was shown in; only their prompts close it
 
 DEFAULT_DB_ENV = "FORNIXDB_DB"
 
@@ -56,7 +58,7 @@ DEFAULT_DB_ENV = "FORNIXDB_DB"
 # treated as durable configuration and is never collected.
 SESSION_SCOPED_META_PREFIXES = (
     "active_project_session_", "cadence_turn_", "cadence_episode_",
-    "proactive_injected_", "writeback_hint_shown_",
+    "proactive_injected_", "writeback_hint_shown_", "goal_note_",
 )
 
 # FornixDB-branded so a default store is never mistaken for a host AI's memory
@@ -260,7 +262,8 @@ CREATE TABLE IF NOT EXISTS prospective (
     delivered_at  TEXT,
     urgent        INTEGER NOT NULL DEFAULT 0,
     deliveries    INTEGER NOT NULL DEFAULT 0,
-    last_delivery TEXT
+    last_delivery TEXT,
+    delivered_to  TEXT          -- v15: ' id id ', NULL = a host that names no session
 );
 CREATE INDEX IF NOT EXISTS idx_prospective_due ON prospective(due);
 
@@ -290,6 +293,16 @@ CREATE TABLE IF NOT EXISTS merge_origin (
     source_row   INTEGER NOT NULL,
     memory_id    INTEGER NOT NULL REFERENCES memory(id) ON DELETE CASCADE,
     merged       TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (source_store, source_row)
+);
+
+-- Pairs of merge_origin made because both stores already held the same text:
+-- when the source row was recorded, which is what still tells it from a later
+-- row with its number once either side's wording has been edited.
+CREATE TABLE IF NOT EXISTS merge_same (
+    source_store TEXT NOT NULL,
+    source_row   INTEGER NOT NULL,
+    recorded     TEXT NOT NULL,
     PRIMARY KEY (source_store, source_row)
 );
 
@@ -368,6 +381,8 @@ def _migrate(conn: sqlite3.Connection) -> bool:
         conn.execute("ALTER TABLE prospective ADD COLUMN urgent INTEGER NOT NULL DEFAULT 0")
         conn.execute("ALTER TABLE prospective ADD COLUMN deliveries INTEGER NOT NULL DEFAULT 0")
         conn.execute("ALTER TABLE prospective ADD COLUMN last_delivery TEXT")
+    if pros_cols and "delivered_to" not in pros_cols:
+        conn.execute("ALTER TABLE prospective ADD COLUMN delivered_to TEXT")
     # v9: memory_link's CHECK bakes the relation list; a pre-'distinct' store
     # needs the table rebuilt in place (SQLite can't ALTER a CHECK). Rows are
     # copied verbatim; the child-table rebuild is safe under foreign_keys=ON.
@@ -725,7 +740,9 @@ def _setup(conn: sqlite3.Connection) -> None:
     so the new object appears on the next connect and the old one is a no-op.
     Prefer that form where it works: a bump makes every store take a write lock
     to discover it has nothing to do."""
-    if _stored_version(conn) != SCHEMA_VERSION:
+    # A store already used by a NEWER FornixDB keeps its number: writing ours
+    # over it made the two versions rewrite it on every connect.
+    if (_stored_version(conn) or 0) < SCHEMA_VERSION:
         conn.execute("BEGIN IMMEDIATE")
         try:
             _migrate(conn)
@@ -745,13 +762,37 @@ def _setup(conn: sqlite3.Connection) -> None:
         # rebuild lost a lock race — the flag stays set for the next opener;
         # roll back so a half-done rebuild doesn't sit on an open transaction
         conn.rollback()
-    if _stored_version(conn) != SCHEMA_VERSION:
+    if (_stored_version(conn) or 0) < SCHEMA_VERSION:
         conn.execute(
             "INSERT INTO meta(key, value) VALUES ('schema_version', ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (str(SCHEMA_VERSION),),
         )
         conn.commit()
+
+
+class _Connection(sqlite3.Connection):
+    """A connection a failed write cannot poison. Python opens a transaction
+    before an INSERT/UPDATE/DELETE; when that very statement fails (store
+    locked too long, a broken constraint) the transaction stayed open, the next
+    write_txn joined it and never committed, and a memory reported as stored
+    was lost. So a statement that opened the transaction and failed takes it
+    back; a transaction somebody else opened is left to its owner."""
+
+    def _guarded(self, run, *args):
+        was_open = self.in_transaction
+        try:
+            return run(*args)
+        except sqlite3.Error:
+            if not was_open and self.in_transaction:
+                self.rollback()
+            raise
+
+    def execute(self, *args):
+        return self._guarded(super().execute, *args)
+
+    def executemany(self, *args):
+        return self._guarded(super().executemany, *args)
 
 
 def connect(db_path: str | os.PathLike | None = None, *,
@@ -768,7 +809,8 @@ def connect(db_path: str | os.PathLike | None = None, *,
         _restrict_to_owner_path(path.parent, is_dir=True)  # Windows ACL too
     creating = path.name != ":memory:" and not path.exists()
     _register_store(path)
-    conn = sqlite3.connect(path, check_same_thread=check_same_thread)
+    conn = sqlite3.connect(path, check_same_thread=check_same_thread,
+                           factory=_Connection)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     # Wait for a lock instead of erroring instantly. WAL lets readers and a

@@ -155,8 +155,11 @@ class TestBudget(unittest.TestCase):
         # on checkpoint and auto-flushes in normal operation) so we assert on the
         # PERSISTENT footprint the cap governs, not a mid-stream WAL+shm snapshot
         self.s.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        self.assertFalse(budget_status(self.s)["over_budget"])   # cap held throughout
-        self.assertLessEqual(footprint_bytes(self.s)["total"], 0.4 * 1e6)
+        # room is made before a write, so the last memory alone may stand over the
+        # cap until the next one; which write that is depends on the table count
+        self.assertLessEqual(footprint_bytes(self.s)["total"], 0.4 * 1e6 + 4 * 4096)
+        enforce(self.s)
+        self.assertFalse(budget_status(self.s)["over_budget"])
         # the high-value memory survived the forgetting; filler did not all fit
         self.assertIsNotNone(self.s.show(needle, reinforce=False))
         self.assertTrue(self.s.recall("owner rule keep this", embedder=False))
@@ -206,6 +209,7 @@ class TestBudget(unittest.TestCase):
 
     def test_enforce_dry_run_changes_nothing(self):
         _fill(self.s, n=120)
+        _vacuum(self.s)
         before = self.s.stats()["memories"]
         fp = footprint_bytes(self.s)["total"]
         set_config(self.s, "disk_budget_mb", f"{(fp / 2) / 1e6:.3f}")
@@ -287,6 +291,7 @@ class TestShrink(unittest.TestCase):
         result = shrink(self.s, 0.001)
         self.assertFalse(result["reached"])
         self.assertGreater(result["after_mb"], 0.001)
+        self.assertEqual(self.s.stats()["memories"], 121)      # so nothing was deleted
 
     def test_frozen_store_refuses(self):
         set_config(self.s, "frozen", "on")

@@ -356,8 +356,8 @@ to the model's context.
   cosine (a bare keyword coincidence below the vector floor) is **not** pushed —
   keyword-only anchors are trusted only in a vectors-off store, where they are
   the sole signal. So most turns add nothing.
-- **The floor learns, per memory (usefulness feedback).** Every *unsolicited*
-  surfacing — a proactive push, a `brief`/`timeline` listing — is recorded as an
+- **The floor learns, per memory (usefulness feedback).** Every proactive
+  push (never a mere listing in `brief`/`timeline`) is recorded as an
   *impression* (`surfaced_count`), kept strictly apart from evidence of use: an
   explicit endorsement (`helpful_count`) or a push that was verifiably cited in
   the host's later reasoning (`referenced_count`). That gap nudges the floor
@@ -675,11 +675,11 @@ on the computer reads it.
 - **An assistant's token or a connector login reads and proposes** — it can't
   admit, report state, set an address, rename, retire or describe a
   capability. Any change it makes to an admitted member, or to a proposal
-  another login made, waits for the owner, start and stop lines included; its
+  another login made, waits for the owner, start, stop and check lines included; its
   own proposal it can change at once. With `introduced_only` on, a connector
   sends its `pass` with `update_provider`. Admission comes from one of the
   owner's computers, asked on its terminal, and admits only the waiting change
-  the owner was shown; `admit --all` never applies a waiting change.
+  the owner was shown, on a member that is still as it was shown; `admit --all` never applies a waiting change.
 - **The hosted copy holds no IP addresses**: an address or start line with one
   is refused, with the reason. A member holding one is not moved up when a
   computer first syncs: that computer keeps its own copy and says which
@@ -742,7 +742,8 @@ on the computer reads it.
 
 ### Several members for one goal
 
-- **Open it** before you start: `fornixdb registry goal "what you want done"`.
+- **Open it** before you start: `fornixdb registry goal open "what you want
+  done"`.
   The answer shows past goals like it. You have one open goal at a time, and
   while it is open every `start`, `release --outcome` and `record` of yours is
   filed under it. Nobody has to remember an id; `registry here` and `registry
@@ -762,6 +763,18 @@ on the computer reads it.
   cases prove nothing. They change nothing in which members are returned or in
   what order, and the limits asked for (`--data` and the others) are not
   applied to them: check a member named there against its own entry.
+- **A note when a member is messaged.** On a host with a hook after its message
+  tool, an agent that messages an admitted member is told, once, the command
+  that records how it went. It is not recall and reads no operating level;
+  `config registry_pointer off` turns it off. Nothing is recorded for the agent.
+  In Claude Code, a settings file that already runs `claude_code_cadence` for
+  every tool needs nothing; otherwise add this (`fornixdb doctor` prints it with
+  your paths):
+
+  ```json
+  {"hooks": {"PostToolUse": [{"matcher": "SendMessage", "hooks": [{"type": "command", "timeout": 5,
+      "command": "/path/.venv/bin/python -m fornixdb.adapters.claude_code_message --db /path/store/fornix.db"}]}]}}
+  ```
 - A goal nobody touched for a day reads "left open". It takes no new parts and
   counts as nothing; whoever opened it can still close it.
 
@@ -772,7 +785,7 @@ record of who started what; it starts, stops and sends nothing itself.
 
 - **Always or on demand.** The owner marks a member `--run always` (it should
   always be up) or `--run on-demand` (up while some agent needs it). On an
-  admitted member a change to this, or to its start or stop line, waits for the
+  admitted member a change to this, or to its start, stop or check line, waits for the
   owner's admission: a keeper carries those lines out unattended.
 - **Need another member running?** `fornixdb registry start NAME "why"`. You
   are listed as using it, and the answer says who will start it. **Done with

@@ -72,46 +72,62 @@ def capture_off(store: MemoryStore) -> str | None:
 
 
 def record_capture(store: MemoryStore, cap: dict, *, writer: str | None = None) -> str:
-    """The half that needs the STORE: write (or refresh) the episodic row."""
+    """The half that needs the STORE: write the episodic row, or its next edition
+    when the same session ended again."""
     off = capture_off(store)
     if off:
         return off
     session_id = cap["session_id"]
-    existing = store.conn.execute(
-        "SELECT id FROM memory WHERE session_id = ? AND source = ?",
-        (session_id, SOURCE)).fetchone()
-    if existing:
-        # the same session ended again (resume): refresh the derived row in
-        # place and drop its stale vector, like set_gist does
-        store._check_writable()
-        store.conn.execute(
-            """UPDATE memory SET gist = ?, detail = ?, event_time = ?,
-                                 event_time_end = ?, recorded_time = ?
-               WHERE id = ?""",
-            (cap["gist"], cap["detail"], cap["started"], cap["ended"], now_iso(),
-             existing["id"]))
-        store.conn.execute("DELETE FROM embedding WHERE memory_id = ?",
-                           (existing["id"],))
-        store.conn.commit()
-        mem_id, verb = existing["id"], "refreshed"
-    else:
-        mem_id = store.store(
-            cap["gist"], cap["detail"], kind="episodic", project=cap["project"],
-            event_time=cap["started"], event_time_end=cap["ended"],
-            session_id=session_id, salience=0.4, source=SOURCE,
-            source_ref=cap["source_ref"], writer=writer)
-        verb = "captured"
+    store._check_writable()
+    rows = [dict(r) for r in store.conn.execute(
+        "SELECT * FROM memory WHERE session_id = ? AND source = ? ORDER BY id DESC",
+        (session_id, SOURCE)) if (r["writer"] or None) == (writer or None)]
+    old = next((r for r in rows if r["superseded_time"] is None), None)
+    last = old or (rows[0] if rows else None)
+    if last and old is None and last["superseded_by"] is None:
+        return f"skipped: #{last['id']}, this session's memory, was forgotten"
+    if last and _same_capture(store, last, cap):
+        return f"unchanged #{last['id']} ({cap['user_turns']} user turns)"
+
+    # The session went on (resume). The longer record is a new edition of the
+    # first one, not an edit of it: an edit would not reach the server the
+    # first edition was sent to, and history would be lost.
+    def follows(conn, mem_id):
+        conn.execute("UPDATE memory SET superseded_by = ?, superseded_time = ? "
+                     "WHERE id = ?", (mem_id, now_iso(), old["id"]))
+        conn.execute("INSERT OR IGNORE INTO memory_link(memory_id, related_id, relation) "
+                     "VALUES (?, ?, 'supersedes')", (mem_id, old["id"]))
+        conn.execute("UPDATE memory SET helpful_count = ?, last_helpful = ?, "
+                     "referenced_count = ?, last_referenced = ?, "
+                     "salience = MAX(salience, ?) WHERE id = ?",
+                     (old["helpful_count"], old["last_helpful"], old["referenced_count"],
+                      old["last_referenced"], old["salience"], mem_id))
+
+    # "distilled" says a gist was rewritten by a dream pass; this one is new
+    topics = [t for t in (store.topics_for([old["id"]]).get(old["id"], []) if old else ())
+              if t != "distilled"]
+    mem_id = store.store(
+        cap["gist"], cap["detail"], kind="episodic", project=cap["project"],
+        event_time=cap["started"], event_time_end=cap["ended"], topics=topics,
+        session_id=session_id, salience=0.4, source=SOURCE,
+        source_ref=cap["source_ref"], writer=writer, _in_txn=follows if old else None)
     store.record_session(session_id, project=cap["project"], started=cap["started"],
                          ended=cap["ended"], source="claude-code",
                          source_ref=cap["source_ref"])
-    try:  # vectors are an upgrade, never a requirement — and never a failure
-        from ..vectors import embed_memory, get_default_embedder
-        emb = get_default_embedder()
-        if emb is not None:
-            embed_memory(store, emb, mem_id)
-    except Exception:
-        pass
-    return f"{verb} #{mem_id} ({cap['user_turns']} user turns)"
+    return (f"{'refreshed' if old else 'captured'} #{mem_id} "
+            f"({cap['user_turns']} user turns)")
+
+
+def _same_capture(store: MemoryStore, row: dict, cap: dict) -> bool:
+    """Does `row` already hold this capture? The gist is left out: a dream pass
+    may have rewritten it since."""
+    from ..core import split_gist
+    detail = row["detail"]
+    if detail is None and row["retention_tier"] != "hot":
+        from ..tiers import load_detail
+        detail = load_detail(store, row)
+    return (row["event_time_end"] == cap["ended"]
+            and (detail or "") == (split_gist(cap["gist"], cap["detail"])[1] or ""))
 
 
 def capture_session(store: MemoryStore, transcript_path: str | Path,
@@ -146,6 +162,8 @@ def main(argv=None) -> int:
     if not transcript:
         try:
             payload = json.loads(sys.stdin.read() or "{}")
+            if not isinstance(payload, dict):
+                payload = {}
             transcript = payload.get("transcript_path")
             session_id = payload.get("session_id")
         except json.JSONDecodeError:

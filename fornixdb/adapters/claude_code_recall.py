@@ -144,6 +144,8 @@ def main(argv=None) -> int:
     if prompt is None:
         try:
             payload = json.loads(sys.stdin.read() or "{}")
+            if not isinstance(payload, dict):
+                payload = {}
             prompt = payload.get("prompt") or ""
             session_id = payload.get("session_id")
             cwd = payload.get("cwd")
@@ -169,6 +171,9 @@ def main(argv=None) -> int:
         else:
             with MemoryStore(db_path=args.db) as store:
                 block = recall_block(store, prompt, session_id, project, said=said)
+                if block:       # out first: a reminder in it is already marked as said
+                    print(block, flush=True)
+                    block = None
                 # capability registry: this session is running here (a no-op
                 # when this computer has no registry; never raises)
                 from .claude_code_sessions import on_prompt

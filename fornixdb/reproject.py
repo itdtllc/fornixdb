@@ -27,6 +27,7 @@ import json
 import math
 
 from . import context
+from .core import one_line
 from .multistore import get_config, set_config
 
 UNDO_KEY = "reproject_undo"
@@ -303,13 +304,13 @@ def format_report(result: dict, *, applied: dict | None = None) -> str:
         out.append(f"--- confident re-projections ({len(props)}) ---")
         for p in sorted(props, key=lambda x: -x["margin"]):
             out.append(f"  #{p['id']:>4}  {str(p['current']):>20} -> {p['proposed']:<16} "
-                       f"(margin {p['margin']})  {p['gist']}")
+                       f"(margin {p['margin']})  {one_line(p['gist'])}")
     if result["ambiguous"]:
         out.append(f"--- ambiguous, left as-is ({len(result['ambiguous'])}) "
                    f"(lower --min-margin to include) ---")
         for p in sorted(result["ambiguous"], key=lambda x: -x["margin"])[:20]:
             out.append(f"  #{p['id']:>4}  {str(p['current']):>20} ?> {p['proposed']:<16} "
-                       f"(margin {p['margin']})  {p['gist']}")
+                       f"(margin {p['margin']})  {one_line(p['gist'])}")
     if applied is not None:
         out.append(f"APPLIED {applied['applied']} (undo with `reproject --undo`; "
                    f"{applied['undo_size']} change(s) recorded).")

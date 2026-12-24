@@ -16,10 +16,12 @@ import math
 import re
 import sqlite3
 import threading
+import unicodedata
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from . import clock
 from .db import KIND_ALIASES, KINDS, RELATIONS, connect
 
 SALIENCE_WEIGHT = 1.0     # how much a salient memory outranks an equally-relevant one
@@ -113,11 +115,9 @@ def _canonical_project(store, project):
 # blew the advisory limit, 212 of 235 from an agent calling
 # `store --gist "<wall of text>"` with no --detail at all.
 #
-# Deliberately NOT the same number as consolidate.GIST_MAX_CHARS (200): that one
-# is an advisory dream complaint ("a gist this long is a summary that failed"),
-# and splitting every row down to it would cut into the best-measured band.
-# Kept as a separate constant rather than shared because core cannot import
-# consolidate (cycle) and the two answer different questions.
+# The dream pass complains about a gist at this same length (consolidate imports
+# the number). It used to complain at 200, so gists in the best-measured band,
+# accepted at the write, came back every pass as faults to repair.
 GIST_MAX_CHARS = 400
 # A project writing this many episodic rows a week is an automated consumer, not
 # sessions: the brief lists it as a count only (see MemoryStore.brief).
@@ -125,6 +125,17 @@ BRIEF_BULK_PER_WEEK = 50
 GIST_MIN_HEAD = 120       # never leave a stub gist: a split this early is worse
                           # than a slightly long one, so fall back instead
 _GIST_BOUNDARIES = ("\n\n", ". ", "! ", "? ", ".\n", "!\n", "?\n")
+
+
+_LINE_BREAKS = re.compile(r"\s*[\x00-\x08\x0a-\x1f\x7f\x85\u2028\u2029]+\s*")
+
+
+def one_line(text: str | None, limit: int | None = None) -> str:
+    """Stored text as it goes into a listing: one line, whatever it holds. A
+    line break in a gist would otherwise print as a row of its own, without
+    the marks that say who wrote it."""
+    out = _LINE_BREAKS.sub(" ", str(text or ""))
+    return out if limit is None else out[:limit]
 
 
 def split_gist(gist: str, detail: str | None = None,
@@ -272,14 +283,24 @@ go goes going come comes came know knows knew think thinks want wants need needs
 """.split())
 
 
+_WORD = re.compile(r"[^\W_]+")    # letters and digits of any script
+
+
+def _fold(text: str | None) -> str:
+    """Lowercase, with accents joined to their letters: "a" + a separate accent
+    mark would otherwise split a word that the keyword index keeps whole."""
+    return unicodedata.normalize("NFC", text or "").lower()
+
+
 def _content_terms(text: str) -> list[str]:
     """Topic-bearing words of `text`, lowercased and de-duplicated in order.
     Two-character and shorter tokens go with the stopwords: they are overwhelmingly
     function words or fragments, and keeping them would let 'do'/'go'-style noise
-    count as agreement."""
+    count as agreement. In other scripts two characters are often a whole word,
+    so there only single characters go."""
     seen = {}
-    for w in re.findall(r"[a-z0-9]+", (text or "").lower()):
-        if len(w) > 2 and w not in _STOPWORDS:
+    for w in _WORD.findall(_fold(text)):
+        if len(w) > (2 if w.isascii() else 1) and w not in _STOPWORDS:
             seen[w] = None
     return list(seen)
 
@@ -327,7 +348,7 @@ def shared_term_count(query: str, row: dict) -> int:
         return len(gist_hits)
     # Only occurrences of the query's own words can ever contribute, so walk
     # those rather than re-tokenizing overlapping windows of the whole detail.
-    hits = [(m.start(), m.group()) for m in re.finditer(r"[a-z0-9]+", detail.lower())
+    hits = [(m.start(), m.group()) for m in _WORD.finditer(_fold(detail))
             if m.group() in wanted]
     best = len(gist_hits)
     for i, (start, _) in enumerate(hits):
@@ -425,6 +446,16 @@ DECAY_FLOOR = {"episodic": 0.05, "semantic": 0.15, "reference": 0.15,
 AUTO_CAPTURE_SOURCES = frozenset({"claude-code-transcript"})
 
 
+# A session that was resumed is captured again, and the longer record replaces
+# the shorter one. That is one session, so listings by time show it once;
+# `lineage` still has the earlier record.
+_NOT_AN_EARLIER_CAPTURE = (
+    "NOT (m.superseded_by IS NOT NULL AND m.session_id IS NOT NULL AND "
+    "m.source = 'claude-code-transcript' AND EXISTS (SELECT 1 FROM memory n "
+    "WHERE n.id = m.superseded_by AND n.session_id = m.session_id "
+    "AND n.source = m.source))")
+
+
 class FrozenStoreError(RuntimeError):
     """The store does not accept content changes (Design §13.2): either the
     standalone `frozen` setting (vendor-shipped read-only store) or, via the
@@ -437,16 +468,48 @@ class DiskBudgetExceededError(FrozenStoreError):
 
 
 def now_iso() -> str:
-    return datetime.now().replace(microsecond=0).isoformat()
+    return clock.now().replace(microsecond=0).isoformat()
 
 
 def _fts_query(text: str, mode: str = "AND") -> str:
-    """Sanitize free text into an FTS5 query (quoted tokens, AND/OR joined)."""
-    tokens = re.findall(r"[A-Za-z0-9_]+", text)
+    """Sanitize free text into an FTS5 query (quoted tokens, AND/OR joined).
+    Words of any script: the index holds them, so the query must not drop them.
+    (A script written without spaces is indexed as one word per run, so there
+    only a whole run matches.)"""
+    tokens = re.findall(r"\w+", unicodedata.normalize("NFC", text))
     if not tokens:
         return '""'
     joiner = " " if mode == "AND" else " OR "
     return joiner.join(f'"{tok}"' for tok in tokens)
+
+
+def _drop_filler(query: str) -> str:
+    """`query` without its function words, unless nothing else is left. On a
+    large store a few giant rows contain every "how", "do" and "the", and they
+    crowded out the rows that hold the words the question is about."""
+    words = re.findall(r"\w+", unicodedata.normalize("NFC", query))
+    return " ".join([w for w in words if w.lower() not in _STOPWORDS] or words)
+
+
+def _event_iso(value: str | None, what: str = "event_time") -> str | None:
+    """The one form a time is stored in: local wall-clock ISO, no zone. Times
+    are compared as text, so any other form fell outside every timeline."""
+    if not value:
+        return None
+    from .timeparse import parse_iso
+    try:
+        return parse_iso(value).isoformat()
+    except (ValueError, TypeError, AttributeError):
+        raise ValueError(f"{what} must be an ISO date or time, such as "
+                         f"2026-06-05T14:30:00 (got {value!r})") from None
+
+
+def _as_id(ref) -> int | None:
+    """`ref` as a memory id, or None when it can only be a name."""
+    if isinstance(ref, str) and not (ref.isascii() and ref.isdigit()):
+        return None
+    n = int(ref)
+    return n if abs(n) < 2 ** 63 else None
 
 
 def _begin_immediate(conn: sqlite3.Connection) -> None:
@@ -659,6 +722,8 @@ class MemoryStore:
         # adapter, a hook, an importer — reintroduces the wall of text. The
         # overflow moves into detail, so nothing is lost and `show` still has it.
         gist, detail = split_gist(gist, detail)
+        event_time = _event_iso(event_time)
+        event_time_end = _event_iso(event_time_end, "event_time_end")
         # Resolve the embedder BEFORE inserting: first resolution runs the
         # missing-vector backfill, and with the new row already committed the
         # backfill would count it as a gap — embedding it a first time and
@@ -779,8 +844,8 @@ class MemoryStore:
 
     def tag(self, memory_id: int, topic: str) -> None:
         self._check_writable()
-        self._apply_topic(self.conn, memory_id, topic)
-        self.conn.commit()
+        with self.write_txn() as conn:
+            self._apply_topic(conn, memory_id, topic)
 
     def untag(self, memory_id: int, topic: str) -> bool:
         """Take a topic off a memory. Returns False if it was not carrying it.
@@ -796,32 +861,31 @@ class MemoryStore:
         leaving it behind would keep offering it as a suggestion."""
         self._check_writable()
         topic = topic.strip().lower()
-        row = self.conn.execute(
-            """SELECT t.id FROM topic t
-               JOIN memory_topic mt ON mt.topic_id = t.id AND mt.memory_id = ?
-               WHERE t.name = ?""", (memory_id, topic)).fetchone()
-        if row is None:
-            return False
-        topic_id = row[0]
-        self.conn.execute(
-            "DELETE FROM memory_topic WHERE memory_id = ? AND topic_id = ?",
-            (memory_id, topic_id))
-        self.conn.execute(
-            """DELETE FROM topic WHERE id = ? AND NOT EXISTS
-               (SELECT 1 FROM memory_topic WHERE topic_id = ?)""",
-            (topic_id, topic_id))
-        self.conn.commit()
+        with self.write_txn() as conn:
+            row = conn.execute(
+                """SELECT t.id FROM topic t
+                   JOIN memory_topic mt ON mt.topic_id = t.id AND mt.memory_id = ?
+                   WHERE t.name = ?""", (memory_id, topic)).fetchone()
+            if row is None:
+                return False
+            topic_id = row[0]
+            conn.execute(
+                "DELETE FROM memory_topic WHERE memory_id = ? AND topic_id = ?",
+                (memory_id, topic_id))
+            conn.execute(
+                """DELETE FROM topic WHERE id = ? AND NOT EXISTS
+                   (SELECT 1 FROM memory_topic WHERE topic_id = ?)""",
+                (topic_id, topic_id))
         return True
 
     def link(self, memory_id: int, related_id: int, relation: str = "relates") -> None:
         if relation not in RELATIONS:
             raise ValueError(f"relation must be one of {RELATIONS}")
         self._check_writable()
-        self.conn.execute(
-            "INSERT OR IGNORE INTO memory_link(memory_id, related_id, relation) VALUES (?,?,?)",
-            (memory_id, related_id, relation),
-        )
-        self.conn.commit()
+        with self.write_txn() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO memory_link(memory_id, related_id, relation) "
+                "VALUES (?,?,?)", (memory_id, related_id, relation))
 
     # --------------------------------------------- candidate staging (§15.2 #1)
 
@@ -829,11 +893,10 @@ class MemoryStore:
         """Stage a raw thought for later review — cheap mid-work capture with no
         title/kind/embedding cost. Not a memory; never recalled until promoted."""
         self._check_writable()
-        cur = self.conn.execute(
-            "INSERT INTO candidate(note, session_id, created) VALUES (?,?,?)",
-            (note, session_id, now_iso()))
-        self.conn.commit()
-        return cur.lastrowid
+        with self.write_txn() as conn:
+            return conn.execute(
+                "INSERT INTO candidate(note, session_id, created) VALUES (?,?,?)",
+                (note, session_id, now_iso())).lastrowid
 
     def candidates(self, session_id: str | None = None) -> list[dict]:
         """Pending (un-promoted) candidates, oldest first. `session_id` narrows
@@ -848,28 +911,30 @@ class MemoryStore:
         return [dict(r) for r in self.conn.execute(sql, args)]
 
     def discard_candidates(self, ids=None, session_id: str | None = None) -> int:
-        """Drop pending candidates: a list of ids, or all pending (optionally
-        scoped to a session). Returns how many were removed."""
+        """Drop pending candidates: a list of ids (an empty one drops nothing),
+        or all pending (optionally scoped to a session). Returns how many were
+        removed."""
         self._check_writable()
-        if ids:
-            qs = ",".join("?" * len(ids))
-            cur = self.conn.execute(
-                f"DELETE FROM candidate WHERE promoted IS NULL AND id IN ({qs})",
-                tuple(ids))
+        sql, args = "DELETE FROM candidate WHERE promoted IS NULL", ()
+        if ids is not None:
+            args = tuple(ids)
+            if not args:
+                return 0
+            sql += f" AND id IN ({','.join('?' * len(args))})"
         elif session_id is not None:
-            cur = self.conn.execute(
-                "DELETE FROM candidate WHERE promoted IS NULL AND session_id = ?",
-                (session_id,))
-        else:
-            cur = self.conn.execute("DELETE FROM candidate WHERE promoted IS NULL")
-        self.conn.commit()
-        return cur.rowcount
+            sql, args = sql + " AND session_id = ?", (session_id,)
+        with self.write_txn() as conn:
+            return conn.execute(sql, args).rowcount
 
     # ------------------------------------------------------------ supersede
 
     def supersede(self, old_id: int, new_id: int) -> None:
         """Tombstone old_id as superseded by new_id. Old row is kept — the
-        trail is the record of learning (Design §2.5)."""
+        trail is the record of learning (Design §2.5).
+
+        Refused (ValueError) when it would hide something: a successor that is
+        itself retired leaves nothing live, and a memory that already has
+        another successor would drop out of that one's history."""
         if old_id == new_id:
             raise ValueError("a memory cannot supersede itself")
         self._check_writable()
@@ -877,10 +942,28 @@ class MemoryStore:
         # state — two processes superseding the same row concurrently could
         # otherwise both read the old name and both hand it off
         with self.write_txn() as conn:
+            rows = {r["id"]: r for r in conn.execute(
+                "SELECT id, name, superseded_by, superseded_time FROM memory "
+                "WHERE id IN (?, ?)", (old_id, new_id))}
+            for i in (old_id, new_id):
+                if i not in rows:
+                    raise ValueError(f"no memory #{i}")
+            old, new = rows[old_id], rows[new_id]
+            if new["superseded_time"] is not None:
+                raise ValueError(
+                    f"#{new_id} is itself retired"
+                    + (f" (replaced by #{new['superseded_by']})"
+                       if new["superseded_by"] else "")
+                    + f", so it cannot replace #{old_id}: nothing live would be left")
+            if old["superseded_by"] == new_id:
+                return                        # already so; keep the first date
+            if old["superseded_by"] is not None:
+                raise ValueError(
+                    f"#{old_id} was already replaced by #{old['superseded_by']}; "
+                    f"supersede that one instead")
             # the successor inherits the unique name handle unless it has its
             # own, so `show <name>` keeps resolving to the live version
-            names = {r["id"]: r["name"] for r in conn.execute(
-                "SELECT id, name FROM memory WHERE id IN (?, ?)", (old_id, new_id))}
+            names = {i: r["name"] for i, r in rows.items()}
             if names.get(old_id) and not names.get(new_id):
                 conn.execute("UPDATE memory SET name = NULL WHERE id = ?", (old_id,))
                 conn.execute("UPDATE memory SET name = ? WHERE id = ?",
@@ -905,11 +988,57 @@ class MemoryStore:
         FornixDB never deletes. Tombstoned = superseded_time set; a successor
         (superseded_by) is optional."""
         self._check_writable()
-        self.conn.execute(
-            "UPDATE memory SET superseded_time = ? WHERE id = ? AND superseded_time IS NULL",
-            (now_iso(), memory_id),
-        )
-        self.conn.commit()
+        with self.write_txn() as conn:
+            conn.execute(
+                "UPDATE memory SET superseded_time = ? "
+                "WHERE id = ? AND superseded_time IS NULL", (now_iso(), memory_id))
+
+    def restore(self, ref: int | str) -> dict:
+        """Undo a forget or a mistaken supersede: store a live copy of a retired
+        memory. The retired row stays as history, and the copy syncs and is
+        found like any new memory. A forgotten memory gets the copy as its
+        successor; one that was replaced keeps its successor (which stays live)
+        and the copy is linked to it. Returns {id, restored, successor}."""
+        self._check_writable()
+        old = self.show(ref, reinforce=False)
+        if old is None:
+            raise ValueError(f"no memory {ref!r}")
+        if old["superseded_time"] is None:
+            raise ValueError(f"#{old['id']} is not retired, so there is nothing to restore")
+        successor = old["superseded_by"]
+        times = {}
+        for k in ("event_time", "event_time_end"):
+            try:
+                times[k] = _event_iso(old[k], k)
+            except ValueError:      # written before times were checked
+                times[k] = None
+
+        def finish(conn, new_id):
+            if successor is None:
+                conn.execute("UPDATE memory SET superseded_by = ? WHERE id = ?",
+                             (new_id, old["id"]))
+            conn.execute(
+                "INSERT OR IGNORE INTO memory_link(memory_id, related_id, relation) "
+                "VALUES (?,?,?)",
+                (new_id, old["id"], "relates" if successor else "supersedes"))
+            conn.execute(
+                "UPDATE memory SET helpful_count = ?, last_helpful = ?, "
+                "referenced_count = ?, last_referenced = ? WHERE id = ?",
+                (old["helpful_count"], old["last_helpful"], old["referenced_count"],
+                 old["last_referenced"], new_id))
+            # a reminder that never went off is set again with it
+            conn.execute(
+                "INSERT INTO prospective(memory_id, due, urgent) SELECT ?, due, urgent "
+                "FROM prospective WHERE memory_id = ? AND delivered_at IS NULL",
+                (new_id, old["id"]))
+
+        new_id = self.store(
+            old["gist"], old["detail"], kind=old["kind"], name=old["name"],
+            topics=old["topics"], project=old["project"],
+            **times, session_id=old["session_id"], salience=old["salience"],
+            source=old["source"], source_ref=old["source_ref"],
+            writer=old["writer"], _in_txn=finish)
+        return {"id": new_id, "restored": old["id"], "successor": successor}
 
     # A rewrite stored within this window of a successor-less tombstone is
     # treated as its replacement (same near-duplicate bar as consolidation's
@@ -930,7 +1059,7 @@ class MemoryStore:
             (mem_id,)).fetchone()
         if new is None:
             return []
-        cutoff = (datetime.now() - timedelta(minutes=self.ORPHAN_ADOPT_WINDOW_MIN)
+        cutoff = (clock.now() - timedelta(minutes=self.ORPHAN_ADOPT_WINDOW_MIN)
                   ).isoformat(timespec="seconds")
         orphans = self.conn.execute(
             """SELECT m.id, e.vector FROM memory m
@@ -961,8 +1090,8 @@ class MemoryStore:
         """Reassign a memory's unique name handle (e.g. when a named memory is
         superseded and the successor inherits the handle)."""
         self._check_writable()
-        self.conn.execute("UPDATE memory SET name = ? WHERE id = ?", (name, memory_id))
-        self.conn.commit()
+        with self.write_txn() as conn:
+            conn.execute("UPDATE memory SET name = ? WHERE id = ?", (name, memory_id))
 
     def set_gist(self, memory_id: int, gist: str, embedder=None) -> None:
         """In-place gist rewrite (consolidation, Design §13.5 decision 2): the
@@ -975,10 +1104,9 @@ class MemoryStore:
         that way). With no embedder the stale vector is still dropped so
         backfill re-embeds the row later."""
         self._check_writable()
-        self.conn.execute("UPDATE memory SET gist = ? WHERE id = ?",
-                          (gist, memory_id))
-        self.conn.execute("DELETE FROM embedding WHERE memory_id = ?", (memory_id,))
-        self.conn.commit()
+        with self.write_txn() as conn:
+            conn.execute("UPDATE memory SET gist = ? WHERE id = ?", (gist, memory_id))
+            conn.execute("DELETE FROM embedding WHERE memory_id = ?", (memory_id,))
         # a rewritten gist is a content change — the old push-outcome history no
         # longer describes this text, so re-evaluate: clear suppression and let a
         # future scan re-classify it on the new gist.
@@ -1015,13 +1143,12 @@ class MemoryStore:
                 model, vector = emb.name, to_blob(emb.embed([query])[0])
             except Exception:
                 pass  # keyword-only feedback still works
-        cur = self.conn.execute(
-            """INSERT INTO recall_feedback (memory_id, query, model, vector, created)
-               VALUES (?,?,?,?,?)
-               ON CONFLICT(memory_id, query) DO UPDATE SET retracted = NULL""",
-            (memory_id, query, model, vector, now_iso()),
-        )
-        self.conn.commit()
+        with self.write_txn() as conn:
+            cur = conn.execute(
+                """INSERT INTO recall_feedback (memory_id, query, model, vector, created)
+                   VALUES (?,?,?,?,?)
+                   ON CONFLICT(memory_id, query) DO UPDATE SET retracted = NULL""",
+                (memory_id, query, model, vector, now_iso()))
         row = self.conn.execute(
             "SELECT id FROM recall_feedback WHERE memory_id = ? AND query = ?",
             (memory_id, query)).fetchone()
@@ -1031,11 +1158,10 @@ class MemoryStore:
         """Tombstone one feedback row — the memory ranks normally again for
         that query. The row is kept (never delete); re-marking reactivates."""
         self._check_writable()
-        self.conn.execute(
-            "UPDATE recall_feedback SET retracted = ? WHERE id = ? AND retracted IS NULL",
-            (now_iso(), feedback_id),
-        )
-        self.conn.commit()
+        with self.write_txn() as conn:
+            conn.execute(
+                "UPDATE recall_feedback SET retracted = ? "
+                "WHERE id = ? AND retracted IS NULL", (now_iso(), feedback_id))
 
     def list_feedback(self, memory_id: int | None = None) -> list[dict]:
         where, params = ("WHERE f.memory_id = ?", [memory_id]) if memory_id else ("", [])
@@ -1054,23 +1180,18 @@ class MemoryStore:
         so it should not read as stale). Idempotent only in spirit: each call
         counts, letting repeated value accumulate."""
         self._check_writable()
-        if isinstance(ref, str) and not ref.isdigit():
-            row = self.conn.execute(
-                "SELECT id FROM memory WHERE name = ?", (ref,)).fetchone()
-        else:
-            row = self.conn.execute(
-                "SELECT id FROM memory WHERE id = ?", (int(ref),)).fetchone()
+        row = self._resolve_row(ref)
         if row is None:
             raise ValueError(f"no memory {ref!r}")
         ts = now_iso()
-        self.conn.execute(
-            """UPDATE memory
-               SET helpful_count = helpful_count + 1, last_helpful = ?,
-                   last_recalled = ?, last_reinforced = ?,
-                   salience = min(salience + ?, ?)
-               WHERE id = ?""",
-            (ts, ts, ts, HELPFUL_BUMP, SALIENCE_CAP, row["id"]))
-        self.conn.commit()
+        with self.write_txn() as conn:
+            conn.execute(
+                """UPDATE memory
+                   SET helpful_count = helpful_count + 1, last_helpful = ?,
+                       last_recalled = ?, last_reinforced = ?,
+                       salience = min(salience + ?, ?)
+                   WHERE id = ?""",
+                (ts, ts, ts, HELPFUL_BUMP, SALIENCE_CAP, row["id"]))
         self.clear_proactive_suppression([row["id"]], "marked_helpful")
         out = self.conn.execute(
             "SELECT id, gist, kind, helpful_count, last_helpful, recall_count, "
@@ -1108,7 +1229,7 @@ class MemoryStore:
             "WHERE retracted IS NULL").fetchall()
         if not rows:
             return {}
-        qtokens = set(re.findall(r"[A-Za-z0-9_]+", query.lower()))
+        qtokens = set(re.findall(r"\w+", _fold(query)))
         qvec = None
         if emb is not None:
             try:
@@ -1122,7 +1243,7 @@ class MemoryStore:
                 from .vectors import cosine, from_blob
                 triggered = cosine(qvec, from_blob(r["vector"])) >= NEG_FEEDBACK_COS
             if not triggered and qtokens:
-                ftokens = set(re.findall(r"[A-Za-z0-9_]+", r["query"].lower()))
+                ftokens = set(re.findall(r"\w+", _fold(r["query"])))
                 union = qtokens | ftokens
                 if union and len(qtokens & ftokens) / len(union) >= NEG_FEEDBACK_OVERLAP:
                     triggered = True
@@ -1152,8 +1273,9 @@ class MemoryStore:
         exclude_topics: list[str] | None = None,  # never rows carrying any of these
         order: str = "relevance",   # "recent" = keyword matches, newest first
     ) -> list[dict]:
-        """Subject-axis recall: ranked gists. Keyword matching (strict AND,
-        falling back to OR — people loosen, not give up), blended with vector
+        """Subject-axis recall: ranked gists. Keyword matching on any of the
+        query's topic words (bm25 puts rows holding more of them, and the rarer
+        ones, first), blended with vector
         similarity when embeddings are available (P2). With no embedder
         installed this is pure FTS, identical to P1. Rows carry `stale_days`
         when an un-reinforced fact has outlived its decay half-life (verify
@@ -1170,6 +1292,11 @@ class MemoryStore:
         if order not in ("relevance", "recent"):
             raise ValueError(f"order must be 'relevance' or 'recent' (got {order!r})")
         extra = self._topic_clause(topics, exclude_topics)
+        # Never "all words first, any word only if none has them all": on a
+        # large store a few giant rows hold every word of any question, so the
+        # looser search never ran. Measured 2026-12-23 on 7300 memories: the
+        # right answer in the top five rose from 26 to 35 of 36 real questions.
+        words = _drop_filler(query)
         # When vectors will blend, keep the OVERFETCHED keyword rows (not just
         # the top `limit`) so a row with weak keyword + strong semantic match
         # carries its bm25 relevance into the blend instead of being re-added
@@ -1189,23 +1316,20 @@ class MemoryStore:
                                            include_superseded, since, until,
                                            extra=extra)
         elif order == "recent":
-            rows = self._recall_fts(query, "AND", limit, kind, project,
+            # by date, not by match quality, so here every word is asked for first
+            rows = self._recall_fts(words, "AND", limit, kind, project,
                                     include_superseded, since, until,
                                     extra=extra, newest=True)
             if not rows:
-                rows = self._recall_fts(query, "OR", limit, kind, project,
+                rows = self._recall_fts(words, "OR", limit, kind, project,
                                         include_superseded, since, until,
                                         extra=extra, newest=True)
         else:
             emb = self._resolve_embedder(embedder)
             keep = FTS_BLEND_KEEP if emb is not None else limit
-            rows = self._recall_fts(query, "AND", limit, kind, project,
+            rows = self._recall_fts(words, "OR", limit, kind, project,
                                     include_superseded, since, until, keep=keep,
                                     extra=extra)
-            if not rows:
-                rows = self._recall_fts(query, "OR", limit, kind, project,
-                                        include_superseded, since, until, keep=keep,
-                                        extra=extra)
 
             if emb is not None:
                 rows = self._blend_vectors(rows, query, emb, limit, kind, project,
@@ -1219,12 +1343,10 @@ class MemoryStore:
                         r["score"] = float(r.get("score") or 0.0) * factor
                         r["neg_feedback"] = True
                 rows.sort(key=lambda r: r.get("score", 0.0), reverse=True)
-        now = datetime.now()
-        newer = self._newer_on_server()
+        now = clock.now()
+        self.mark_rows(rows)
         for r in rows:
             r["stale_days"] = self.stale_days(r, now)
-            if r["id"] in newer:
-                r["newer_on_server"] = True
             # Set on EVERY path — keyword-only, hybrid and exact-name alike — so
             # the field means "measured, and this is the answer" wherever a row
             # comes from. A field that exists on only some paths reads as 0 on
@@ -1443,7 +1565,7 @@ class MemoryStore:
             except Exception:
                 pass  # exact-cosine top-up is an upgrade, never a requirement
 
-        now = datetime.now()
+        now = clock.now()
         out = []
         for mid, row in by_id.items():
             cos = max(neighbors.get(mid, 0.0), 0.0)
@@ -1491,7 +1613,7 @@ class MemoryStore:
                 rows = [dict(r) for r in self.conn.execute(sql, params + [limit])]
             except sqlite3.OperationalError:
                 return []
-            now = datetime.now()
+            now = clock.now()
             for r in rows:
                 r["score"] = self._score(r, now)
             return rows
@@ -1513,7 +1635,7 @@ class MemoryStore:
             rows = [dict(r) for r in self.conn.execute(sql, params)]
         except sqlite3.OperationalError:
             return []
-        now = datetime.now()
+        now = clock.now()
         for r in rows:
             r["score"] = self._score(r, now)
         rows.sort(key=lambda r: r["score"], reverse=True)
@@ -1534,7 +1656,7 @@ class MemoryStore:
     def effective_salience(self, row: dict, now: datetime | None = None) -> float:
         """Stored salience decayed since last recall (or storage), floored per
         kind so load-bearing kinds (feedback) never sink out of reach."""
-        now = now or datetime.now()
+        now = now or clock.now()
         half, floor = self._decay_cfg()
         kind = row["kind"]
         anchor = row.get("last_recalled") or row.get("recorded_time")
@@ -1545,6 +1667,28 @@ class MemoryStore:
         decayed = float(row["salience"]) * math.exp(
             -days / half.get(kind, 120.0))
         return max(floor.get(kind, 0.1), decayed)
+
+    def mark_rows(self, rows: list[dict]) -> list[dict]:
+        """Add what only this store knows about rows about to be shown: a newer
+        version stayed on the server, or (on a server) a computer sent it under
+        another writer's name."""
+        newer, sent = self._newer_on_server(), self._sent_by()
+        for r in rows:
+            if r["id"] in newer:
+                r["newer_on_server"] = True
+            if sent.get(r["id"]):
+                r["sent_by"] = sent[r["id"]]
+        return rows
+
+    def _sent_by(self) -> dict:
+        """{id: computer} of the memories a computer sent in under a writer's
+        name that is not its own (merge.py). Only a server has the table."""
+        try:
+            return {r[0]: r[1] for r in self.conn.execute(
+                "SELECT s.memory_id, s.sent_by FROM memory_sent_by s "
+                "JOIN memory m ON m.id = s.memory_id AND m.writer = s.writer")}
+        except sqlite3.OperationalError:
+            return {}
 
     def _newer_on_server(self) -> set:
         """Live memories here whose newer version, written on another machine,
@@ -1564,7 +1708,7 @@ class MemoryStore:
         on. Episodic rows are history, not claims, so they never flag."""
         if row["kind"] == "episodic":
             return None
-        now = now or datetime.now()
+        now = now or clock.now()
         half, _ = self._decay_cfg()
         # anchor on REINFORCEMENT (detail engagement), not passive listing —
         # otherwise the flag would vanish the first time anyone saw it
@@ -1695,7 +1839,7 @@ class MemoryStore:
     ) -> list[dict]:
         """Time-axis recall: what happened in [start, end), oldest first.
         Includes superseded rows (they happened) — flagged by the caller —
-        unless `current`: then only memories no newer one replaced.
+        unless `current`: then neither replaced nor forgotten ones.
         `topics` / `exclude_topics` filter as in recall."""
         where = ["((m.event_time >= ? AND m.event_time < ?) "
                  "OR (m.event_time_end IS NOT NULL AND m.event_time < ? AND m.event_time_end >= ?))"]
@@ -1707,11 +1851,12 @@ class MemoryStore:
             pc, pcp = self._project_clause(project)
             where.append(pc)
             params += pcp
+        where.append(_NOT_AN_EARLIER_CAPTURE)
         tw, tp = self._topic_clause(topics, exclude_topics)
         where += tw
         params += tp
         if current:
-            where.append("m.superseded_by IS NULL")
+            where.append("m.superseded_time IS NULL")
         # When a window holds more than `limit` rows, keep the MOST RECENT ones
         # (a busy day must never drop what just happened — the freshly-recorded
         # diary entry is exactly what "what happened today" wants), but present
@@ -1719,18 +1864,10 @@ class MemoryStore:
         # unaffected.
         sql = f"""SELECT * FROM (
                       SELECT m.* FROM memory m WHERE {' AND '.join(where)}
-                      ORDER BY m.event_time DESC LIMIT ?
-                  ) ORDER BY event_time ASC"""
+                      ORDER BY m.event_time DESC, m.id DESC LIMIT ?
+                  ) ORDER BY event_time ASC, id ASC"""
         params.append(limit)
-        rows = [dict(r) for r in self.conn.execute(sql, params)]
-        newer = self._newer_on_server()
-        for r in rows:
-            if r["id"] in newer:
-                r["newer_on_server"] = True
-        # a timeline sweep LISTS rows, it doesn't engage with them — an
-        # impression, not a use (engagement = show / mark_helpful / referenced)
-        self.record_surfaced([r["id"] for r in rows])
-        return rows
+        return self.mark_rows([dict(r) for r in self.conn.execute(sql, params)])
 
     def show(self, ref: int | str, reinforce: bool = True) -> dict | None:
         """Fetch a single memory (by id or name) with full detail, topics, and
@@ -1742,6 +1879,10 @@ class MemoryStore:
         if mem["detail"] is None and mem["retention_tier"] in ("consolidated", "cold"):
             from .tiers import load_detail  # transparent restore (P3b)
             mem["detail"] = load_detail(self, mem)
+            if mem["detail"] is None:
+                mem["detail_note"] = ("its detail was archived and the archive file "
+                                      "can't be found or read: look for the folder "
+                                      "<store name>.archive beside the store")
         mem["topics"] = [
             r["name"] for r in self.conn.execute(
                 "SELECT t.name FROM topic t JOIN memory_topic mt ON mt.topic_id = t.id "
@@ -1759,8 +1900,7 @@ class MemoryStore:
                 (mem["id"], mem["id"]))
         ]
         mem["stale_days"] = self.stale_days(mem)
-        if mem["id"] in self._newer_on_server():
-            mem["newer_on_server"] = True
+        self.mark_rows([mem])
         if reinforce:
             self._mark_recalled([mem["id"]], reinforce=True)
         return mem
@@ -1800,9 +1940,6 @@ class MemoryStore:
             m = dict(row)
             m["merged_siblings"] = siblings
             chain.append(m)
-        # a lineage walk LISTS editions the way `timeline` does — an
-        # impression, not engagement with any one of them
-        self.record_surfaced([m["id"] for m in chain])
         return chain
 
     def _mainline(self, tip_id: int, depth: int) -> list[tuple[int, int]]:
@@ -1862,16 +1999,28 @@ class MemoryStore:
             chain = self._mainline(r["id"], STATUS_TIP_MAX_EDITIONS)
             r["editions"] = len(chain)
             r["editions_capped"] = len(chain) == STATUS_TIP_MAX_EDITIONS
-        self.record_surfaced([r["id"] for r in rows])
         return rows
 
     def _resolve_row(self, ref: int | str):
-        """A memory row by id or by name — the lookup `show` and `lineage` share."""
-        if isinstance(ref, str) and not ref.isdigit():
-            return self.conn.execute(
-                "SELECT * FROM memory WHERE name = ?", (ref,)).fetchone()
-        return self.conn.execute(
-            "SELECT * FROM memory WHERE id = ?", (int(ref),)).fetchone()
+        """A memory row by id or by name — the lookup `show` and `lineage` share.
+        Digits are an id first; a name made of digits ("2026") is found when no
+        memory has that number, and always as "name:2026"."""
+        num = _as_id(ref)
+        if num is not None:
+            row = self.conn.execute(
+                "SELECT * FROM memory WHERE id = ?", (num,)).fetchone()
+            if row is not None or not isinstance(ref, str):
+                return row
+        row = self.by_name(ref)
+        if row is None and str(ref).startswith("name:"):
+            row = self.by_name(ref[5:])
+        return row
+
+    def by_name(self, name: str | None):
+        """The row holding exactly this name, never read as an id: a title is
+        text, and "404" as a title must not reach memory #404."""
+        return None if not name else self.conn.execute(
+            "SELECT * FROM memory WHERE name = ?", (str(name),)).fetchone()
 
     def _mark_recalled(self, ids: list[int], reinforce: bool) -> None:
         if not ids or self.frozen():  # frozen stores recall without writing
@@ -1916,12 +2065,16 @@ class MemoryStore:
         if not ids or self.frozen():
             return
         ts = now_iso()
-        self.conn.executemany(
-            """UPDATE memory SET surfaced_count = surfaced_count + 1,
-                                 last_surfaced = ? WHERE id = ?""",
-            [(ts, i) for i in ids],
-        )
-        self.conn.commit()
+        try:
+            with self.write_txn() as conn:
+                conn.executemany(
+                    """UPDATE memory SET surfaced_count = surfaced_count + 1,
+                                         last_surfaced = ? WHERE id = ?""",
+                    [(ts, i) for i in ids])
+        except sqlite3.OperationalError as e:
+            # bookkeeping: a push that has its rows must not fail over the count
+            if "locked" not in str(e) and "busy" not in str(e):
+                raise
 
     def record_referenced(self, counts: dict[int, int]) -> int:
         """Materialize the honest push-usefulness signal: for each memory id, how
@@ -1940,14 +2093,13 @@ class MemoryStore:
         ts = now_iso()
         # last_referenced marks genuine downstream use, so only advance it for a
         # positive count; a reset to 0 clears the count but leaves the timestamp.
-        self.conn.executemany(
-            """UPDATE memory
-                  SET referenced_count = ?,
-                      last_referenced = CASE WHEN ? > 0 THEN ? ELSE last_referenced END
-                WHERE id = ?""",
-            [(int(n), int(n), ts, i) for i, n in counts.items()],
-        )
-        self.conn.commit()
+        with self.write_txn() as conn:
+            conn.executemany(
+                """UPDATE memory
+                      SET referenced_count = ?,
+                          last_referenced = CASE WHEN ? > 0 THEN ? ELSE last_referenced END
+                    WHERE id = ?""",
+                [(int(n), int(n), ts, i) for i, n in counts.items()])
         return sum(1 for n in counts.values() if int(n) > 0)
 
     # ---------------------------------------------------- proactive suppression
@@ -2042,13 +2194,13 @@ class MemoryStore:
         # identical evidence and the redemption is undone before it can mean
         # anything. Suppression now has to be re-earned from pushes that happen
         # AFTER this moment.
-        self.conn.execute(
-            f"""UPDATE memory SET proactive_suppressed_at = NULL,
-                                  redeemed_pushes = COALESCE(suppressed_pushed,
-                                                             surfaced_count, 0),
-                                  suppressed_pushed = NULL, suppressed_referenced = NULL
-                WHERE id IN ({ph2})""", cleared)
-        self.conn.commit()
+        with self.write_txn() as conn:
+            conn.execute(
+                f"""UPDATE memory SET proactive_suppressed_at = NULL,
+                                      redeemed_pushes = COALESCE(suppressed_pushed,
+                                                                 surfaced_count, 0),
+                                      suppressed_pushed = NULL, suppressed_referenced = NULL
+                    WHERE id IN ({ph2})""", cleared)
         self._log_suppression("unsuppress",
                               [{"id": i, "reason": reason} for i in cleared])
         return len(cleared)
@@ -2083,16 +2235,15 @@ class MemoryStore:
                        ended=None, source=None, source_ref=None) -> None:
         self._check_writable()
         project = _canonical_project(self, project)   # same fold as memory rows
-        self.conn.execute(
-            """INSERT INTO session(id, project, started, ended, source, source_ref)
-               VALUES (?,?,?,?,?,?)
-               ON CONFLICT(id) DO UPDATE SET
-                 project=excluded.project, started=excluded.started,
-                 ended=excluded.ended, source=excluded.source,
-                 source_ref=excluded.source_ref""",
-            (session_id, project, started, ended, source, source_ref),
-        )
-        self.conn.commit()
+        with self.write_txn() as conn:
+            conn.execute(
+                """INSERT INTO session(id, project, started, ended, source, source_ref)
+                   VALUES (?,?,?,?,?,?)
+                   ON CONFLICT(id) DO UPDATE SET
+                     project=excluded.project, started=excluded.started,
+                     ended=excluded.ended, source=excluded.source,
+                     source_ref=excluded.source_ref""",
+                (session_id, project, started, ended, source, source_ref))
 
     def project_labels(self) -> list[dict]:
         """Every project spelling in the store with its row count and the label it
@@ -2158,8 +2309,8 @@ class MemoryStore:
         """Session-start context brief: recent activity + most salient
         standing knowledge. Gist-only and capped — this is the cheap recall
         that opens every session; detail is always a `show` away."""
-        now_iso = datetime.now().isoformat()
-        since = (datetime.now() - timedelta(days=days)).isoformat()
+        now_iso = clock.now().isoformat()
+        since = (clock.now() - timedelta(days=days)).isoformat()
         _pc, pp = self._project_clause(project)
         pw = f"AND {_pc}" if _pc else ""
         # upper bound: a reminder scheduled for next week is not a "recent
@@ -2208,7 +2359,7 @@ class MemoryStore:
             f"""SELECT * FROM (
                     SELECT m.*, {rank} AS _rn, {active} AS _act FROM memory m
                     WHERE m.kind = 'episodic' AND m.event_time >= ?
-                      AND m.event_time <= ? {pw} {bw})
+                      AND m.event_time <= ? AND {_NOT_AN_EARLIER_CAPTURE} {pw} {bw})
                 WHERE ? = 0 OR _rn <= (CASE WHEN _act = 1 THEN ? ELSE ? END)
                 ORDER BY _act DESC, event_time DESC LIMIT ?""",
             [*ap, since, now_iso, *pp, *bulk, cap, acap, cap,
@@ -2232,16 +2383,15 @@ class MemoryStore:
                 WHERE m.kind != 'episodic' AND m.superseded_time IS NULL {pw}
                 ORDER BY m.salience DESC, m.event_time DESC LIMIT ?""",
             [*pp, salient_limit * 4])]
-        now = datetime.now()
+        now = clock.now()
         for r in cand:
             r["eff_salience"] = round(self.effective_salience(r, now), 3)
         cand.sort(key=lambda r: r["eff_salience"], reverse=True)
         salient = cand[:salient_limit]
-        # listing in the brief is an unsolicited PUSH, not engagement: counting
-        # it as a recall let every listed row refresh its decay anchor and pump
-        # recall_count each session — the rich-get-richer loop that froze old
-        # rows at the top of ranking (measured 2026-07-02). Impressions only.
-        self.record_surfaced([r["id"] for r in recent + salient])
+        self.mark_rows([*recent, *salient])
+        # listing in the brief counts nothing: as a recall it froze old rows at
+        # the top of ranking (measured 2026-07-02), and as a push impression it
+        # penalized the very rows every session starts from. Only pushes count.
         # the usefulness rollup is META about what has proven worth surfacing —
         # it is NOT itself a content recall, so it counts nothing at all (even
         # an impression would let the rollup feed its own noise signal)

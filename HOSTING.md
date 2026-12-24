@@ -27,7 +27,7 @@ it yourself, on a machine you control. There is no FornixDB cloud.
 ## 1. Install on the server machine
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.27.1"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.28.0"
 ```
 
 Use the same Python version you use elsewhere. The core needs nothing beyond
@@ -62,7 +62,9 @@ fornixdb --db /srv/fornixdb/fornix.db server init --public-url https://memory.ex
   alone, without the word `secret:` and without spaces, or the app shows codes
   the server will refuse.
 - **Running `init` again resets the password and secret.** Every connected
-  web client then has to sign in again. To allow another web client's
+  web client then has to sign in again, and known browsers are forgotten.
+  Computers' and assistants' own tokens keep working; `server revoke NAME`
+  ends one. To allow another web client's
   redirect address, use `server redirects --add URL` instead, which keeps the
   login.
 
@@ -102,6 +104,13 @@ server {
 - **Keep it running** with your platform's service manager: systemd,
   launchd, or a Windows service wrapper such as NSSM. Use a dedicated account
   that can write the store's folder.
+- **Give the server your time zone** if its clock is set to another, as on most
+  rented servers (UTC): `serve --timezone America/Chicago`, or the environment
+  variable `FORNIXDB_TIMEZONE`. Memories and reminders are stored with plain
+  local times, so "tomorrow at 9" said through a connector means 9 on the
+  server's clock. `sync` warns when the server and the computer differ. On
+  Windows, zone names need `pip install tzdata`. Times already stored stay as
+  they are.
 
 Check it from another machine:
 
@@ -308,5 +317,11 @@ needs the password and a fresh code.
   stored only as hashes. `auth.db` lives beside the store, not in it.
 - **What gets logged.** Every request: who, which path, the status and the
   time. Never arguments, results, passwords or codes.
+- **Who may do what.** A login that may only read can't add, change or retire
+  anything. Uploading a store and reading an inbox need a computer's own token
+  (`server token create`), not a connector's sign-in. A memory uploaded
+  under another writer's name is marked with the login that sent it.
+- **One message per request.** The MCP endpoint takes one JSON-RPC message at a
+  time, as the current protocol does; a batch is refused.
 - **What a remote client can't do.** Tools that touch the server's own files,
   camera, sensors or models are never offered over HTTP.

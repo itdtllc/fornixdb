@@ -40,19 +40,27 @@ _PATTERNS: list[tuple[str, re.Pattern, int]] = [
         r"\b(eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})"), 1),
     ("authenticator secret", re.compile(r"(otpauth://\S*secret=[A-Z2-7]{16,}\S*)", re.I), 1),
     ("bearer token", re.compile(r"\bBearer\s+([A-Za-z0-9._~+/=-]{24,})"), 1),
-    ("login in a URL", re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s:/@]+:([^\s@/]{3,})@", re.I), 1),
+    ("login in a URL", re.compile(r"(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,30}://[^\s:/@]+:([^\s@/]{3,})@", re.I), 1),
+    ("FornixDB token or pass", re.compile(r"\b(fdbp?_[A-Za-z0-9_-]{20,})"), 1),
+    # DB_PASSWORD=…, "password": "…", password for the db: …, pw: …. The value
+    # runs to its closing quote, or to the next space: whatever follows a comma
+    # may be the rest of the password, so it is never shown.
     ("password or key written out", re.compile(
-        r"\b(?:password|passwd|passphrase|pwd|pass ?code|secret|api[ _-]?key|"
-        r"access[ _-]?key|auth[ _-]?token|token)"
-        r"(?:\s+(?:is|was|=|:)|\s*[:=])\s*[\"'`]?([^\s\"'`,;)]{6,})", re.I), 1),
+        r"(?<![A-Za-z0-9])(?:[A-Za-z0-9]{1,40}[_-]){0,6}"
+        r"(?:password|passwd|passphrase|pwd|pw|(?<=_)pass|pass ?code|secret[_-]key|secret|"
+        r"api[ _-]?key|access[ _-]?key|auth[ _-]?token|token)\\?[\"'`]?"
+        r"(?:\s+(?:for|to|of|on)(?:\s+[^\s:=]{1,40}){1,5}?)?"
+        r"(?:\s+(?:is|was|=|:)|\s*[:=])\s*\\?[\"'`]?"
+        r"((?<=[\"'`])[^\"'`\n]{6,200}|(?<![\"'`])[^\s\"'`]\S{5,})", re.I), 1),
 ]
 
 # values that a "password is X" pattern catches but that are plainly not one
 _NOT_A_VALUE = re.compile(
-    r"^(?:[<{$%*\[(]|\.\.\.|…|x{3,}|\*{3,}|redacted|hidden|unset|none|null|"
+    r"^(?:[<{$%*\[(]|\.\.\.|…|x{3,}|argon|pbkdf|"
+    r"(?:redacted|hidden|unset|none|null|"
     r"required|optional|example|placeholder|changeme|env|environment|keychain|"
     r"prompt|stored|saved|set|the|a|an|in|on|from|via|with|not|never|same|"
-    r"shown|scrubbed|removed|rotated|revoked|generated|hashed|argon|pbkdf|totp)",
+    r"shown|scrubbed|removed|rotated|revoked|generated|hashed|totp)(?![A-Za-z0-9]))",
     re.I)
 
 
@@ -61,7 +69,7 @@ def _plausible(kind: str, value: str) -> bool:
         return True
     if _NOT_A_VALUE.match(value):
         return False
-    v = value.rstrip(".:")
+    v = re.sub(r"\s+", "", value).rstrip(".,:;!?)]}>\"'`\\")
     if len(v) < 6:
         return False
     classes = sum(bool(re.search(p, v)) for p in (r"[a-z]", r"[A-Z]", r"\d", r"[^A-Za-z0-9]"))

@@ -37,6 +37,7 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -44,7 +45,7 @@ import struct
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 ACCESS_TTL = 3600                 # 1 hour
 REFRESH_TTL = 30 * 86400          # 30 days, rolling
@@ -66,6 +67,7 @@ CLAIM_TTL = 3600                  # a computer's report of a save: an hour (the 
 CLAIM_MAX = 500                   # reports one computer can have waiting
 INTRO_TTL = 600                   # introduction codes: 10 minutes, single use
 SENDER_IDLE = 30 * 86400          # an introduced sender lapses after this long unused
+INBOX_STORES_MAX = 20             # stores one login may keep an inbox for
 PASS_PREFIX = "fdbp_"             # an introduced sender's pass: recognisable, so a note that
                                   # quotes one can be refused
 
@@ -283,6 +285,26 @@ def totp_uri(secret: str, account: str, issuer: str = "FornixDB") -> str:
 
 # ------------------------------------------------------------------- store
 
+def redirect_well_formed(uri) -> bool:
+    """Is this address exactly where a browser will go? No user name before an
+    @, no backslash (browsers read it as a slash), no control character, space
+    or #fragment. Plain http only to this computer itself."""
+    if not isinstance(uri, str) or not uri or len(uri) > 2000 or "\\" in uri \
+            or any(not "!" <= ch <= "~" for ch in uri):
+        return False
+    try:
+        u = urlsplit(uri)
+        u.port                                    # raises on a bad port
+    except ValueError:
+        return False
+    if u.fragment or not u.hostname or "@" in u.netloc:
+        return False
+    if u.scheme == "http":
+        return re.fullmatch(r"(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?",
+                            u.netloc, re.I) is not None
+    return u.scheme == "https"
+
+
 class AuthStore:
     """auth.db. One connection per thread (the HTTP server is threaded)."""
 
@@ -362,7 +384,20 @@ class AuthStore:
         self.set("public_url", public_url.rstrip("/"))
         allow = list(DEFAULT_REDIRECT_ALLOW) + list(allow_redirects or [])
         self.set("redirect_allow", json.dumps(sorted(set(allow))))
+        self._end_sign_ins()
         return secret
+
+    def _end_sign_ins(self) -> None:
+        """A new owner login ends what the old one approved: every browser
+        sign-in's tokens, codes on their way, and the known devices. Computers'
+        own tokens (`server token create`) are not sign-ins and keep working."""
+        now = _now()
+        with self.conn:
+            self.conn.execute("UPDATE token SET revoked = ? WHERE revoked IS NULL AND "
+                              "client_id IN (SELECT client_id FROM client "
+                              "WHERE kind = 'oauth')", (now,))
+            self.conn.execute("DELETE FROM code WHERE used IS NULL")
+            self.conn.execute("UPDATE device SET revoked = ? WHERE revoked IS NULL", (now,))
 
     @property
     def public_url(self) -> str:
@@ -414,7 +449,8 @@ class AuthStore:
         last = int(self.get("totp_last_step", "0") or 0)
         code = (code or "").strip().replace(" ", "")
         for step in (cur - 1, cur, cur + 1):
-            if secret and step > last and hmac.compare_digest(totp_at(secret, step), code):
+            if (secret and step > last and code.isascii()
+                    and hmac.compare_digest(totp_at(secret, step), code)):
                 step_ok = step
                 break
         if held:
@@ -452,6 +488,9 @@ class AuthStore:
         if not key:
             return
         with self.conn:
+            # read and write as one step: wrong logins that arrive together
+            # must each count
+            self.conn.execute("BEGIN IMMEDIATE")
             r = self.conn.execute("SELECT fails, strikes, last_fail FROM login_source "
                                   "WHERE key = ?", (key,)).fetchone()
             fails, strikes = (r[0], r[1]) if r and now - r[2] <= LOGIN_QUIET_RESET else (0, 0)
@@ -587,13 +626,10 @@ class AuthStore:
 
     # ---- clients
     def redirect_allowed(self, uri: str) -> bool:
-        from urllib.parse import urlsplit
-        try:
-            u = urlsplit(uri)
-        except ValueError:
+        if not redirect_well_formed(uri):
             return False
-        if u.scheme == "http" and u.hostname in ("127.0.0.1", "localhost", "::1"):
-            return not u.fragment                 # loopback, any port/path
+        if uri.lower().startswith("http:"):
+            return True                           # loopback, any port/path
         allow = json.loads(self.get("redirect_allow", "[]") or "[]")
         return uri in allow
 
@@ -607,10 +643,10 @@ class AuthStore:
     def set_redirect_allow(self, add: list[str] = (), remove: list[str] = ()) -> list[str]:
         """Change the extra redirect URIs in place (the owner login and the
         authenticator secret are untouched, unlike `server init`)."""
-        from urllib.parse import urlsplit
         for u in add:
             parts = urlsplit(u)
-            if parts.scheme != "https" or not parts.hostname or parts.fragment:
+            if (parts.scheme != "https" or not parts.hostname or parts.fragment
+                    or not redirect_well_formed(u)):
                 raise ValueError(f"a redirect URI must be https with a host and no "
                                  f"#fragment (loopback is always allowed): {u!r}")
         cur = (set(self.redirect_allow()) | set(add)) - set(remove)
@@ -667,21 +703,33 @@ class AuthStore:
                           "VALUES (?, ?, ?, ?) ON CONFLICT(client_id, store) DO UPDATE "
                           "SET box = excluded.box, seen = excluded.seen",
                           (client_id, store, json.dumps(box), _now()))
+                c.execute("DELETE FROM inbox WHERE client_id = ? AND store NOT IN "
+                          "(SELECT store FROM inbox WHERE client_id = ? "
+                          "ORDER BY seen DESC, rowid DESC LIMIT ?)",
+                          (client_id, client_id, INBOX_STORES_MAX))
             else:
                 c.execute("DELETE FROM inbox WHERE client_id = ? AND store = ?",
                           (client_id, store))
 
     def inboxes(self) -> list[dict]:
-        """[{name, client_id, topics, from, seen}] of every client that still has
-        access."""
-        return [{"name": r["display_name"] or r["client_name"] or r["client_id"],
-                 "client_id": r["client_id"],
-                 "seen": r["seen"], **json.loads(r["box"])}
-                for r in self.conn.execute(
-                    "SELECT i.box, i.seen, c.client_id, c.client_name, c.display_name "
-                    "FROM inbox i JOIN client c ON c.client_id = i.client_id "
-                    "WHERE c.approved IS NOT NULL AND c.revoked IS NULL "
-                    "ORDER BY 5, 4, i.store")]
+        """[{name, client_id, topics, from, seen}] of every computer that still
+        has access. Every client reads this list, so it holds only what a
+        computer's own token asked for, in the shape an inbox has."""
+        from .sync import clean_inbox
+        out = []
+        for r in self.conn.execute(
+                "SELECT i.box, i.seen, c.client_id, c.client_name, c.display_name "
+                "FROM inbox i JOIN client c ON c.client_id = i.client_id "
+                "WHERE c.approved IS NOT NULL AND c.revoked IS NULL AND c.kind = 'static' "
+                "ORDER BY 5, 4, i.store"):
+            try:
+                box = clean_inbox(json.loads(r["box"]), strict=True)
+            except ValueError:                    # kept before the shape was checked
+                continue
+            if box:
+                out.append({"name": r["display_name"] or r["client_name"] or r["client_id"],
+                            "client_id": r["client_id"], "seen": r["seen"], **box})
+        return out
 
     def find_client(self, ref: str) -> sqlite3.Row | None:
         """By client_id, or by the owner-given name (unique among live ones)."""
@@ -714,6 +762,8 @@ class AuthStore:
             raise AuthError("invalid_client", "unknown or revoked client")
         if q.get("redirect_uri") not in json.loads(c["redirect_uris"] or "[]"):
             raise AuthError("invalid_request", "redirect_uri does not match registration")
+        if not redirect_well_formed(q["redirect_uri"]):     # registered before this check
+            raise AuthError("invalid_request", "redirect_uri is not a plain address")
         return c
 
     def check_authorize_params(self, q: dict) -> str:

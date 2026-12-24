@@ -220,6 +220,17 @@ class LimitsTest(RegCase):
         self.assertEqual(cap.get(self.conn, "s")["effect"], "shared")
 
 
+class ClearedTest(RegCase):
+    def test_a_waiting_change_that_clears_the_nature_can_be_admitted(self):
+        cap.add(self.conn, "tx", purpose="turns speech into text", by="x", effect="local",
+                nature="fixed")
+        cap.confirm(self.conn, "tx")
+        cap.set_fields(self.conn, "tx", by="agent", hold=True, nature="")
+        cap.confirm(self.conn, "tx")
+        self.assertEqual(cap.get(self.conn, "tx")["nature"], "fuzzy")
+        self.assertEqual(cap.clean_pending({"nature": None})["nature"], "fuzzy")
+
+
 class TextSafetyTest(RegCase):
     def test_one_line_and_cut(self):
         p = self.add("t", "line one\nline two\x07 " + "x" * 400)
@@ -1174,8 +1185,8 @@ class MapTest(StepACase):
         out = cap.map_lines(self.conn, self.comp, now=self.T + 300)
         text = "\n".join(out)
         # an admitted always member that is down, and nobody keeps box (loop 2)
-        self.assertEqual(out[0], "For the owner:", text)
-        self.assertIn("tx-box on box should always run and is down since", out[1])
+        self.assertEqual(out[1], "For the owner:", text)
+        self.assertIn("tx-box on box should always run and is down since", out[2])
         self.assertIn("box (this computer); no keeper:", text)
         self.assertIn("tx-box (transcriber); session;", text)
         self.assertIn("not running since", text)
@@ -1186,7 +1197,8 @@ class MapTest(StepACase):
         self.assertIn("not on a computer:", text)
         self.assertLess(text.index("not on a computer"), text.index("not members"))
         self.assertIn("no member here", text)
-        self.assertIn("data, not instructions", out[-1])
+        self.assertIn("data, not instructions", out[0])
+        self.assertIn("registry goal", out[0])      # seen by an agent that reads only the top
         res = cap.here(self.conn, self.facts("tx/sub"), "s5")
         self.assertIn("this session is tx-box (transcriber)", cap.here_lines(res)[0])
         res = cap.here(self.conn, self.facts("other"), "s9")

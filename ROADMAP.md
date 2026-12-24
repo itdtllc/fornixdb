@@ -176,8 +176,8 @@ pulses all fire on the *right* memories instead of merely plausible ones.
   signal — an explicit "this helped" mark (`helpful_count`) and scan-verified
   downstream use of its pushes (`referenced_count`), rolled up at session start —
   and it feeds back into both ranking *and* the relevance floor. The closing
-  move, **directly downstream of L3**: every *unsolicited* surfacing — a
-  proactive push, a `brief`/`timeline` listing — is counted as an *impression*
+  move, **directly downstream of L3**: every proactive
+  push (never a mere listing in `brief`/`timeline`) is counted as an *impression*
   (`surfaced_count`), kept strictly apart from evidence of use, so the system
   can tell "this memory keeps getting surfaced but no one ever uses it" from
   "this memory is used." That gap nudges a **per-memory** push floor —

@@ -158,6 +158,115 @@ class TestLocalOnlyIsUntouched(SyncCase):
         self.assertFalse((self.d / "home" / "sync.json").exists())
 
 
+class TestServerPutBack(SyncCase):
+    """The server's store goes back to a backup; the computers sync on."""
+
+    def copy(self, src, dest):
+        a, b = sqlite3.connect(src), sqlite3.connect(dest)
+        a.backup(b)
+        a.close()
+        b.close()
+
+    def lose(self, name, mode, written):
+        """note one | backup | two more | restore, `written` rows on the server."""
+        st = self.machine(name, mode=mode)
+        st.store("note one")
+        self.assertFalse(self.sync(name)["server_restored"])
+        self.copy(self.server_db, self.d / "copy.db")
+        st.store("tax deadline is April 15")
+        st.store("garage code is 4411")
+        self.sync(name)
+        self.copy(self.d / "copy.db", self.server_db)
+        with self.server() as s:
+            for n in range(written):
+                s.store(f"plumber comes, {n}", recorded_time="2036-01-01T10:00:00")
+        return st
+
+    def test_both_sides_get_what_the_backup_missed(self):
+        for n, written in enumerate((0, 1, 2, 9)):     # its journal ends before, at or after ours
+            with self.subTest(written=written):
+                st = self.lose(f"laptop{n}", "both", written)
+                self.assertTrue(self.sync(f"laptop{n}")["server_restored"])
+                with self.server() as s:
+                    self.assertEqual(gists(s), gists(st))
+                    self.assertIn("tax deadline is April 15", gists(s))
+                    self.assertEqual(len(gists(s)), 3 + written)
+                self.assertFalse(self.sync(f"laptop{n}")["server_restored"])
+                self.assertEqual(self.sync(f"laptop{n}")["sent"], 0)
+                with self.server() as s:
+                    s.conn.execute("DELETE FROM memory")
+                    s.conn.commit()
+
+    def test_a_computer_that_only_sends(self):
+        st = self.lose("laptop", "push", 2)
+        self.assertTrue(self.sync("laptop")["server_restored"])
+        with self.server() as s:
+            self.assertEqual(len(gists(s)), 5)
+            tax = s.recall("tax deadline", embedder=False)[0]["id"]
+            s.tombstone(tax)
+        self.assertEqual(len(gists(st)), 3)
+        self.sync("laptop")
+        self.assertEqual(st.recall("tax deadline", embedder=False), [])
+        self.assertFalse(self.sync("laptop")["server_restored"])
+
+    def test_a_number_used_again_is_no_restore(self):
+        for mode in ("both", "push"):
+            st = self.machine(mode, mode=mode)
+            st.store(f"note {mode}")
+            self.sync(mode)
+            with self.server() as s:
+                i = s.store(f"a mistake {mode}")
+                s.tombstone(i)
+            self.sync(mode)
+            with self.server() as s:
+                s.conn.execute("DELETE FROM memory WHERE id = ?", (i,))
+                s.conn.commit()
+                self.assertEqual(s.store(f"the right one {mode}",
+                                         recorded_time="2036-01-01T10:00:00"), i)
+            r = self.sync(mode)
+            self.assertEqual((r["server_restored"], r["sent"]), (False, 0), mode)
+
+    def test_a_server_that_sends_its_journal_on(self):
+        self.machine("laptop").store("note one")
+        self.sync("laptop")
+        with self.server() as s:                    # as its own upload leaves it
+            s.conn.execute("DELETE FROM sync_journal")
+            s.conn.commit()
+        self.assertFalse(self.sync("laptop")["server_restored"])
+
+    def test_the_fetch_failed_before_the_restore(self):
+        for written in (0, 9):
+            name = f"laptop{written}"
+            st = self.machine(name)
+            st.store(f"note one {written}")
+            self.sync(name)
+            self.copy(self.server_db, self.d / "copy.db")
+            st.store(f"tax deadline {written}")
+            page = self.hub.sync_page
+            self.hub.sync_page = None
+            with self.assertRaises(sy.SyncError):
+                self.sync(name)
+            self.hub.sync_page = page
+            self.copy(self.d / "copy.db", self.server_db)
+            with self.server() as s:
+                for n in range(written):
+                    s.store(f"plumber {n}", recorded_time="2036-01-01T10:00:00")
+            self.assertTrue(self.sync(name)["server_restored"])
+            with self.server() as s:
+                self.assertIn(f"tax deadline {written}", gists(s))
+
+    def test_pruning_and_older_servers_are_no_restore(self):
+        st = self.machine("laptop")
+        st.store("note one")
+        self.sync("laptop")
+        with self.server() as s:
+            s.conn.execute("DELETE FROM memory")
+            s.conn.commit()
+        self.assertFalse(self.sync("laptop")["server_restored"])
+        for journal in (None, {}, {"top": 10 ** 6, "mark": None}):
+            self.assertFalse(sy._server_went_back(st.conn, journal, "3:abc"))
+
+
 class TestTwoMachines(SyncCase):
     def test_memories_flow_both_ways_and_are_never_doubled(self):
         a, b = self.machine("laptop"), self.machine("desktop")
@@ -413,7 +522,8 @@ class TestPushOnly(SyncCase):
         with self.server() as s:
             s.store("stays there")
         real = self.hub.sync_info
-        self.hub.sync_info = lambda: {k: v for k, v in real().items() if k != "features"}
+        self.hub.sync_info = lambda *a: {k: v for k, v in real().items()
+                                        if k not in ("features", "journal")}
         r = self.sync("laptop")
         self.assertTrue(r["old_server"])
         self.assertEqual((r["sent"], gists(a)), (1, ["goes up"]))
@@ -536,7 +646,8 @@ class TestForgetPushOnly(ForgetCase):
         a = self.machine("laptop")
         mid = a.store("the old address")
         info = self.hub.sync_info
-        self.hub.sync_info = lambda: {**info(), "features": ["corrections", "inbox"]}
+        self.hub.sync_info = lambda *a: {**info(), "journal": None,
+                                        "features": ["corrections", "inbox"]}
         self.sync("laptop")
         a.tombstone(mid)
         self.sync("laptop")
@@ -690,7 +801,7 @@ class TestInbox(SyncCase):
         self.inbox("laptop", ["for-laptop"])
         self.note("left while the server was old", ["for-laptop"])
         real = self.hub.sync_info
-        self.hub.sync_info = lambda: {**real(), "features": ["corrections"]}
+        self.hub.sync_info = lambda *a: {**real(), "journal": None, "features": ["corrections"]}
         self.assertTrue(self.sync("laptop")["old_inbox"])
         self.assertEqual(gists(a), [])
         self.hub.sync_info = real

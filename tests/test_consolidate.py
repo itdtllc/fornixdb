@@ -3,11 +3,13 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest import mock
 
 os.environ["FORNIXDB_VECTORS"] = "off"  # deterministic: no ambient-model auto-embed
 os.environ["FORNIXDB_TRANSCRIPTS"] = "off"  # dream must not scan this machine's
                                             # real ~/.claude/projects from tests
 
+from fornixdb import consolidate
 from fornixdb.consolidate import (CHRONIC_MIN_PUSHES, DIAL_MIN_IMPRESSIONS,
                                   DIAL_MIN_SHADOW, RESOLUTION_COSINE,
                                   RESOLUTION_STRONG_COSINE, _dream_narrative,
@@ -85,7 +87,7 @@ class TestPropose(unittest.TestCase):
     # ------------------------------------------------------------ poor gists
 
     def test_gist_heuristics(self):
-        self.assertIsNotNone(_gist_problem("x" * 201, None))
+        self.assertIsNotNone(_gist_problem("x" * 401, None))
         self.assertIsNotNone(_gist_problem("a1b2 3f9e 77ab c0de", None))
         self.assertIsNotNone(_gist_problem("the fix", "the fix was to retry"))
         self.assertIsNone(_gist_problem("plain healthy gist", "other detail"))
@@ -98,7 +100,8 @@ class TestPropose(unittest.TestCase):
 
     def test_poor_gist_proposed_with_reason(self):
         ok = self.s.store("a perfectly healthy gist", "detail")
-        bad = self.s.store("x" * 250, "detail")
+        bad = self.s.store("x", "detail")
+        self.s.set_gist(bad, "x" * 450)      # the write path would split it
         work = propose(self.s)
         ids = [g["id"] for g in work["gists"]]
         self.assertIn(bad, ids)
@@ -224,15 +227,36 @@ class TestPropose(unittest.TestCase):
 
     # ----------------------------------------------------------- sleep / dream
 
-    def test_dream_empty_store_is_tidy(self):
+    def test_an_empty_store_is_not_called_tidy(self):
         rep = dream(self.s)
         self.assertEqual(rep["counts"]["total"], 0)
-        self.assertIn("nothing to reconcile", rep["narrative"])
+        self.assertIn("no memories to dream about yet", rep["narrative"])
+        self.assertNotIn("tidy", rep["narrative"])
         self.assertIn("status", rep)
         self.assertIn("work", rep)
 
+    def test_a_store_with_nothing_to_do_is_tidy(self):
+        m = self.s.store("the kettle is in the left cupboard", kind="semantic")
+        self.s.tag(m, "kitchen")
+        rep = dream(self.s)
+        self.assertEqual(rep["counts"]["total"], 0)
+        self.assertIn("memories are tidy", rep["narrative"])
+
+    def test_a_long_list_of_gists_is_cut_and_says_so(self):
+        import contextlib
+        import io
+        from fornixdb.cli import LONG_LIST_SHOWN, main
+        for i in range(LONG_LIST_SHOWN + 3):
+            self.s.store("1234 5678 9012 " + str(i), kind="semantic")
+        for cmd in (["dream"], ["consolidate", "propose"]):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                main(["--db", str(Path(self.tmp.name) / "t.db"), *cmd])
+            self.assertEqual(out.getvalue().count("tokens are non-alpha"), LONG_LIST_SHOWN)
+            self.assertIn("and 3 more (--json lists them all)", out.getvalue())
+
     def test_dream_counts_match_worklist_and_narrates(self):
-        self.s.store("x" * 250, "detail")                     # a gist to tidy
+        self.s.set_gist(self.s.store("x", "detail"), "x" * 450)   # a gist to tidy
         self._pair("the deploy script reads config from env",  # a merge pair
                    "the deploy script reads config from env always")
         rep = dream(self.s)
@@ -388,6 +412,32 @@ class TestResolutionHeal(unittest.TestCase):
         res = propose(self.s)["resolutions"]
         self.assertEqual(len(res), 1)
         self.assertEqual(res[0]["ids"], [task, close])  # old -> new, direction settled
+
+    def test_only_task_and_closure_pairs_are_compared(self):
+        """Comparing every pair took minutes on a store of thousands."""
+        task, close = self._task_then_close()
+        for i in range(12):
+            embed_memory(self.s, self.emb,
+                         self.s.store(f"the chart axis renders blue number {i}"))
+        with mock.patch.object(consolidate, "cosine", wraps=cosine) as compared:
+            res = consolidate._resolution_scan(self.s, set())
+        self.assertEqual([r["ids"] for r in res], [[task, close]])
+        self.assertEqual(compared.call_count, 1)
+
+    def test_equal_pairs_come_in_one_order(self):
+        """At the cap a tie must not pick a different pair from run to run."""
+        pairs = []
+        for _ in range(3):
+            pairs.append(list(self._task_then_close()))
+        res = consolidate._resolution_scan(self.s, set())
+        self.assertEqual(len({r["cosine"] for r in res}), 1)
+        self.assertEqual([r["ids"] for r in res], sorted(r["ids"] for r in res))
+        self.assertLessEqual({tuple(p) for p in pairs}, {tuple(r["ids"]) for r in res})
+
+    def test_a_task_written_after_the_closure_is_not_closed_by_it(self):
+        task, close = self._task_then_close()
+        _age(self.s, close, 8)
+        self.assertEqual(propose(self.s)["resolutions"], [])
 
     def test_no_resolution_without_closure_language(self):
         task = self.s.store(self.TASK, kind="semantic")
@@ -831,6 +881,7 @@ class TestChronicNoise(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.s = file_store(self.tmp.name)
+        set_config(self.s, "proactive_recall", "on")   # something is pushing
 
     def tearDown(self):
         self.s.close()
@@ -852,6 +903,19 @@ class TestChronicNoise(unittest.TestCase):
         self.assertEqual(entry["pushed"], CHRONIC_MIN_PUSHES)
         self.assertEqual(entry["pulls"], 7)   # reported, never an exemption
         self.assertEqual(entry["project"], "other")
+
+    def test_nothing_is_blamed_for_being_listed_while_pushes_are_off(self):
+        mid = self.s.store("a note every brief lists", kind="semantic")
+        self._pushed(mid, 200)
+        self.s.conn.execute("DELETE FROM meta WHERE key LIKE '%proactive_recall'")
+        self.s.conn.commit()                            # as shipped: no dial set
+        self.assertEqual(propose(self.s)["chronic"], [])
+        set_config(self.s, "proactive_recall", "off")
+        self.assertEqual(propose(self.s)["chronic"], [])
+        for dial in ("rhythmic_recall", "parallel_recall"):
+            set_config(self.s, dial, "on")
+            self.assertEqual([m["id"] for m in propose(self.s)["chronic"]], [mid])
+            set_config(self.s, dial, "off")
 
     def test_below_threshold_stays_with_the_floor_not_the_dream(self):
         mid = self.s.store("young noise", kind="semantic")
@@ -890,7 +954,7 @@ class TestChronicNoise(unittest.TestCase):
         self._pushed(mid, 9)
         rep = dream(self.s)
         self.assertEqual(rep["counts"]["chronic"], 1)
-        self.assertIn("chronically ignored push", rep["narrative"])
+        self.assertIn("shown often but never used", rep["narrative"])
 
 
 # Use-credit refresh at dream pass open (2026-07-03): the mechanical half —

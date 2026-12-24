@@ -77,7 +77,7 @@ class TestProtocol(unittest.TestCase):
                          content="GPU exclusion holds on adopt paths too.")
         self.assertIn("supersedes #1", out["content"][0]["text"])
         out = self._call("forget_memory", ref="gpu-rule")
-        self.assertIn("tombstoned, recoverable", out["content"][0]["text"])
+        self.assertIn("`fornixdb restore 2` brings it back", out["content"][0]["text"])
 
     def _project_of(self, name):
         return self.srv.store.conn.execute(

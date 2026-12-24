@@ -177,18 +177,17 @@ def set_config(store: MemoryStore, key: str, value: str) -> None:
                              "'off' to clear (default 3)")
     if key == "frozen":
         value = "1" if value in ("1", "on", "true", "yes") else "0"
-    if key == "machine_budget_mb":  # owner touched the cap = the review
-        store.conn.execute("DELETE FROM meta WHERE key = 'machine_budget_defaulted'")
-    if key in ("disk_budget_mb", "machine_budget_mb", "parallel_domains",
-               "parallel_limit") and value in ("off", "none"):
-        store.conn.execute("DELETE FROM meta WHERE key = ?", (key,))
-    else:
-        store.conn.execute(
-            "INSERT INTO meta(key, value) VALUES (?,?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (key, value),
-        )
-    store.conn.commit()
+    with store.write_txn() as conn:
+        if key == "machine_budget_mb":  # owner touched the cap = the review
+            conn.execute("DELETE FROM meta WHERE key = 'machine_budget_defaulted'")
+        if key in ("disk_budget_mb", "machine_budget_mb", "parallel_domains",
+                   "parallel_limit") and value in ("off", "none"):
+            conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+        else:
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES (?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value))
     # settings are cached per store instance — drop so changes apply immediately
     store.__dict__.pop("_frozen_cache", None)
     store.__dict__.pop("_decay_cache", None)

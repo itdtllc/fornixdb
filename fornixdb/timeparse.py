@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta
 
+from . import clock as _clock
+
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 MONTHS = (
     "january", "february", "march", "april", "may", "june",
@@ -46,6 +48,43 @@ def _digitize(t: str) -> str:
     return _SINGLE_RE.sub(lambda m: str(_SINGLES[m.group(1)]), t)
 
 
+def parse_iso(text: str) -> datetime:
+    """An ISO date or timestamp as the store's wall-clock time (clock.py), without a
+    zone: that is how every time in a store is written and compared. "Z" and
+    offsets are converted. Raises ValueError for anything else."""
+    t = text.strip()
+    if t[-1:] in ("Z", "z"):                 # Python 3.10 does not read a "Z"
+        t = t[:-1] + "+00:00"
+    d = datetime.fromisoformat(t)
+    if d.tzinfo is not None:
+        try:
+            d = d.astimezone(_clock.zone()).replace(tzinfo=None)
+        except (OverflowError, OSError):
+            raise ValueError(f"That date is out of range: {text!r}") from None
+    return d
+
+
+def parse_event(text: str, now: datetime | None = None) -> datetime:
+    """The single moment a time names, for WRITING when something happened: an
+    ISO time, or a phrase as recall takes it ("yesterday 3pm", "last friday",
+    "2 hours ago"), whose start is meant."""
+    try:
+        return parse_iso(text)
+    except ValueError:
+        pass
+    m = re.fullmatch(r"(.+?)(?:\s+at)?\s+(noon|midnight|\d{1,2}(?::\d{2})?\s*"
+                     r"(?:am|pm|a\.m\.|p\.m\.)?)", text.strip().lower())
+    clock = _parse_clock(m.group(2)) if m else None
+    if clock:
+        try:
+            start, _ = parse_when(m.group(1), now)
+            return start.replace(hour=clock[0], minute=clock[1],
+                                 second=0, microsecond=0)
+        except ValueError:
+            pass
+    return parse_when(text, now)[0].replace(microsecond=0)
+
+
 def _day(d: datetime) -> tuple[datetime, datetime]:
     start = d.replace(hour=0, minute=0, second=0, microsecond=0)
     return start, start + timedelta(days=1)
@@ -69,7 +108,7 @@ def parse_when(text: str, now: datetime | None = None) -> tuple[datetime, dateti
 
 
 def _parse_when(text: str, now: datetime | None = None) -> tuple[datetime, datetime]:
-    now = now or datetime.now()
+    now = now or _clock.now()
     t = _digitize(text.strip().lower())
 
     # "since june 5" / "since last week": from the start of that time until now
@@ -234,7 +273,7 @@ def _parse_when(text: str, now: datetime | None = None) -> tuple[datetime, datet
 
     # full ISO timestamp
     try:
-        d = datetime.fromisoformat(text.strip())
+        d = parse_iso(text)
         return _day(d)
     except ValueError:
         pass
@@ -284,7 +323,7 @@ def parse_due(text: str, now: datetime | None = None) -> datetime:
     always in the future. Raises ValueError for phrases it doesn't
     understand, or an explicit timestamp in the past.
     """
-    now = now or datetime.now()
+    now = now or _clock.now()
     t = _digitize(re.sub(r"\s+", " ", text.strip().lower()))
     day0 = now.replace(hour=0, minute=0, second=0, microsecond=0)
 
@@ -383,7 +422,7 @@ def parse_due(text: str, now: datetime | None = None) -> datetime:
 
     # explicit ISO date or timestamp — must actually be in the future
     try:
-        d = datetime.fromisoformat(text.strip())
+        d = parse_iso(text)
         if len(text.strip()) <= 10:               # bare date → default morning
             d = d.replace(hour=MORNING_H)
         if d <= now:

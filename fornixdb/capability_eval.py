@@ -297,7 +297,7 @@ def run(embedder=None) -> dict:
     from . import registry_run as rr
     owner = rr.owner_lines(rr.View(conn, "laptop", 1_800_000_000.0 + 300))
     if not any(x.startswith("backup-runner on laptop should always run") for x in owner) \
-            or "`registry start NAME`" not in cap.map_lines(conn, "laptop")[-1]:
+            or "`registry start NAME`" not in cap.map_lines(conn, "laptop")[0]:
         shape.append("the always member that is down is not on the owner's list, or the "
                      "map does not say how to ask for a start")
     if not cap.unlisted(conn) or "session-b" in str(
