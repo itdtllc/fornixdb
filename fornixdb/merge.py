@@ -295,7 +295,8 @@ def merge_stores(source: str | os.PathLike, target_conn: sqlite3.Connection,
                           [(sent_by, mid, sent_by) for mid in rep._inserted.values()])
         if sync:
             _sync_state(src, t, idmap, src_id, rep)
-        _merge_side_tables(src, t, idmap, rep, sync=sync)
+        _merge_side_tables(src, t, idmap, rep, sync=sync,
+                           journaled=journaled, fetched=not keep_journal)
         _merge_aliases(src, t, rep)
         if journaled and not keep_journal:
             t.execute("DELETE FROM sync_journal WHERE seq > ?", (j0,))
@@ -521,7 +522,8 @@ def _hand_over_name(t, old: int) -> None:
 
 
 def _merge_side_tables(src, t, idmap: dict, rep: MergeReport, *,
-                       sync: bool = False) -> None:
+                       sync: bool = False, journaled: bool = False,
+                       fetched: bool = False) -> None:
     inserted = rep._inserted
     del rep._inserted
 
@@ -539,9 +541,32 @@ def _merge_side_tables(src, t, idmap: dict, rep: MergeReport, *,
         rep.topics += t.execute("INSERT OR IGNORE INTO memory_topic VALUES (?, ?)",
                                 (mid, tp)).rowcount
 
+    def side(name):
+        return src.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                           "AND name = ?", (name,)).fetchone()
+
+    def replaced(a, b, relation):          # is this link the record of a replacement?
+        return relation == "supersedes" and t.execute(
+            "SELECT 1 FROM memory WHERE id = ? AND superseded_by = ?", (b, a)).fetchone()
+
+    # A link taken back here stays away, unless the sender made it anew, knowing
+    # of the removal: one that has not heard of it yet doesn't undo it.
+    gone, made, read = {}, set(), 0
+    if sync and journaled:
+        from .sync import new_links, removed_links
+        gone = removed_links(t)
+        if gone and side("sync_linked"):
+            made = {tuple(r) for r in src.execute(
+                "SELECT memory_id, related_id, relation FROM sync_linked")}
+            r = src.execute("SELECT value FROM meta WHERE key = 'delta_read'").fetchone()
+            read = int(r[0]) if r else 0
     for r in src.execute("SELECT memory_id, related_id, relation FROM memory_link"):
         a, b = idmap.get(r[0]), idmap.get(r[1])
         if a is None or b is None or a == b:
+            continue
+        cut = gone.get((a, b, r[2]))
+        if cut is not None and not (tuple(r) in made and cut <= read) \
+                and not replaced(a, b, r[2]):
             continue
         rep.links += t.execute("INSERT OR IGNORE INTO memory_link VALUES (?, ?, ?)",
                                (a, b, r[2])).rowcount
@@ -564,6 +589,16 @@ def _merge_side_tables(src, t, idmap: dict, rep: MergeReport, *,
             if idmap.get(r[0]) is not None:
                 t.execute("DELETE FROM memory_topic WHERE memory_id = ? AND topic_id = "
                           "(SELECT id FROM topic WHERE name = ?)", (idmap[r[0]], r[1]))
+
+    if sync and side("sync_unlink"):
+        # one made here again since, and not sent yet, is newer than what was fetched
+        again = new_links(t) if fetched and journaled else set()
+        for r in src.execute("SELECT memory_id, related_id, relation "
+                             "FROM sync_unlink").fetchall():
+            x = (idmap.get(r[0]), idmap.get(r[1]), r[2])
+            if x not in again and not replaced(*x):
+                t.execute("DELETE FROM memory_link WHERE memory_id = ? AND related_id = ? "
+                          "AND relation = ?", x)
 
     # Per-row companions: only for rows this run created (a duplicate already
     # has its own vectors / reminder state in the target). In sync, a row can

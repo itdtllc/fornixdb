@@ -128,7 +128,7 @@ def remote_scope(args) -> str:
 REMOTE_READ_VERBS = frozenset({"recall", "timeline", "show", "lineage", "brief",
                                "topics", "stats", "projects", "secrets-scan"})
 REMOTE_WRITE_VERBS = frozenset({"store", "supersede", "restore", "link", "jot", "candidates",
-                                "remind", "due", "ack", "tag", "untag", "set-gist",
+                                "remind", "due", "ack", "tag", "untag", "unlink", "set-gist",
                                 "irrelevant", "helpful", "task"})
 
 
@@ -553,6 +553,12 @@ def _main(argv: list[str] | None = None) -> int:
     lp.add_argument("related_id", type=int)
     lp.add_argument("--relation", choices=RELATIONS, default="relates")
 
+    ulp = sub.add_parser("unlink", help="take back a link made by mistake (both memories stay)")
+    ulp.add_argument("memory_id", type=int)
+    ulp.add_argument("related_id", type=int)
+    ulp.add_argument("--relation", choices=RELATIONS,
+                     help="which one, when the two have several links")
+
     jp = sub.add_parser("jot", help="stage a raw thought for later review (cheap "
                                     "mid-work capture, not yet a memory)")
     jp.add_argument("note")
@@ -809,6 +815,9 @@ def _main(argv: list[str] | None = None) -> int:
     svp.add_argument("--trust-proxy", action="store_true",
                      help="behind a local reverse proxy: take the client address "
                           "from X-Forwarded-For")
+    svp.add_argument("--with-shared", action="store_true",
+                     help="also answer from this computer's own shared memories "
+                          "(its shared tier); left out by default")
     svp.add_argument("--timezone", metavar="ZONE",
                      help="the owner's time zone, such as America/Chicago, when this computer's "
                           "clock is set to another (or FORNIXDB_TIMEZONE): times are stored "
@@ -1354,7 +1363,7 @@ def _server_cmd(args) -> int:
         return serve(args.db or str(default_db_path()), path, args.host, args.port,
                      tls_cert=args.tls_cert, tls_key=args.tls_key,
                      insecure_lan=args.insecure_lan, trust_proxy=args.trust_proxy,
-                     shared=not args.no_shared)
+                     shared=args.with_shared and not args.no_shared)
     auth = AuthStore(path)
     try:
         sc = args.server_cmd
@@ -2677,9 +2686,14 @@ def _sync_cmd(args, store) -> int:
             print(f"  … and {len(rep['arrived']) - 20} more")
         if rep.get("server_restored"):
             print("  the server's store was put back from a backup: everything here was "
-                  "sent again, so it has what the backup missed")
+                  "sent again, so it has what the backup missed. A link removed after that "
+                  "backup can be back: `unlink` it again")
         if rep.get("clocks"):
             print(f"  {rep['clocks']}", file=sys.stderr)
+        if n := rep.get("held_unlinks"):
+            print(f"  note: this server is older than `unlink`, so {n} removed link"
+                  f"{' waits' if n == 1 else 's wait'} here until it is upgraded",
+                  file=sys.stderr)
         if rep["old_server"]:
             print("  note: this server is older than push-only sync, so corrections "
                   "made there can't come back until it is upgraded", file=sys.stderr)
@@ -3833,6 +3847,14 @@ def _dispatch(p, args, store, stores) -> int:
             print(f"refused: {e}", file=sys.stderr)
             return 1
         print(f"#{args.memory_id} {args.relation} #{args.related_id}")
+
+    elif args.cmd == "unlink":
+        try:
+            relation = store.unlink(args.memory_id, args.related_id, args.relation)
+        except (FrozenStoreError, ValueError) as e:
+            print(f"not unlinked: {e}", file=sys.stderr)
+            return 1
+        print(f"#{args.memory_id} no longer {relation} #{args.related_id}")
 
     elif args.cmd == "jot":
         try:

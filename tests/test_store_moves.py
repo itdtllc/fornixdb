@@ -110,6 +110,7 @@ class TestSyncRoundTrip(Base):
         rows = self.a.conn.execute("SELECT memory_id, what FROM sync_journal").fetchall()
         p = self._page()
         sync.build_delta(self.a.conn, {r[0] for r in rows}, p, untag=sync._untagged(rows),
+                         unlink=sync._unlinked(rows),
                          origins={m: (store_uuid(self.b.conn), s) for s, m in
                                   self.a.conn.execute(
                                       "SELECT source_row, memory_id FROM merge_origin")})
@@ -274,8 +275,42 @@ class TestSyncRoundTrip(Base):
         self.assertEqual(got["boiler visit"]["topics"], ["house"])
         self.assertIsNotNone(self.b.list_feedback()[0]["retracted"])
 
+    def links(self, store):
+        return {tuple(r) for r in store.conn.execute(
+            "SELECT a.gist, b.gist, l.relation FROM memory_link l JOIN memory a ON "
+            "a.id = l.memory_id JOIN memory b ON b.id = l.related_id")}
+
+    def test_a_removed_link_goes_both_ways(self):
+        self.b.store("only here, so the numbers differ")
+        x, y, z = (self.a.store(g) for g in ("the shed plan", "the roof quote", "a recipe"))
+        self.a.link(x, y, "refines")
+        self.a.link(x, z)
+        self.a.link(z, y)
+        self.push()
+        self.assertEqual(len(self.links(self.b)), 3)
+        self.a.unlink(x, z)
+        self.a.unlink(z, y)
+        self.a.link(z, y)                          # put back: stays
+        self.push()
+        kept = {("the shed plan", "the roof quote", "refines"),
+                ("a recipe", "the roof quote", "relates")}
+        self.assertEqual(self.links(self.b), kept)
+        ids = {r["gist"]: r["id"] for r in self.b.conn.execute("SELECT id, gist FROM memory")}
+        self.b.unlink(ids["a recipe"], ids["the roof quote"])
+        self.pull()
+        self.assertEqual(self.links(self.a), {("the shed plan", "the roof quote", "refines")})
+
+    def test_a_pruned_memorys_links_are_not_news(self):
+        x, y = self.a.store("the shed plan"), self.a.store("the roof quote")
+        self.a.link(x, y)
+        self.a.conn.execute("DELETE FROM memory WHERE id = ?", (y,))
+        self.a.conn.commit()
+        self.assertEqual(sync._unlinked(self.a.conn.execute(
+            "SELECT memory_id, what FROM sync_journal")), set())
+
     def test_an_older_journal_learns_the_new_changes(self):
         self.a.conn.execute("DROP TRIGGER sync_j_untag")
+        self.a.conn.execute("DROP TRIGGER sync_j_unlink")
         self.assertTrue(sync._outdated(self.a.conn))
         sync.enable_journal(self.a.conn)
         self.assertFalse(sync._outdated(self.a.conn))

@@ -9,6 +9,31 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.29.0] - 2026-12-24
+
+*Take back a wrong link.* A link made by mistake can be removed, here and on every computer that
+syncs, and the hosted server is stricter about what an app its owner has not introduced may
+change. Update the server before the computers that sync with it.
+
+### Added
+- `fornixdb unlink A B` takes back a link made by mistake. Both memories stay, and the removal
+  reaches the server and every computer that has the two memories, also one that only sends. The
+  server and the computer need this version for it; a removal made before then waits, and a
+  computer upgraded later catches up. Until a computer is upgraded it keeps its own copy.
+  A link two computers each made stays removed once one of them removes it; made again by one that
+  knows of the removal, it counts. The first sync after the upgrade reads the server's changes from
+  the start, once, so it takes longer.
+
+### Changed
+- Hosted server: with "introduced senders only" on, a sign-in without a pass can no longer forget
+  or replace a memory, nor save under a title in use; `forget_memory` and `supersede` take the
+  `pass` now. Without that setting nothing changes, and a computer's or an assistant's own token
+  needs no pass.
+- `serve` answers from its own store only. The shared memories of the computer it runs on are left
+  out unless it is started with `--with-shared`. If your server's clients relied on those, add it
+  to the start command when you upgrade. The start-up text no longer tells a client about the
+  server computer's disk cap.
+
 ## [1.28.0] - 2026-12-24
 
 *Ask a whole question.* Recall finds what a long question is about, a memory forgotten by mistake

@@ -252,6 +252,126 @@ class TestCalls(Case):
         self.store.store("written straight after")      # would wait for the lock
 
 
+class TestIntroducedOnly(Case):
+    """The owner's switch also covers what is already there: an app without a
+    pass may add memories, not forget or replace them."""
+
+    def setUp(self):
+        super().setUp()
+        self.auth.set_introduced_only(True)
+        self.app = self.login("Web App")[1]["access_token"]
+        self.old = self.store.store("The gate opens at nine", name="gate")
+
+    def tool(self, name, tok=None, **args):
+        st, out = self.post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                     "params": {"name": name, "arguments": args}},
+                            tok or self.app)
+        self.assertEqual(st, 200)
+        return text_of(out)
+
+    def live(self):
+        return self.store.conn.execute("SELECT superseded_time IS NULL FROM memory "
+                                       "WHERE id = ?", (self.old,)).fetchone()[0] == 1
+
+    def the_pass(self):
+        return self.tool("introduce", code=self.auth.introduce("Helper")
+                         ).split("Your pass: ")[1].split()[0]
+
+    def test_without_a_pass(self):
+        new = self.store.store("The gate opens at ten")
+        self.assertIn("introduced", self.tool("forget_memory", ref="gate"))
+        self.assertIn("introduced", self.tool("supersede", old="gate", new=str(new)))
+        for out in (self.tool("remember", title="gate", content="It never opens"),
+                    self.tool("remember_many", items=[
+                        {"title": "gate", "content": "It never opens"}])):
+            self.assertIn("NOT saved", out)
+        self.assertTrue(self.live())
+        self.assertEqual(self.store.conn.execute(
+            "SELECT count(*) FROM memory").fetchone()[0], 2)
+        self.assertIn("stored #", self.tool("remember", title="fence", content="A fence"))
+
+    def test_a_wrong_pass_is_none(self):
+        self.assertIn("introduced", self.tool("forget_memory", ref="gate", **{
+            "pass": "fdbp_wrong"}))
+        self.assertTrue(self.live())
+
+    def test_with_a_pass(self):
+        pw = self.the_pass()
+        self.assertIn("supersedes", self.tool("remember", title="gate",
+                                              content="It opens at ten", **{"pass": pw}))
+        self.assertIn("retired", self.tool("forget_memory", ref="gate", **{"pass": pw}))
+
+    def test_the_command_way_in(self):
+        old, new = str(self.old), str(self.store.store("The gate opens at ten"))
+        for argv in (["restore", old], ["set-gist", old, "It never opens"],
+                     ["unlink", old, new]):          # no tool does these
+            st, out = self.run_cli(*argv, tok=self.app)
+            self.assertEqual(st, 403, argv)
+            self.assertIn("no memory tool does it", out["error"])
+            self.assertNotIn("pass", out["error"])
+        for argv in (["supersede", old, new],
+                     ["store", "--gist", "It never opens", "--name", "gate"]):
+            st, out = self.run_cli(*argv, tok=self.app)
+            self.assertEqual(st, 403, argv)
+            self.assertIn("introduced", out["error"])
+            self.assertIn("A command can't carry a pass", out["error"])
+        self.assertIn("restoring", self.run_cli("restore", old, tok=self.app)[1]["error"])
+        self.assertTrue(self.live())
+        self.assertEqual(self.run_cli("store", "--gist", "A fence", "--name", "fence",
+                                      tok=self.app)[1]["rc"], 0)
+
+    def test_own_tokens_need_none(self):
+        _, helper = self.auth.create_static("Local Agent", assistant=True)
+        self.assertIn("supersedes", self.tool("remember", helper, title="gate",
+                                              content="It opens at ten"))
+        self.assertIn("retired", self.tool("forget_memory", self.pc, ref="gate"))
+
+    def test_nothing_changes_with_the_switch_off(self):
+        self.auth.set_introduced_only(False)
+        self.assertIn("supersedes", self.tool("remember", title="gate",
+                                              content="It opens at ten"))
+        self.assertIn("retired", self.tool("forget_memory", ref="gate"))
+
+
+class TestOwnStoreOnly(Case):
+    def serve(self, *argv):
+        with mock.patch("fornixdb.adapters.mcp_http.serve", return_value=0) as m:
+            cli.main(["--db", self.db, "serve", *argv])
+        return m.call_args.kwargs["shared"]
+
+    def test_left_out_unless_asked_for(self):
+        self.assertFalse(self.serve())
+        self.assertTrue(self.serve("--with-shared"))
+        self.assertFalse(mcp_http.Hub(self.db, self.auth).shared)
+
+    def test_the_disk_cap_is_not_a_clients_business(self):
+        with mock.patch("fornixdb.budget.machine_budget", return_value=(2 * 10**9, 0, True)):
+            _, out = self.post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                        "params": {"name": "startup_context",
+                                                   "arguments": {}}})
+            self.assertNotIn("memory cap", text_of(out))
+            here = FornixMCP(self.db, shared=False)
+            try:
+                self.assertIn("memory cap", here.startup_context())
+            finally:
+                for _, st in here.stores:
+                    st.close()
+
+    def test_recall_does_not_show_it(self):
+        tier = str(Path(self.tmp.name) / "tier.db")
+        s = MemoryStore(db_path=tier)
+        s.store("The workshop key hangs behind the door")
+        s.close()
+        with mock.patch.dict(os.environ, {"FORNIXDB_SHARED_DB": tier}):
+            for shared, there in ((False, False), (True, True)):
+                self.hub.close()
+                self.hub.shared = shared
+                _, out = self.post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                            "params": {"name": "recall_memory", "arguments": {
+                                                "query": "workshop key"}}})
+                self.assertEqual("behind the door" in text_of(out), there)
+
+
 class TestInitAgain(Case):
     def test_sign_ins_end_and_computers_stay(self):
         _, t = self.login()

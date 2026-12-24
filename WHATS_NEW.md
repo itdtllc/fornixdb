@@ -3,6 +3,16 @@
 The short version, newest first. The latest is on the [main page](README.md#whats-new),
 and [CHANGELOG.md](CHANGELOG.md) has every change in detail.
 
+## 1.28.0: ask a whole question (December 2026)
+
+An AI can ask its memory the way you would say it. Recall sets the filler words of a question
+aside and looks for any of the words that matter, in any script. And a memory that was forgotten
+or replaced by mistake can be brought back with one command. For example, `fornixdb recall "what
+was it again that the plumber said about the boiler in the basement"` finds the note "Plumber:
+boiler needs a new valve before winter", and `fornixdb restore 412` brings back a note that was
+forgotten as #412, its reminder included. This version also repaired many faults found in a
+review of the whole program.
+
 ## 1.27.0: see how it went last time (December 2026)
 
 When an AI puts several of your agents and tools to work on one goal, it can keep an account of

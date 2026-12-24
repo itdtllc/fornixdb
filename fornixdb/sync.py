@@ -49,7 +49,8 @@ How it works:
 
 What does not travel: usage counters (recall counts, salience), which describe
 how THIS machine uses a memory; edits made in place (`set-gist`); pruned
-rows; jots. Supersede, links, topics, feedback and reminder delivery do.
+rows; jots. Supersede, links and their removal, topics, feedback and reminder
+delivery do.
 
 The token (memory.read + memory.write) lives in ~/.fornixdb/sync.json, keyed by
 the store's path, never inside the store, so a copy of the store never carries
@@ -101,7 +102,8 @@ WHEN new.superseded_by IS NOT NULL
     INSERT INTO sync_journal(memory_id, what) VALUES (new.id, 'supersede');
 END;
 CREATE TRIGGER IF NOT EXISTS sync_j_link AFTER INSERT ON memory_link BEGIN
-    INSERT INTO sync_journal(memory_id, what) VALUES (new.memory_id, 'link');
+    INSERT INTO sync_journal(memory_id, what)
+        VALUES (new.memory_id, 'link:' || new.related_id || ':' || new.relation);
 END;
 CREATE TRIGGER IF NOT EXISTS sync_j_topic AFTER INSERT ON memory_topic BEGIN
     INSERT INTO sync_journal(memory_id, what) VALUES (new.memory_id, 'topic');
@@ -113,6 +115,12 @@ CREATE TRIGGER IF NOT EXISTS sync_j_untag AFTER DELETE ON memory_topic BEGIN
     INSERT INTO sync_journal(memory_id, what)
         SELECT old.memory_id, 'untag:' || name FROM topic WHERE id = old.topic_id;
 END;
+CREATE TRIGGER IF NOT EXISTS sync_j_unlink AFTER DELETE ON memory_link
+WHEN EXISTS (SELECT 1 FROM memory WHERE id = old.memory_id)
+ AND EXISTS (SELECT 1 FROM memory WHERE id = old.related_id) BEGIN
+    INSERT INTO sync_journal(memory_id, what)
+        VALUES (old.memory_id, 'unlink:' || old.related_id || ':' || old.relation);
+END;
 CREATE TRIGGER IF NOT EXISTS sync_j_retract
 AFTER UPDATE OF retracted ON recall_feedback WHEN new.retracted IS NOT old.retracted BEGIN
     INSERT INTO sync_journal(memory_id, what) VALUES (new.memory_id, 'feedback');
@@ -123,7 +131,8 @@ AFTER UPDATE OF delivered_at ON prospective WHEN new.delivered_at IS NOT NULL BE
 END;
 """
 _TRIGGERS = ("sync_j_memory", "sync_j_supersede", "sync_j_link", "sync_j_topic",
-             "sync_j_feedback", "sync_j_untag", "sync_j_retract", "sync_j_reminder")
+             "sync_j_feedback", "sync_j_untag", "sync_j_unlink", "sync_j_retract",
+             "sync_j_reminder")
 
 
 def has_journal(conn: sqlite3.Connection) -> bool:
@@ -145,6 +154,8 @@ def enable_journal(conn: sqlite3.Connection) -> int:
         if not fresh and _misses_forgets(conn):
             conn.execute("DROP TRIGGER IF EXISTS sync_j_supersede")
             _journal_forgotten(conn)
+        if not fresh and _links_unnamed(conn):
+            conn.execute("DROP TRIGGER IF EXISTS sync_j_link")
         for stmt in _split(_JOURNAL):      # one by one: executescript would commit
             conn.execute(stmt)
         n = 0
@@ -162,13 +173,21 @@ def _outdated(conn: sqlite3.Connection) -> bool:
     """Was this journal made by a version that did not record all of it?"""
     have = {r[0] for r in conn.execute(
         "SELECT name FROM sqlite_master WHERE type = 'trigger'")}
-    return _misses_forgets(conn) or not set(_TRIGGERS) <= have
+    return _misses_forgets(conn) or _links_unnamed(conn) or not set(_TRIGGERS) <= have
 
 
 def _misses_forgets(conn: sqlite3.Connection) -> bool:
     r = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'trigger' "
                      "AND name = 'sync_j_supersede'").fetchone()
     return r is None or "superseded_time" not in r[0]
+
+
+def _links_unnamed(conn: sqlite3.Connection) -> bool:
+    """A journal made before links could be removed says only that a memory got
+    one, not which."""
+    r = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'trigger' "
+                     "AND name = 'sync_j_link'").fetchone()
+    return r is None or "'link:'" not in r[0]
 
 
 def _journal_forgotten(conn: sqlite3.Connection) -> None:
@@ -229,7 +248,9 @@ def journal_max(conn: sqlite3.Connection) -> int:
 
 def build_delta(conn: sqlite3.Connection, ids, dest: Path, *,
                 closed: bool = False, origins: dict | None = None,
-                topics: dict | None = None, untag: dict | None = None) -> dict:
+                topics: dict | None = None, untag: dict | None = None,
+                unlink: set | None = None, linked: set | None = None,
+                read: int = 0) -> dict:
     """Write the memories `ids` (and every row they point at) to a new store
     file at `dest`, keeping their ids and this store's identity, so `merge`
     on the other side maps them exactly as it maps a whole store. Returns
@@ -240,7 +261,12 @@ def build_delta(conn: sqlite3.Connection, ids, dest: Path, *,
     ({id: (store, row)}) records which rows came from the receiving store.
     `topics` ({id: [name]}) replaces the rows' own topics and leaves feedback
     out: both can hold what other machines added. `untag` ({id: [name]}) are
-    topics taken off since the last sync; one put back since is left out."""
+    topics taken off since the last sync; one put back since is left out.
+    `unlink` ({(id, related id, relation)}): links removed, likewise. `linked`,
+    in the same form: links made here since the last sync. The others in the
+    delta are only copies, which don't bring back one the receiver has removed.
+    `read` is how far this store has read the receiver's journal: a link made
+    before it heard of a removal doesn't undo that one either."""
     from .db import _setup
     from .merge import store_uuid
     uid = store_uuid(conn)                 # may write: before the read snapshot
@@ -249,14 +275,15 @@ def build_delta(conn: sqlite3.Connection, ids, dest: Path, *,
         conn.execute("BEGIN")              # one consistent view of the source
     try:
         return _build_delta(conn, ids, dest, uid, _setup, closed, origins, topics,
-                            untag or {})
+                            untag or {}, unlink or set(), linked or set(), read)
     finally:
         if own:
             conn.rollback()
 
 
 def _build_delta(conn, ids, dest: Path, uid: str, _setup, closed: bool,
-                 origins: dict | None, topics: dict | None, untag: dict) -> dict:
+                 origins: dict | None, topics: dict | None, untag: dict,
+                 unlink: set, linked: set, read: int) -> dict:
     from .merge import recorded_then
     from .tiers import DetailReader
     ids = {int(i) for i in ids}
@@ -276,6 +303,12 @@ def _build_delta(conn, ids, dest: Path, uid: str, _setup, closed: bool,
                               f"WHERE memory_id IN ({q}) OR related_id IN ({q})",
                               chunk + chunk):
             refs.update(r)
+    cut = sorted(
+        x for x in unlink if x[0] in ids and (x[1] in ids or not closed) and conn.execute(
+            "SELECT 1 FROM memory WHERE id = ?", (x[1],)).fetchone() and not conn.execute(
+            "SELECT 1 FROM memory_link WHERE memory_id = ? AND related_id = ? "
+            "AND relation = ?", x).fetchone())
+    refs |= {x[1] for x in cut}            # the other end, so both sides know it
     rows = sorted(ids | refs)
 
     # a plain connection: a delta is a transfer file, not a store of this
@@ -365,6 +398,16 @@ def _build_delta(conn, ids, dest: Path, uid: str, _setup, closed: bool,
         if gone:
             out.execute("CREATE TABLE sync_untag (memory_id INTEGER, topic TEXT)")
             out.executemany("INSERT INTO sync_untag VALUES (?, ?)", gone)
+        if cut:
+            out.execute("CREATE TABLE sync_unlink (memory_id INTEGER, related_id INTEGER, "
+                        "relation TEXT)")
+            out.executemany("INSERT INTO sync_unlink VALUES (?, ?, ?)", cut)
+        if linked:
+            out.execute("CREATE TABLE sync_linked (memory_id INTEGER, related_id INTEGER, "
+                        "relation TEXT)")
+            out.executemany("INSERT INTO sync_linked VALUES (?, ?, ?)", sorted(linked))
+            out.execute("INSERT INTO meta(key, value) VALUES ('delta_read', ?)",
+                        (str(int(read)),))
         for mid, (store, row) in (origins or {}).items():
             if mid in ids:
                 out.execute("INSERT OR IGNORE INTO merge_origin(source_store, source_row, "
@@ -391,6 +434,55 @@ def _untagged(rows) -> dict:
     return out
 
 
+def _unlinked(rows) -> set:
+    """{(memory id, related id, relation)} from journal rows (memory_id, what)."""
+    return _link_rows(rows, "unlink:")
+
+
+def _link_rows(rows, kind: str) -> set:
+    out = set()
+    for mid, what in rows:
+        if what.startswith(kind):
+            _, related, relation = what.split(":", 2)
+            out.add((mid, int(related), relation))
+    return out
+
+
+def new_links(conn: sqlite3.Connection) -> set:
+    """Links this store's journal says were made here (on a computer: since its
+    last sync)."""
+    return _made_links(conn, conn.execute("SELECT memory_id, what FROM sync_journal "
+                                          "WHERE what LIKE 'link%'").fetchall())
+
+
+def _made_links(conn: sqlite3.Connection, rows) -> set:
+    """The links journal rows say were made. A row from an older version names only the
+    memory, so every link from it counts: better one back than one lost."""
+    out = _link_rows(rows, "link:")
+    for mid in {r[0] for r in rows if r[1] == "link"}:
+        out |= {tuple(r) for r in conn.execute(
+            "SELECT memory_id, related_id, relation FROM memory_link WHERE memory_id = ?",
+            (mid,))}
+    return out
+
+
+def removed_links(conn: sqlite3.Connection) -> dict:
+    """{link: journal entry} of those this store's journal says were taken back. One that is here all the
+    same was made again. A pruned memory's number can be given out again, so a
+    removal from before either memory came here is about another one."""
+    gone = {}
+    for seq, mid, what in conn.execute("SELECT seq, memory_id, what FROM sync_journal "
+                                       "WHERE what LIKE 'unlink:%' ORDER BY seq"):
+        for x in _link_rows([(mid, what)], "unlink:"):
+            gone[x] = seq
+    if not gone:
+        return {}
+    came = dict(conn.execute("SELECT memory_id, MAX(seq) FROM sync_journal "
+                             "WHERE what = 'memory' GROUP BY memory_id").fetchall())
+    return {x: seq for x, seq in gone.items()
+            if seq > came.get(x[0], 0) and seq > came.get(x[1], 0)}
+
+
 def server_page(conn: sqlite3.Connection, since: int, dest: Path,
                 limit: int = PULL_PAGE, client: str | None = None) -> dict:
     """One page of what changed on this (server) store after journal entry
@@ -405,7 +497,8 @@ def server_page(conn: sqlite3.Connection, since: int, dest: Path,
         "SELECT source_row, memory_id FROM merge_origin WHERE source_store = ? "
         "ORDER BY source_row", (client,))}
     counts = build_delta(conn, {r[1] for r in rows}, dest, origins=own,
-                         untag=_untagged(r[1:] for r in rows))
+                         untag=_untagged(r[1:] for r in rows),
+                         unlink=_unlinked(r[1:] for r in rows))
     return {"next": nxt, "more": more, "memories": counts["memories"]}
 
 
@@ -544,7 +637,8 @@ def corrections_page(conn: sqlite3.Connection, since: int, client: str, held,
                      client_id: str | None = None, blocked=()) -> dict:
     """One page of corrections, for a push-only machine whose store is `client`:
     memories it sent (or lists in `held`, by this store's ids) that were
-    superseded, forgotten or whose reminder was delivered after journal entry `since`.
+    superseded, forgotten or whose reminder was delivered after journal entry `since`,
+    and links between two such memories that were taken back.
     With `inbox`, notes saved for that machine come too.
 
     A replacement comes along only when this machine wrote it or holds it, or
@@ -565,16 +659,24 @@ def corrections_page(conn: sqlite3.Connection, since: int, client: str, held,
     hits = []
     for seq, mid, what in conn.execute(
             "SELECT seq, memory_id, what FROM sync_journal WHERE seq > ? AND seq <= ? "
-            "AND what IN ('supersede', 'reminder', 'origin') ORDER BY seq",
+            "AND (what IN ('supersede', 'reminder', 'origin') OR what LIKE 'unlink:%') "
+            "ORDER BY seq",
             (int(since), top)).fetchall():
         if what == "origin":
             about = {mid} & mail
         elif what == "reminder":
             about = {mid} & theirs
+        elif what != "supersede":
+            cut = _unlinked([(mid, what)])
+            about = {m for x in cut for m in x[:2]}
+            if not about <= theirs:
+                continue
+            hits.append((seq, about, cut))
+            continue
         else:            # a replacement further on can be one that may not come
             about = ({mid} | chains.before(mid)) & theirs
         if about:
-            hits.append((seq, about))
+            hits.append((seq, about, set()))
     more = len(hits) > limit
     hits = hits[:limit]
     nxt = hits[-1][0] if more else max(top, int(since))
@@ -593,7 +695,8 @@ def corrections_page(conn: sqlite3.Connection, since: int, client: str, held,
             point[z] = (None, None)
             newer.add(z)
     counts = build_delta(conn, set(point), dest, closed=True, origins=own,
-                         topics={m: origins.topics(m) or () for m in point})
+                         topics={m: origins.topics(m) or () for m in point},
+                         unlink=set().union(*(h[2] for h in hits)))
     d = sqlite3.connect(str(dest))
     try:
         with d:
@@ -937,10 +1040,13 @@ def _server_went_back(conn: sqlite3.Connection, journal, marked: str) -> bool:
 
 def _start_over(conn: sqlite3.Connection) -> None:
     """Send every memory again and read the server's journal from the start. What
-    the other side has is recognised, so only what it lost arrives."""
+    the other side has is recognised, so only what it lost arrives. Links go as
+    made here: the backup can know of a removal and not that it was made again."""
     with conn:
         conn.execute("INSERT INTO sync_journal(memory_id, what) "
                      "SELECT id, 'memory' FROM memory ORDER BY id")
+        conn.execute("INSERT INTO sync_journal(memory_id, what) SELECT memory_id, "
+                     "'link:' || related_id || ':' || relation FROM memory_link")
     _set_meta(conn, sync_down_seq=0, sync_down_mark=None)
 
 
@@ -971,6 +1077,7 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
         marked = ""
     _set_meta(conn, sync_server_uuid=server)
     went_back = _server_went_back(conn, info.get("journal"), marked)
+    heard = int(_meta(conn, "sync_down_seq", "0") or 0)    # before anything starts it over
     if went_back:
         _start_over(conn)
     features = info.get("features") or ()
@@ -981,6 +1088,11 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
         with conn:
             _journal_forgotten(conn)
         _set_meta(conn, sync_down_seq=0, sync_forgets=server)
+    # Removed links too: an older version of this store passed over them.
+    unlinks = "unlinks" in features
+    if unlinks and _meta(conn, "sync_unlinks") != server:
+        _set_meta(conn, sync_down_seq=0, sync_unlinks=server)
+        heard = 0
     push_only = mode(cfg) == "push"
     # Likewise for a server that knows where its memories came from: until then
     # this store took no notes and no replacements, so ask for them again.
@@ -991,13 +1103,19 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
         _set_meta(conn, sync_origins=None)
     rep = {"server": cli.base, "mode": mode(cfg), "sent": 0, "fetched": 0,
            "inserted": 0, "corrected": 0, "delivered": 0, "pages": 0, "arrived": [],
-           "clocks": _clocks(info.get("utc_offset")), "server_restored": went_back}
+           "clocks": _clocks(info.get("utc_offset")), "server_restored": went_back,
+           "held_unlinks": 0}
     _set_meta(conn, sync_clocks=rep["clocks"])
 
     # ---- up: everything journaled so far
     top = journal_max(conn)
     changed = conn.execute("SELECT DISTINCT memory_id, what FROM sync_journal "
                            "WHERE seq <= ?", (top,)).fetchall()
+    # an older server would pass over a removed link: keep those until it is upgraded
+    held = "" if unlinks else " AND what NOT LIKE 'unlink:%'"
+    if held:
+        rep["held_unlinks"] = len(_unlinked(changed))
+        changed = [r for r in changed if not r[1].startswith("unlink:")]
     ids = {r[0] for r in changed}
     if ids:
         fd, name = tempfile.mkstemp(prefix="fornixdb-sync-", suffix=".db", dir=work)
@@ -1010,10 +1128,12 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
             came = {m: (server, sid) for sid, m in conn.execute(
                 "SELECT source_row, memory_id FROM merge_origin WHERE source_store = ? "
                 "ORDER BY source_row", (server,))}
-            c = build_delta(conn, ids, delta, origins=came, untag=_untagged(changed))
+            c = build_delta(conn, ids, delta, origins=came, untag=_untagged(changed),
+                            unlink=_unlinked(changed), linked=_made_links(conn, changed),
+                            read=heard)
             after = _upload(cli, delta, progress).get("journal")
             with conn:
-                conn.execute("DELETE FROM sync_journal WHERE seq <= ?", (top,))
+                conn.execute("DELETE FROM sync_journal WHERE seq <= ?" + held, (top,))
             if isinstance(after, dict) and after.get("top"):    # in case the fetch fails
                 _set_meta(conn, sync_down_mark=f"{int(after['top'])}:{after.get('mark') or ''}")
             rep["sent"] = c["memories"]

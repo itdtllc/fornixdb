@@ -170,7 +170,7 @@ class TestOffline(TaskCase):
     def test_a_login_that_may_not_change_tasks_still_sees_them(self):
         with self.offline():
             self.do(self.desk, "done", "release", step=1)
-        with mock.patch("fornixdb.adapters.mcp_http.Handler._task_sender",
+        with mock.patch("fornixdb.adapters.mcp_http.Handler._unintroduced",
                         return_value="not you"):
             v = tasks.view(self.desk)
         self.assertEqual((names(v), v["stale"], v["waiting"]), (["release"], None, []))

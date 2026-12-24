@@ -882,10 +882,63 @@ class MemoryStore:
         if relation not in RELATIONS:
             raise ValueError(f"relation must be one of {RELATIONS}")
         self._check_writable()
+        self._refresh_journal()
         with self.write_txn() as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO memory_link(memory_id, related_id, relation) "
                 "VALUES (?,?,?)", (memory_id, related_id, relation))
+
+    def _refresh_journal(self) -> None:
+        """A sync journal made by an older version misses which link was made or
+        taken back: bring it up to date before one is."""
+        from . import sync
+        if not self.conn.in_transaction and sync.has_journal(self.conn) \
+                and sync._outdated(self.conn):
+            sync.enable_journal(self.conn)
+
+    def unlink(self, memory_id: int, related_id: int, relation: str | None = None) -> str:
+        """Take back one link, as `link` made it; both memories stay. Returns the
+        relation removed. ValueError says why nothing was: no such link, more
+        than one and no `relation` given, or the record of a real replacement
+        (`restore` undoes that one)."""
+        self._check_writable()
+        self._refresh_journal()
+        with self.write_txn() as conn:
+            def replaced(new, old):
+                return conn.execute("SELECT 1 FROM memory WHERE id = ? AND superseded_by = ?",
+                                    (old, new)).fetchone()
+
+            def record(new, old):
+                live = conn.execute(
+                    "SELECT id FROM memory WHERE superseded_time IS NULL AND gist = "
+                    "(SELECT gist FROM memory WHERE id = ?)", (old,)).fetchone()
+                return (f"#{new} replaced #{old}, and this link is the record of it; "
+                        + (f"#{live[0]} is a live copy of #{old}" if live else
+                           f"`restore {old}` brings that one back"))
+
+            def between(a, b):
+                return [r[0] for r in conn.execute(
+                    "SELECT relation FROM memory_link WHERE memory_id = ? AND related_id = ? "
+                    "ORDER BY relation", (a, b))]
+            have = between(memory_id, related_id)
+            found = [r for r in have if relation in (None, r)]
+            if not found:
+                back = [r for r in between(related_id, memory_id) if relation in (None, r)]
+                if back == ["supersedes"] and replaced(related_id, memory_id):
+                    raise ValueError(record(related_id, memory_id))
+                raise ValueError(
+                    f"#{memory_id} has no {relation + ' ' if relation else ''}link to "
+                    f"#{related_id}" + (f"; #{related_id} {back[0]} #{memory_id}, so try "
+                                        f"`unlink {related_id} {memory_id}`" if back else
+                                        f"; it has: {', '.join(have)}" if have else ""))
+            if len(found) > 1:
+                raise ValueError(f"#{memory_id} has {len(found)} links to #{related_id} "
+                                 f"({', '.join(found)}): say which with --relation")
+            if found[0] == "supersedes" and replaced(memory_id, related_id):
+                raise ValueError(record(memory_id, related_id))
+            conn.execute("DELETE FROM memory_link WHERE memory_id = ? AND related_id = ? "
+                         "AND relation = ?", (memory_id, related_id, found[0]))
+            return found[0]
 
     # --------------------------------------------- candidate staging (§15.2 #1)
 

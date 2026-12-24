@@ -653,6 +653,13 @@ class FornixMCP:
         # A holder that was replaced already has its successor; it only hands
         # the title over. A live or a forgotten one gets this as its next edition.
         takes_over = old is not None and old["superseded_by"] is None
+        if takes_over and self.origin:
+            from ..origin import CALL
+            if (CALL.get() or {}).get("hold") == "unintroduced":
+                return [f"refused: '{one_line(title, 60)}' is the title of memory "
+                        f"#{old['id']}, and on this server only senders its owner "
+                        "introduced may replace a memory. NOT saved: use another title, "
+                        "or send your `pass`"]
         new_id = self.store.store(content[:120], content, kind=kind,
                                   name=title or None,
                                   topics=[str(t) for t in (topics or []) if str(t).strip()],
@@ -1036,7 +1043,7 @@ class FornixMCP:
                 f"- {one_line(r['gist'])} (due {r['due']})" for r in ahead)
         from ..budget import machine_budget
         cap, _, defaulted = machine_budget()
-        if defaulted and cap:
+        if defaulted and cap and not self.origin:     # not a remote client's business
             out += (f"\nNOTE: a default machine-wide memory cap of "
                     f"{round(cap / 1e6)} MB was set at install (20% of free "
                     "disk, max 2 GB). Tell the owner and ask how they want "

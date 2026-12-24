@@ -571,7 +571,7 @@ blindly (a high cosine can still be two legitimately distinct memories):
 | list | what it is | the AI applies |
 |---|---|---|
 | `resolutions` | an OLDER memory phrased as a task, closed by a NEWER one carrying closure language — direction already known | `supersede old new` (the closure wins), or accept a reviewed pair with `link a b --relation distinct` |
-| `contradictions` | same-kind, same-topic pairs — **the headline**: a later fix stored under a different title leaves the stale original live and recallable | `supersede` the outdated one, or `link a b --relation distinct` to accept a reviewed pair (never re-proposed) |
+| `contradictions` | same-kind, same-topic pairs — **the headline**: a later fix stored under a different title leaves the stale original live and recallable | `supersede` the outdated one, or `link a b --relation distinct` to accept a reviewed pair (not proposed again unless you `unlink` it) |
 | `merges` | near-duplicates | `supersede` the weaker (or `set-gist` a merged gist) |
 | `reality` | a live memory points at a file under this home that no longer exists | fix/supersede, or accept with `tag <id> reality-ok` (`untag` takes it back if you accepted too fast) |
 | `chronic` | chronic push-noise: pushed ≥6× with zero downstream use (lifetime pulls reported, never exempting) — the floor already quiets these; the dream asks if they should keep living | `supersede` (or MCP `forget_memory`) if obsolete, `reproject` if mis-scoped, or accept with `tag <id> noise-ok` (reversible with `untag`) |

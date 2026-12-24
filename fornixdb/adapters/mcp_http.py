@@ -94,14 +94,23 @@ INTRODUCE_TOOL = {
     "name": "introduce",
     "description": "Redeem the one-time code the memory server's owner gave you in this "
                    "conversation. Returns a pass that marks your notes as yours: send it "
-                   "as `pass` with remember / remember_many, and never write it into a "
-                   "memory. Only when the owner gave YOU a code, or a pass in your standing "
+                   "as `pass` with the tools that take one, and never write "
+                   "it into a memory. Only when the owner gave YOU a code, or a pass in your standing "
                    "instructions (then don't redeem anything, just send the pass).",
     "inputSchema": {"type": "object", "properties": {"code": {"type": "string"}},
                     "required": ["code"]}}
 PASS_PARAM = {"type": "string", "description": "Only if the server's owner introduced you: "
                                                "the pass `introduce` returned."}
-PASSED_TOOLS = frozenset({"remember", "remember_many", "update_task", "update_provider"})
+PASSED_TOOLS = frozenset({"remember", "remember_many", "update_task", "update_provider",
+                          "forget_memory", "supersede"})
+# Tools that change what is already there: with "introduced senders only" on, a
+# connector needs a pass for them. (A save under a title in use replaces too:
+# FornixMCP._remember_one refuses that one.)
+CHANGES = {"update_task": "changing a task", "update_provider": "changing the registry",
+           "forget_memory": "forgetting a memory", "supersede": "replacing a memory"}
+CLI_REPLACES = {"supersede": "replacing a memory", "set-gist": "rewriting a memory",
+                "restore": "restoring a memory", "unlink": "removing a link"}
+CLI_NO_TOOL = frozenset({"set-gist", "restore", "unlink"})     # no memory tool does these
 # Everything else (remember, supersede, forget_memory, …) needs memory.write.
 
 
@@ -202,7 +211,7 @@ class RateLimiter:
 class Hub:
     """Server-wide state shared by the request threads."""
 
-    def __init__(self, db_path, auth: AuthStore, *, shared: bool = True,
+    def __init__(self, db_path, auth: AuthStore, *, shared: bool = False,
                  trust_proxy: bool = False, limits: dict | None = None,
                  log_path=None, allowed_origins: tuple = ()):
         self.db_path = db_path
@@ -249,7 +258,7 @@ class Hub:
                     "label": urlsplit(self.auth.public_url).hostname or "server",
                     "utc_offset": clock.offset_minutes(),
                     "features": ["corrections", "inbox", "forgets", "origins",
-                                 "tasks", "registry"]}
+                                 "unlinks", "tasks", "registry"]}
         finally:
             c.close()
 
@@ -348,7 +357,8 @@ class Hub:
             return f"refused: {e.description}", True
         return (f"You are introduced as {r['name']}. Your pass: {r['pass']}\n"
                 "Send it as `pass` with every remember / remember_many that should reach a "
-                "computer. Never write it into a memory, a note or a file. If your chats start "
+                "computer, and with forget_memory, supersede, update_task and "
+                "update_provider. Never write it into a memory, a note or a file. If your chats start "
                 "over, the owner can keep it in your standing instructions. It stops working after 30 days without use.", False)
 
     def close(self) -> None:
@@ -1113,9 +1123,8 @@ class Handler(BaseHTTPRequestHandler):
                                           if not (k == "pass" and name in PASSED_TOOLS)}):
                 return say("refused: the text contains a sender's pass. Nothing was saved. "
                            "Send it only as `pass`, and leave it out of the text.")
-            if name in ("update_task", "update_provider"):
-                why = self._task_sender(p, args.pop("pass", None),
-                                        "task" if name == "update_task" else "registry")
+            if name in CHANGES:
+                why = self._unintroduced(p, CHANGES[name], args.pop("pass", None))
                 if why:
                     return say("refused: " + why)
             from ..origin import SAVE_TOOLS
@@ -1209,10 +1218,15 @@ class Handler(BaseHTTPRequestHandler):
                     raise cli.RemoteRefused(f"--{flag} is not available remotely")
             if hasattr(args, "local"):
                 args.local = True         # a miss here never goes on to another server
+            what = CLI_REPLACES.get(verb)
             if verb == "task" and need == "memory.write":
-                why = self._task_sender(p)
-                if why:
-                    raise cli.RemoteRefused(why)
+                what = CHANGES["update_task"]
+            elif verb == "store" and self._title_in_use(p, args.name):
+                what = "replacing a memory"
+            why = self._unintroduced(p, what, tool=verb not in CLI_NO_TOOL and "other"
+                                     ) if what else None
+            if why:
+                raise cli.RemoteRefused(why)
 
         full = ["--db", str(self.hub.db_path)]
         if not self.hub.shared:
@@ -1295,16 +1309,29 @@ class Handler(BaseHTTPRequestHandler):
                                              "scope": sorted(p.scope)})
 
     # ---- shared tasks: the one copy lives here (see tasks.py)
-    def _task_sender(self, p: Principal, given=None, what: str = "task") -> str | None:
-        """Why this login may not change tasks (or the registry), or None. That
-        text is shown to sessions on the owner's computers, so it follows the
-        inbox's rule."""
+    def _title_in_use(self, p: Principal, name) -> bool:
+        old = self._tools(p).store.by_name(name)
+        return old is not None and old["superseded_by"] is None
+
+    def _unintroduced(self, p: Principal, what: str, given=None,
+                      tool: bool | str = True) -> str | None:
+        """Why this login may not do `what`, or None. Tasks and the registry are
+        shown to sessions on the owner's computers, and a memory forgotten or
+        replaced here goes from every computer that syncs, so they follow the
+        inbox's rule. `tool` is True for a memory tool itself, "other" for a
+        command that a tool can do too, False for one that none can."""
         if p.kind != "oauth" or not self.hub.auth.introduced_only():
             return None
         if isinstance(given, str) and self.hub.auth.check_pass(given, p.client_id):
             return None
-        return (f"this server takes {what} changes only from senders its owner introduced: "
-                "send your `pass`")
+        if not tool:
+            return (f"on this server {what} is only for the owner's computers and tokens, and "
+                    "no memory tool does it: ask the owner, or a session on the owner's "
+                    "computer, which uses that computer's own `fornixdb`.")
+        return (f"on this server {what} is only for senders its owner introduced. "
+                + ("Send your `pass`" if tool is True else
+                   "A command can't carry a pass: use the memory tool and send yours there")
+                + "; a session on the owner's computer uses that computer's own `fornixdb`.")
 
     def h_tasks(self):
         from .. import tasks
@@ -1326,7 +1353,7 @@ class Handler(BaseHTTPRequestHandler):
                     finished=bool(d.get("finished")), task=self._opt(d, "task")))
             if "memory.write" not in p.scope:
                 return self._json(403, {"error": "changing a task needs memory.write"})
-            why = self._task_sender(p)
+            why = self._unintroduced(p, CHANGES["update_task"])
             if why:
                 return self._json(403, {"error": why})
             c, op = d["change"], d["op_id"]
@@ -1362,7 +1389,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, rs.snapshot(conn))
             if "memory.write" not in p.scope:
                 return self._json(403, {"error": "changing the registry needs memory.write"})
-            why = self._task_sender(p, what="registry")
+            why = self._unintroduced(p, CHANGES["update_provider"])
             if why:
                 return self._json(403, {"error": why})
             c, op = d["change"], d["op_id"]
@@ -1750,7 +1777,7 @@ def make_server(hub: Hub, host: str = "127.0.0.1", port: int = 8765, *,
 
 
 def serve(db_path, auth_path, host="127.0.0.1", port=8765, *, tls_cert=None,
-          tls_key=None, insecure_lan=False, trust_proxy=False, shared=True) -> int:
+          tls_key=None, insecure_lan=False, trust_proxy=False, shared=False) -> int:
     auth = AuthStore(auth_path)
     hub = Hub(db_path, auth, shared=shared, trust_proxy=trust_proxy)
     srv = make_server(hub, host, port, tls_cert=tls_cert, tls_key=tls_key,

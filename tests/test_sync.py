@@ -1156,6 +1156,232 @@ class TestHostedRecall(SyncCase):
         self.assertIn("sync set", err)
 
 
+class TestUnlinkAcross(SyncCase):
+    """A link taken back stays gone, whichever computer syncs next."""
+
+    def setUp(self):
+        super().setUp()
+        self.a, self.b = self.machine("laptop"), self.machine("desktop")
+        self.x, self.y = self.a.store("the shed plan"), self.a.store("a recipe")
+
+    def links(self, s):
+        return [tuple(r) for r in s.conn.execute(
+            "SELECT a.gist, b.gist, l.relation FROM memory_link l JOIN memory a ON "
+            "a.id = l.memory_id JOIN memory b ON b.id = l.related_id ORDER BY 1, 2, 3")]
+
+    def everywhere(self, *stores):
+        with self.server() as s:
+            return [self.links(x) for x in (s, *stores)]
+
+    def id(self, s, gist):
+        return s.conn.execute("SELECT id FROM memory WHERE gist = ? AND "
+                              "superseded_time IS NULL", (gist,)).fetchone()[0]
+
+    def round(self, *names):
+        for n in names:
+            self.sync(n)
+
+    def push_only(self, name="desktop"):
+        s = self.stores[name]
+        sy.save(s._db_path, self.url, sy.load(s._db_path)["token"], mode="push")
+
+    LINK = ("the shed plan", "a recipe", "relates")
+
+    def test_a_late_copy_does_not_bring_it_back(self):
+        self.a.link(self.x, self.y)
+        self.round("laptop", "desktop")
+        self.assertEqual(self.links(self.b), [self.LINK])
+        self.a.unlink(self.x, self.y)
+        self.sync("laptop")
+        self.b.tag(self.id(self.b, "a recipe"), "kitchen")     # sent before it has heard
+        self.round("desktop", "laptop", "desktop")
+        self.assertEqual(self.everywhere(self.a, self.b), [[], [], []])
+
+    def test_made_again_on_purpose_it_stays(self):
+        self.a.link(self.x, self.y)
+        self.round("laptop", "desktop")
+        self.a.unlink(self.x, self.y)
+        self.round("laptop", "desktop")
+        self.b.link(self.id(self.b, "the shed plan"), self.id(self.b, "a recipe"))
+        self.round("desktop", "laptop")
+        self.assertEqual(self.everywhere(self.a, self.b), [[self.LINK]] * 3)
+        self.a.unlink(self.x, self.y)                          # and away again
+        self.round("laptop", "desktop")
+        self.assertEqual(self.everywhere(self.a, self.b), [[], [], []])
+
+    def test_a_computer_that_only_sends_hears_of_it(self):
+        self.push_only("laptop")
+        self.a.link(self.x, self.y)
+        self.round("laptop", "desktop")
+        self.b.store("only on the desktop")
+        self.b.unlink(self.id(self.b, "the shed plan"), self.id(self.b, "a recipe"))
+        self.round("desktop", "laptop")
+        self.assertEqual(self.everywhere(self.a, self.b), [[], [], []])
+        self.assertNotIn("only on the desktop", gists(self.a))
+        self.a.tag(self.x, "garden")
+        self.round("laptop", "desktop")
+        self.assertEqual(self.everywhere(self.a, self.b), [[], [], []])
+
+    def test_a_removal_beside_a_foreign_memory_sends_nothing_of_it(self):
+        self.push_only("laptop")
+        self.sync("laptop")
+        with self.server() as s:
+            z = s.store("somebody else's secret")
+            x = self.id(s, "the shed plan")
+            s.link(x, z)
+            s.unlink(x, z)
+        self.sync("laptop")
+        self.assertEqual(gists(self.a), ["a recipe", "the shed plan"])
+
+    def test_a_link_made_during_the_sync_is_kept(self):
+        self.push_only("laptop")
+        self.a.link(self.x, self.y)
+        self.sync("laptop")
+        self.a.unlink(self.x, self.y)
+        page = self.hub.sync_page
+
+        def meanwhile(*a, **k):
+            self.a.link(self.x, self.y)
+            return page(*a, **k)
+        self.hub.sync_page = meanwhile
+        self.sync("laptop")
+        self.hub.sync_page = page
+        self.assertEqual(self.links(self.a), [self.LINK])
+        self.sync("laptop")
+        self.assertEqual(self.everywhere(self.a), [[self.LINK]] * 2)
+
+    def test_before_the_first_sync_after_an_upgrade(self):
+        self.a.link(self.x, self.y)
+        self.sync("laptop")
+        self.a.conn.execute("DROP TRIGGER sync_j_unlink")
+        self.a.unlink(self.x, self.y)
+        self.round("laptop", "laptop")
+        self.assertEqual(self.everywhere(self.a), [[], []])
+
+    def test_an_older_server_gets_it_once_it_is_upgraded(self):
+        for mode in ("both", "push"):
+            with self.subTest(mode):
+                sy.save(self.a._db_path, self.url, sy.load(self.a._db_path)["token"], mode=mode)
+                self.a.link(self.x, self.y)
+                info = self.hub.sync_info
+                self.hub.sync_info = lambda *a: {**info(*a), "features": [
+                    f for f in info(*a)["features"] if f != "unlinks"]}
+                self.sync("laptop")
+                self.a.unlink(self.x, self.y)
+                self.a.tag(self.x, "garden-" + mode)
+                self.assertEqual(self.sync("laptop")["held_unlinks"], 1)
+                rep = self.sync("laptop")
+                self.assertEqual((rep["held_unlinks"], rep["sent"]), (1, 0))
+                self.assertEqual(self.everywhere(self.a), [[self.LINK], []])
+                self.hub.sync_info = info
+                self.assertEqual(self.sync("laptop")["held_unlinks"], 0)
+                self.assertEqual(self.everywhere(self.a), [[], []])
+
+    def test_a_computer_upgraded_later_catches_up(self):
+        for mode in ("both", "push"):
+            with self.subTest(mode):
+                sy.save(self.a._db_path, self.url, sy.load(self.a._db_path)["token"], mode=mode)
+                self.a.link(self.x, self.y)
+                self.round("laptop", "desktop")
+                self.b.unlink(self.id(self.b, "the shed plan"), self.id(self.b, "a recipe"))
+                self.round("desktop", "laptop")
+                with self.a.conn as c:             # the older version let it pass
+                    c.execute("INSERT INTO memory_link VALUES (?, ?, 'relates')",
+                              (self.x, self.y))
+                    c.execute("DELETE FROM sync_journal")
+                    c.execute("DELETE FROM meta WHERE key = 'sync_unlinks'")
+                self.sync("laptop")
+                self.assertEqual(self.everywhere(self.a, self.b), [[], [], []])
+
+    def test_the_record_of_a_replacement_stays(self):
+        old, new = self.a.store("gate code 1111"), self.a.store("gate code 2222")
+        self.a.link(new, old, "supersedes")
+        self.round("laptop", "desktop")
+        rec = [("gate code 2222", "gate code 1111", "supersedes")]
+        for first in ("desktop", "laptop"):
+            with self.subTest(first):
+                if first == "desktop":             # the server knows of it first
+                    self.b.supersede(self.id(self.b, "gate code 1111"),
+                                     self.id(self.b, "gate code 2222"))
+                    self.sync("desktop")
+                    self.a.unlink(new, old)
+                    self.round("laptop", "desktop", "laptop")
+                    self.assertEqual(self.everywhere(self.a, self.b), [rec] * 3)
+                else:                              # the server hears of the removal first
+                    o, n = self.a.store("code 3"), self.a.store("code 4")
+                    self.a.link(n, o, "supersedes")
+                    self.round("laptop", "desktop")
+                    self.b.supersede(self.id(self.b, "code 3"), self.id(self.b, "code 4"))
+                    self.a.unlink(n, o)
+                    self.round("laptop", "desktop", "laptop")
+                    both = sorted(rec + [("code 4", "code 3", "supersedes")])
+                    self.assertEqual(self.everywhere(self.a, self.b), [both] * 3)
+
+    def test_made_on_two_computers_and_removed_on_one(self):
+        self.round("laptop", "desktop")
+        self.a.link(self.x, self.y)
+        self.b.link(self.id(self.b, "the shed plan"), self.id(self.b, "a recipe"))
+        self.sync("laptop")
+        self.a.unlink(self.x, self.y)
+        self.round("laptop", "desktop", "laptop")
+        self.assertEqual(self.everywhere(self.a, self.b), [[], [], []])
+        self.b.link(self.id(self.b, "the shed plan"), self.id(self.b, "a recipe"))
+        self.round("desktop", "laptop")            # knowing of the removal, it counts
+        self.assertEqual(self.everywhere(self.a, self.b), [[self.LINK]] * 3)
+
+    def test_made_again_after_the_backup_a_server_went_back_to(self):
+        self.a.link(self.x, self.y)
+        self.round("laptop", "desktop")
+        self.a.unlink(self.x, self.y)
+        self.round("laptop", "desktop")
+
+        def copy(src, dest):
+            a, b = sqlite3.connect(src), sqlite3.connect(dest)
+            a.backup(b)
+            a.close()
+            b.close()
+        copy(self.server_db, self.d / "copy.db")
+        self.b.link(self.id(self.b, "the shed plan"), self.id(self.b, "a recipe"))
+        self.round("desktop", "laptop")
+        copy(self.d / "copy.db", self.server_db)
+        self.assertTrue(self.sync("laptop")["server_restored"])
+        self.round("desktop", "laptop")
+        self.assertEqual(self.everywhere(self.a, self.b), [[self.LINK]] * 3)
+
+    def test_made_again_beside_a_journal_from_before_this_version(self):
+        for when in ("linked after the upgrade", "linked before it"):
+            with self.subTest(when):
+                self.a.link(self.x, self.y)
+                self.round("laptop", "desktop")
+                self.a.unlink(self.x, self.y)
+                self.round("laptop", "desktop")
+                x, y = (self.id(self.b, g) for g in ("the shed plan", "a recipe"))
+                self.b.conn.executescript(
+                    "DROP TRIGGER sync_j_link; CREATE TRIGGER sync_j_link AFTER INSERT ON "
+                    "memory_link BEGIN INSERT INTO sync_journal(memory_id, what) "
+                    "VALUES (new.memory_id, 'link'); END;")
+                if when == "linked before it":
+                    with self.b.conn as c:
+                        c.execute("INSERT INTO memory_link VALUES (?, ?, 'relates')", (x, y))
+                else:
+                    self.b.link(x, y)
+                self.round("desktop", "laptop")
+                self.assertEqual(self.everywhere(self.a, self.b), [[self.LINK]] * 3)
+
+    def test_a_number_used_again_is_another_memory(self):
+        self.a.link(self.x, self.y)
+        self.sync("laptop")
+        self.a.unlink(self.x, self.y)
+        self.sync("laptop")
+        with self.server() as s:
+            sid = self.id(s, "a recipe")
+            with s.conn as c:                      # pruned, and its number given out again
+                c.execute("DELETE FROM memory WHERE id = ?", (sid,))
+            self.assertEqual(s.store("a new recipe"), sid)
+            x = self.id(s, "the shed plan")
+            self.assertNotIn((x, sid, "relates"), sy.removed_links(s.conn))
+
+
 class TestPaging(SyncCase):
     def test_a_row_first_seen_as_a_reference_still_gets_its_vectors(self):
         a, b = self.machine("laptop"), self.machine("desktop")

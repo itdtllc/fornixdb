@@ -513,7 +513,7 @@ class TestConnectorTools(ConnectorCase):
         with mock.patch.object(self.hub.auth, "introduced_only", return_value=True):
             said = self.call("update_provider", **args)
             self.assertIn("refused", said)
-            self.assertIn("registry changes", said)
+            self.assertIn("changing the registry", said)
             with mock.patch.object(self.hub.auth, "check_pass", return_value={"sender": "W"}):
                 self.assertIn("listed helper", self.call("update_provider", **args,
                                                          **{"pass": "right"}))
