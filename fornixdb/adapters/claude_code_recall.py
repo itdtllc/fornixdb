@@ -64,9 +64,10 @@ from ..proactive import (  # noqa: F401
 
 def recall_block(store: MemoryStore, prompt: str, session_id: str | None,
                  project: str | None, *, here: bool = False,
-                 said: str | None = None) -> str:
+                 said: str | None = None, reminders: bool = True) -> str:
     """The store side of the hook (run locally, or by a FornixDB server for a
-    machine whose memory lives there)."""
+    machine whose memory lives there). `reminders` False: this login may not
+    take or confirm the owner's reminders, so they are left alone."""
     # Bump the per-session turn counter the L4 cadence adapter reads to scope
     # its episode (pulse budget + dedup) to one user turn. Cheap and
     # best-effort: if L4 isn't wired this is just an unused config row, and a
@@ -74,7 +75,7 @@ def recall_block(store: MemoryStore, prompt: str, session_id: str | None,
     if session_id:
         _bump_turn(store, session_id)
     block = proactive_recall(store, prompt, session_id=session_id,
-                             active_project=project) or ""
+                             active_project=project, reminders=reminders) or ""
     tasks = _tasks_block(store, session_id, project, here, (said, prompt))
     return "\n\n".join(b for b in (block, tasks) if b)
 

@@ -209,6 +209,13 @@ class TestChangedDefaults(_FileStoreCase):
 
 
 class TestConfigIntegrityScannerGaps(_FileStoreCase):
+    def test_every_setting_sync_keeps_is_known(self):
+        import re
+        src = (Path(doctor.__file__).parent / "sync.py").read_text(encoding="utf-8")
+        kept = set(re.findall(r"\b(sync_[a-z_]+)=", src))
+        self.assertIn("sync_unlinks", kept)
+        self.assertEqual(kept - doctor._INDIRECT_CONFIG_READERS, set())
+
     """Keys that ARE read, but not by a literal get_config("name") call — the
     scanner has to be told about each one or it reports a healthy store as sick.
     Every warning on the live store was one of these: 37 of them, all false.

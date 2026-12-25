@@ -248,8 +248,9 @@ _INDIRECT_CONFIG_READERS = frozenset({
     "markdown_stale_flags",
     # the store's identity and local-first sync state, read with raw SQL by
     # merge.py and sync.py (the meta row is read before config helpers apply)
-    "store_uuid", "sync_down_seq", "sync_down_mark", "sync_last", "sync_last_try",
+    "store_uuid", "sync_down_seq", "sync_down_mark", "sync_down_marks", "sync_restored_read", "sync_last", "sync_last_try",
     "sync_last_error", "sync_server_uuid", "sync_inbox", "sync_forgets", "sync_origins",
+    "sync_unlinks", "sync_sent_unlinks", "sync_clocks",
 })
 # Per-entity dynamic keys (prefix + session-id / kind), read via helper-built
 # names or a `LIKE` scan — recognized by prefix, never flagged.

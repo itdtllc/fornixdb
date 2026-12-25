@@ -9,6 +9,31 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.30.0] - 2026-12-24
+
+*Reminders only from apps you introduced.* With "introduced senders only" on, the hosted server
+no longer lets an app without a pass set a reminder, and links removed and made again end up the
+same on every computer after a dropped connection or a server restore.
+
+### Changed
+- Hosted server: with "introduced senders only" on, an app without a pass can also no longer
+  delete jotted notes, set, use up or confirm a reminder, remove a topic, rewrite project
+  labels, mark a memory as replaced, or take back an "irrelevant" mark. It can still look at all
+  of them. `review_candidates`, `startup_context` and `remind_me` take the `pass` now. Without
+  that setting nothing changes.
+- Windows: when `fornixdb upgrade` can't replace a program that something holds open, it says which
+  program that is. The old version is put back, as before.
+- `serve` says at the start when the computer's shared memories are left out, and how many.
+- A memory tool called with a wrongly named or missing argument answers with the arguments it
+  takes. `show_memory` also takes `id` for `ref`.
+
+### Fixed
+- A link removed and then made again on the same computer stays, also when the connection dropped
+  in the sync that sent the removal, before or after the server's answer.
+- After a server went back to a backup, a link removed since then stays removed when another
+  computer syncs later.
+- `doctor` no longer calls a setting that sync itself keeps (`sync_unlinks`) unknown.
+
 ## [1.29.0] - 2026-12-24
 
 *Take back a wrong link.* A link made by mistake can be removed, here and on every computer that

@@ -273,6 +273,38 @@ class TestPieces(unittest.TestCase):
                          {"pip.exe", "fornixdb.exe.old-2", "fornixdb-mcp.exe.old-2"})
         self.assertEqual(len(moved), 2)
 
+    def test_a_program_that_is_held_open_is_named(self):
+        exe = self.d / "fornixdb-mcp.exe"
+        exe.write_text("x")
+        have = {"files": [str(exe)]}
+        with mock.patch.object(up, "_rename", side_effect=PermissionError("in use")):
+            with mock.patch.object(up, "users_of", return_value=["Python (process 7)"]), \
+                    self.assertRaisesRegex(up.UpgradeError, r"Using it now: Python \(process 7\)"):
+                up.move_aside(have, "2")
+            with mock.patch.object(up, "users_of", return_value=[]), \
+                    self.assertRaisesRegex(up.UpgradeError, "in use.*try again"):
+                up.move_aside(have, "2")
+        self.assertTrue(exe.is_file())
+
+    def test_who_has_a_file_open(self):
+        f = self.d / "held.txt"
+        f.write_text("x")
+        with f.open("rb"):
+            who = " ".join(up.users_of(f))
+        if WINDOWS:
+            self.assertIn(f"(process {os.getpid()})", who)
+        else:
+            self.assertEqual(who, "")
+        self.assertEqual(up.users_of(f), [])
+
+    @unittest.skipUnless(WINDOWS, "only Windows refuses to rename an open file")
+    def test_an_open_file_really_stops_it_and_is_named(self):
+        exe = self.d / "fornixdb-mcp.exe"
+        exe.write_text("x")
+        with exe.open("rb"), self.assertRaisesRegex(up.UpgradeError, str(os.getpid())):
+            up.move_aside({"files": [str(exe)]}, "2")
+        self.assertEqual(exe.read_text(), "x")
+
     def test_a_backup_that_fails_stops_everything(self):
         bad = self.d / "bad.db"
         bad.write_text("not a database " * 100)

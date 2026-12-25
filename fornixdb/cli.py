@@ -980,7 +980,7 @@ def _main(argv: list[str] | None = None) -> int:
                                          "still open: backs up the stores, checks the new "
                                          "version, puts the old one back if it fails")
     upg.add_argument("source", nargs="?",
-                     help="a version (1.19.0), a wheel or folder, or an https address "
+                     help="a version number (X.Y.Z), a wheel or folder, or an https address "
                           "(default: the newest release on GitHub)")
     upg.add_argument("--check", action="store_true",
                      help="only say whether there is a newer version")

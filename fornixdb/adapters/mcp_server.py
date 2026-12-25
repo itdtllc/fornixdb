@@ -1566,6 +1566,12 @@ class FornixMCP:
                         {"code": -32602, "message": f"unknown tool: {name}"}}
             args = dict(args)
             large = args.pop("large", None)     # the guard's, never the tool's
+            if name == "show_memory" and "ref" not in args and "id" in args:
+                args["ref"] = str(args.pop("id"))   # a common slip; same meaning
+            wrong = self._wrong_arguments(name, args)
+            if wrong:                           # the caller's slip, not a failure here
+                return reply({"content": [{"type": "text", "text": wrong}],
+                              "isError": True})
             try:
                 text = getattr(self, name)(**args)
                 refused = self._guard(name, text, large)
@@ -1589,6 +1595,30 @@ class FornixMCP:
         return {"jsonrpc": "2.0", "id": mid, "error":
                 {"code": -32601, "message": f"method not found: {method}"}}
 
+
+    def _wrong_arguments(self, name: str, args: dict) -> str:
+        """A sentence naming what the tool takes, when the call names an
+        argument it does not have or leaves a needed one out; else ''."""
+        import inspect
+        try:
+            ps = inspect.signature(getattr(self, name)).parameters
+        except (TypeError, ValueError):
+            return ""
+        if any(p.kind is p.VAR_KEYWORD for p in ps.values()):
+            return ""
+        unknown = sorted(k for k in args if k not in ps)
+        missing = [k for k, p in ps.items() if p.default is p.empty
+                   and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
+                   and k not in args]
+        if not unknown and not missing:
+            return ""
+        said = []
+        if unknown:
+            said.append("not known: " + ", ".join(unknown))
+        if missing:
+            said.append("missing: " + ", ".join(missing))
+        return (f"error: {name} takes " + (", ".join(ps) or "no arguments")
+                + " (" + "; ".join(said) + ")")
 
     def _drop_open_write(self) -> None:
         """After a failed call: this connection serves the next one too, and a

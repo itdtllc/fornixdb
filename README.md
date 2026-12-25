@@ -8,11 +8,11 @@
 
 ## What's new
 
-**Take back a wrong link (1.29.0).** Memories can be linked: this one refines that one, these two are really about different things. A link made by mistake can now be taken back with one command. Both memories stay, and the link goes from your server and your other computers too, the next time each of them syncs.
+**Reminders only from apps you introduced (1.30.0).** If you run a server and have switched on "introduced senders only", an app you have not introduced can no longer set a reminder. Before, such a reminder was shown on your computers as if you had asked for it yourself. An app you introduced sends its pass and sets reminders as before, and so do your own computers.
 
-*For example:* an AI linked "Shed plan" (#21) to "Pancake recipe" (#34) by mistake. `fornixdb unlink 21 34` takes the link away and leaves both notes as they were.
+*For example:* you connect a new chat app to your server to try it out. It can save notes and look things up. If it tries to leave "run the cleanup script at nine" as a reminder, the server refuses and tells it to send a pass.
 
-Running a server? With "introduced senders only" on, an app the owner hasn't introduced can no longer forget or replace a memory, and `serve` answers from its own store only, unless you start it with `--with-shared`. Already on 1.19.0 or later? `fornixdb upgrade 1.29.0` gets it. Update your server first. [How to upgrade](#upgrading).
+Links that are removed and made again now also end up the same on every computer when a connection drops in the middle of a sync, or after the server was put back from a backup. Already on 1.19.0 or later? `fornixdb upgrade 1.30.0` gets it. Update your server first. [How to upgrade](#upgrading).
 
 **[Earlier what's new](WHATS_NEW.md)** · [every change, in detail](CHANGELOG.md)
 
@@ -78,7 +78,7 @@ active development branch and can change through the day; for a stable checkout,
 install a tagged release instead:
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.29.0"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.30.0"
 ```
 
 Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
@@ -118,7 +118,7 @@ replaced that day. It applies to tags only; your branches and files stay.)
    first, or rename the file, which Windows allows while it runs. In the
    environment's `Scripts` folder: `Rename-Item fornixdb-mcp.exe fornixdb-mcp.old.exe`
    (if pip then fails, rename it back).
-3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.29.0"`
+3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.30.0"`
 4. Restart your AI apps, and delete the renamed file.
 
 ## Semantic recall (on by default)

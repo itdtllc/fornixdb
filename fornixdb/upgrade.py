@@ -292,6 +292,37 @@ def _programs(have: dict) -> list[Path]:
             if re.fullmatch(r"fornixdb[\w-]*\.exe", p.name, re.I)]
 
 
+def users_of(path: Path) -> list[str]:
+    """Windows: the programs that have this file open, as "name (process N)",
+    from its Restart Manager. Only asked, nothing is closed. [] when it can't say."""
+    try:
+        import ctypes
+        from ctypes import wintypes as w
+
+        class Info(ctypes.Structure):               # RM_PROCESS_INFO
+            _fields_ = [("pid", w.DWORD), ("started", w.FILETIME),
+                        ("name", w.WCHAR * 256), ("service", w.WCHAR * 64),
+                        ("kind", ctypes.c_int), ("status", w.ULONG),
+                        ("session", w.DWORD), ("restartable", w.BOOL)]
+        rm = ctypes.WinDLL("rstrtmgr")
+        session, key = w.DWORD(), ctypes.create_unicode_buffer(33)
+        if rm.RmStartSession(ctypes.byref(session), 0, key):
+            return []
+        try:
+            if rm.RmRegisterResources(session, 1, (w.LPCWSTR * 1)(str(path)), 0, None, 0, None):
+                return []
+            needed, n, why = w.UINT(), w.UINT(32), w.DWORD()
+            found = (Info * 32)()
+            if rm.RmGetList(session, ctypes.byref(needed), ctypes.byref(n), found,
+                            ctypes.byref(why)):
+                return []
+            return [f"{p.name or 'a program'} (process {p.pid})" for p in found[:n.value]]
+        finally:
+            rm.RmEndSession(session)
+    except (ImportError, AttributeError, OSError, ValueError):
+        return []
+
+
 def move_aside(have: dict, stamp: str) -> list[Path]:
     """Windows: rename the programs in their own folder (a move to another drive
     would be a copy and a delete, and the delete fails). Also removes those an
@@ -305,7 +336,14 @@ def move_aside(have: dict, stamp: str) -> list[Path]:
                 pass                          # its session is still open
         if exe.is_file():
             aside = exe.with_name(exe.name + _ASIDE + stamp)
-            _rename(exe, aside)
+            try:
+                _rename(exe, aside)
+            except PermissionError as e:
+                who = ", ".join(users_of(exe))
+                raise UpgradeError(
+                    f"{exe} can't be moved out of the way: a program has it open"
+                    + (f". Using it now: {who}" if who else f" ({e})")
+                    + ". Close the AI session it belongs to, then try again.") from e
             moved.append(aside)
     return moved
 

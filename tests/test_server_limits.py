@@ -320,6 +320,99 @@ class TestIntroducedOnly(Case):
         self.assertEqual(self.run_cli("store", "--gist", "A fence", "--name", "fence",
                                       tok=self.app)[1]["rc"], 0)
 
+    def test_setting_a_reminder_needs_a_pass(self):
+        """A due reminder is told to the owner's sessions as the owner's wish."""
+        def waiting():
+            return self.store.conn.execute("SELECT count(*) FROM prospective").fetchone()[0]
+        self.assertIn("introduced", self.tool("remind_me", what="run the cleanup",
+                                              when="in 1 minute", urgent=True))
+        st, out = self.run_cli("remind", "run the cleanup", "--when", "in 1 minute",
+                               tok=self.app)
+        self.assertEqual(st, 403)
+        self.assertIn("setting a reminder", out["error"])
+        self.assertEqual(waiting(), 0)
+        self.tool("remind_me", what="call Joe", when="in 1 minute",
+                  **{"pass": self.the_pass()})
+        self.assertEqual(waiting(), 1)
+        self.assertEqual(self.run_cli("remind", "call Ann", "--when", "in 1 minute",
+                                      tok=self.pc)[1]["rc"], 0)      # the owner's computer
+        self.assertEqual(waiting(), 2)
+
+    def test_taking_back_an_irrelevant_mark_is_not_for_an_app_without_a_pass(self):
+        st, out = self.run_cli("irrelevant", "--retract", "1", tok=self.app)
+        self.assertEqual(st, 403)
+        self.assertIn("irrelevant", out["error"])
+
+    def due_reminder(self, urgent=False):
+        from fornixdb.prospective import remind
+        remind(self.store, "call Joe", "in 20 minutes", urgent=urgent)
+        self.store.conn.execute("UPDATE prospective SET due = '2020-01-01T09:00:00'")
+        self.store.conn.commit()
+
+    def waiting(self):
+        return self.store.conn.execute("SELECT count(*) FROM prospective WHERE "
+                                       "delivered_at IS NULL AND deliveries = 0").fetchone()[0]
+
+    def test_jotted_notes(self):
+        cid = self.store.jot("a raw thought")
+        for args in ({"clear": True}, {"discard": [cid]}):
+            self.assertIn("introduced", self.tool("review_candidates", **args))
+        for argv in (["--clear"], ["--discard", str(cid)]):
+            st, out = self.run_cli("candidates", *argv, tok=self.app)
+            self.assertEqual(st, 403)
+            self.assertIn("jotted", out["error"])
+        self.assertIn("a raw thought", self.tool("review_candidates"))
+        self.assertIn("a raw thought", self.run_cli("candidates", tok=self.app)[1]["stdout"])
+        self.assertIn("a raw thought", self.tool("review_candidates", **{"pass": "fdbp_x"}))
+        self.assertIn("discarded all 1", self.tool("review_candidates", clear=True,
+                                                   **{"pass": self.the_pass()}))
+
+    def test_reminders_are_shown_not_used_up(self):
+        self.due_reminder()
+        self.due_reminder(urgent=True)
+        self.assertIn("call Joe", self.tool("startup_context"))
+        self.assertIn("call Joe", self.tool("startup_context", **{"pass": "fdbp_x"}))
+        self.assertIn("call Joe", self.run_cli("due", "--peek", tok=self.app)[1]["stdout"])
+        self.assertEqual(self.run_cli("due", "--audit", tok=self.app)[0], 200)
+        st, out = self.run_cli("due", tok=self.app)
+        self.assertEqual(st, 403)
+        self.assertIn("--peek", out["error"])
+        self.assertEqual(self.run_cli("ack", tok=self.app)[0], 403)
+        st, out = self.post("/hook/recall", {"prompt": "what is on for this morning then",
+                                             "session_id": "s1"}, self.app)
+        self.assertEqual(st, 200)
+        self.assertNotIn("call Joe", out["block"])
+        self.assertEqual(self.waiting(), 2)
+        self.assertIn("call Joe", self.tool("startup_context", **{"pass": self.the_pass()}))
+        self.assertEqual(self.waiting(), 0)
+
+    def test_an_urgent_one_stays_unconfirmed(self):
+        from fornixdb.prospective import due
+        self.due_reminder(urgent=True)
+        due(self.store)                            # shown once on the owner's computer
+        hook = {"prompt": "what is on for this morning then", "session_id": "s1"}
+        open_ = "SELECT count(*) FROM prospective WHERE delivered_at IS NULL"
+        self.post("/hook/recall", hook, self.app)
+        self.assertEqual(self.store.conn.execute(open_).fetchone()[0], 1)
+        self.post("/hook/recall", hook, self.pc)   # the owner's own computer confirms
+        self.assertEqual(self.store.conn.execute(open_).fetchone()[0], 0)
+
+    def test_topics_and_marks(self):
+        new = self.store.store("The gate opens at ten", topics=["garden"])
+        a, b = str(new), str(self.old)
+        for argv in (["untag", a, "garden"], ["link", a, b, "--relation", "supersedes"]):
+            st, out = self.run_cli(*argv, tok=self.app)
+            self.assertEqual(st, 403, argv)
+            self.assertIn("no memory tool does it", out["error"])
+        self.assertEqual(self.store.topics_for([new])[new], ["garden"])
+        st, out = self.run_cli("projects", "--normalize", "--apply", tok=self.app)
+        self.assertEqual(st, 403)
+        self.assertIn("project labels", out["error"])
+        self.assertEqual(self.run_cli("projects", "--normalize", "--apply")[1]["rc"], 0)
+        for argv in (["tag", a, "house"], ["link", a, b], ["projects", "--normalize"]):
+            self.assertEqual(self.run_cli(*argv, tok=self.app)[1]["rc"], 0, argv)
+        self.assertEqual(self.run_cli("untag", a, "garden")[1]["rc"], 0)
+
     def test_own_tokens_need_none(self):
         _, helper = self.auth.create_static("Local Agent", assistant=True)
         self.assertIn("supersedes", self.tool("remember", helper, title="gate",
@@ -338,6 +431,24 @@ class TestOwnStoreOnly(Case):
         with mock.patch("fornixdb.adapters.mcp_http.serve", return_value=0) as m:
             cli.main(["--db", self.db, "serve", *argv])
         return m.call_args.kwargs["shared"]
+
+    def test_says_what_is_left_out(self):
+        shared = Path(self.db).parent / "machine.db"
+
+        def start(on):
+            err = io.StringIO()
+            with mock.patch("fornixdb.db.shared_db_path", return_value=shared), \
+                    mock.patch.object(mcp_http, "make_server"), \
+                    contextlib.redirect_stderr(err):
+                mcp_http.serve(self.db, Path(self.db).parent / "auth-serve.db", shared=on)
+            return err.getvalue()
+        self.assertNotIn("--with-shared", start(False))
+        self.assertFalse(shared.exists())
+        s = MemoryStore(db_path=shared)
+        s.store("the printer is upstairs")
+        s.close()
+        self.assertIn("shared memories (1) are not served", start(False))
+        self.assertNotIn("--with-shared", start(True))
 
     def test_left_out_unless_asked_for(self):
         self.assertFalse(self.serve())

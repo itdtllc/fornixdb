@@ -11,6 +11,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from fornixdb.cli import main as cli_main
 
@@ -22,16 +23,20 @@ from fornixdb.db import (REGISTRY_ENV, _read_path_list, forget_store,
 
 class RegistryForgetTests(unittest.TestCase):
     def setUp(self):
-        # The registry skips temp-dir stores, so the STORES must live outside
-        # tempdir for registration to happen at all; only the registry itself
-        # is redirected. A dedicated home keeps the real machine registry out
-        # of reach of the test.
+        # The registry skips temp-dir stores, so the system's temp folder is said
+        # to be elsewhere while a test runs. (A folder made in tests/ instead
+        # stops another pytest that is listing it just then.) A dedicated home
+        # keeps the real machine registry out of reach of the test.
         self.home = Path(tempfile.mkdtemp())
         self.reg = self.home / "reg" / "fornix-stores.json"
         self._old = os.environ.get(REGISTRY_ENV)
         os.environ[REGISTRY_ENV] = str(self.reg)
-        self.dir = Path(tempfile.mkdtemp(dir=Path.cwd()))
+        self.dir = Path(tempfile.mkdtemp())
         self.addCleanup(self._cleanup)
+        elsewhere = mock.patch.object(tempfile, "gettempdir",
+                                      return_value=str(self.home / "not-tmp"))
+        elsewhere.start()
+        self.addCleanup(elsewhere.stop)
 
     def _cleanup(self):
         if self._old is None:

@@ -102,15 +102,20 @@ INTRODUCE_TOOL = {
 PASS_PARAM = {"type": "string", "description": "Only if the server's owner introduced you: "
                                                "the pass `introduce` returned."}
 PASSED_TOOLS = frozenset({"remember", "remember_many", "update_task", "update_provider",
-                          "forget_memory", "supersede"})
+                          "forget_memory", "supersede", "review_candidates",
+                          "startup_context", "remind_me"})
 # Tools that change what is already there: with "introduced senders only" on, a
 # connector needs a pass for them. (A save under a title in use replaces too:
 # FornixMCP._remember_one refuses that one.)
 CHANGES = {"update_task": "changing a task", "update_provider": "changing the registry",
-           "forget_memory": "forgetting a memory", "supersede": "replacing a memory"}
+           "forget_memory": "forgetting a memory", "supersede": "replacing a memory",
+           "review_candidates": "deleting jotted notes"}
 CLI_REPLACES = {"supersede": "replacing a memory", "set-gist": "rewriting a memory",
-                "restore": "restoring a memory", "unlink": "removing a link"}
-CLI_NO_TOOL = frozenset({"set-gist", "restore", "unlink"})     # no memory tool does these
+                "restore": "restoring a memory", "unlink": "removing a link",
+                "untag": "removing a topic", "ack": "confirming a reminder"}
+# no memory tool does these
+CLI_NO_TOOL = frozenset({"set-gist", "restore", "unlink", "untag", "ack", "link", "irrelevant",
+                         "projects"})
 # Everything else (remember, supersede, forget_memory, …) needs memory.write.
 
 
@@ -357,8 +362,8 @@ class Hub:
             return f"refused: {e.description}", True
         return (f"You are introduced as {r['name']}. Your pass: {r['pass']}\n"
                 "Send it as `pass` with every remember / remember_many that should reach a "
-                "computer, and with forget_memory, supersede, update_task and "
-                "update_provider. Never write it into a memory, a note or a file. If your chats start "
+                "computer, and with forget_memory, supersede, update_task, "
+                "update_provider, review_candidates and startup_context. Never write it into a memory, a note or a file. If your chats start "
                 "over, the owner can keep it in your standing instructions. It stops working after 30 days without use.", False)
 
     def close(self) -> None:
@@ -1123,16 +1128,26 @@ class Handler(BaseHTTPRequestHandler):
                                           if not (k == "pass" and name in PASSED_TOOLS)}):
                 return say("refused: the text contains a sender's pass. Nothing was saved. "
                            "Send it only as `pass`, and leave it out of the text.")
-            if name in CHANGES:
+            looks = name == "review_candidates" and not (args.get("discard") or args.get("clear"))
+            peek = False
+            if name == "startup_context":      # it answers anyone, but uses reminders up
+                peek = bool(self._unintroduced(p, "", args.pop("pass", None)))
+            elif looks:
+                args.pop("pass", None)
+            elif name in CHANGES:
                 why = self._unintroduced(p, CHANGES[name], args.pop("pass", None))
                 if why:
+                    return say("refused: " + why)
+            elif name == "remind_me":          # a due one is told to the owner's sessions
+                why = self._unintroduced(p, "setting a reminder", args.get("pass"))
+                if why:                        # (the pass stays: evidence() reads it)
                     return say("refused: " + why)
             from ..origin import SAVE_TOOLS
             ev = self.hub.evidence(p, name, args) if name in SAVE_TOOLS else {}
             if ev.get("hold"):
                 self._rec["hold"] = ev["hold"]
             tok = CALL.set({**ev, "app": app, "conn": conn_tag(sid),
-                            "may_write": "memory.write" in p.scope})
+                            "may_write": "memory.write" in p.scope and not peek})
             try:
                 return mcp.handle({**m, "params": {**params, "arguments": args}})
             finally:
@@ -1223,6 +1238,18 @@ class Handler(BaseHTTPRequestHandler):
                 what = CHANGES["update_task"]
             elif verb == "store" and self._title_in_use(p, args.name):
                 what = "replacing a memory"
+            elif verb == "link" and args.relation == "supersedes":
+                what = "marking a memory as replaced"
+            elif verb == "candidates" and (args.discard or args.clear):
+                what = CHANGES["review_candidates"]
+            elif verb == "projects" and args.apply:
+                what = "rewriting project labels"
+            elif verb == "due" and not (args.peek or args.audit):
+                what = "taking a due reminder (`due --peek` only looks)"
+            elif verb == "remind":
+                what = "setting a reminder"
+            elif verb == "irrelevant" and args.retract is not None:
+                what = "taking back an 'irrelevant' mark"
             why = self._unintroduced(p, what, tool=verb not in CLI_NO_TOOL and "other"
                                      ) if what else None
             if why:
@@ -1287,7 +1314,8 @@ class Handler(BaseHTTPRequestHandler):
             return {"block": recall_block(store, prompt[:20000],
                                           self._opt(d, "session_id"),
                                           self._opt(d, "project"), here=True,
-                                          said=self._opt(d, "said"))}
+                                          said=self._opt(d, "said"),
+                                          reminders=not self._unintroduced(p, ""))}
         self._hook_call(run)
 
     def h_hook_pulse(self):
@@ -1776,6 +1804,25 @@ def make_server(hub: Hub, host: str = "127.0.0.1", port: int = 8765, *,
     return srv
 
 
+def _shared_count() -> int:
+    """How many live memories this computer's shared file holds; it is only
+    looked at, never created."""
+    import sqlite3
+    from ..db import shared_db_path
+    try:
+        path = shared_db_path()
+        if not path.exists():
+            return 0
+        c = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            return c.execute("SELECT count(*) FROM memory WHERE superseded_time IS NULL"
+                             ).fetchone()[0]
+        finally:
+            c.close()
+    except (OSError, ValueError, sqlite3.Error):
+        return 0
+
+
 def serve(db_path, auth_path, host="127.0.0.1", port=8765, *, tls_cert=None,
           tls_key=None, insecure_lan=False, trust_proxy=False, shared=False) -> int:
     auth = AuthStore(auth_path)
@@ -1788,6 +1835,11 @@ def serve(db_path, auth_path, host="127.0.0.1", port=8765, *, tls_cert=None,
     if insecure_lan and not tls_cert and not _is_loopback(host):
         print("WARNING: plain http on a network interface (--insecure-lan). "
               "Memories and tokens cross the network unencrypted.", file=sys.stderr)
+    left_out = 0 if shared else _shared_count()
+    if left_out:
+        print(f"NOTE: this computer's shared memories ({left_out}) are not served: clients "
+              "see only this server's own store. Start with --with-shared to include them.",
+              file=sys.stderr)
     if auth.locked():
         print("NOTE: the server is LOCKED — every token is refused until "
               "`fornixdb server unlock`.", file=sys.stderr)
@@ -1798,4 +1850,5 @@ def serve(db_path, auth_path, host="127.0.0.1", port=8765, *, tls_cert=None,
     finally:
         srv.server_close()
         hub.close()
+        auth.close()                # the file is free as soon as the server stops
     return 0

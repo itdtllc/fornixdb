@@ -1047,7 +1047,83 @@ def _start_over(conn: sqlite3.Connection) -> None:
                      "SELECT id, 'memory' FROM memory ORDER BY id")
         conn.execute("INSERT INTO sync_journal(memory_id, what) SELECT memory_id, "
                      "'link:' || related_id || ':' || relation FROM memory_link")
-    _set_meta(conn, sync_down_seq=0, sync_down_mark=None)
+    _set_meta(conn, sync_down_seq=0, sync_down_mark=None, sync_sent_unlinks=None)
+
+
+MARKS_KEPT = 32
+
+
+def _marks(conn: sqlite3.Connection) -> list:
+    """Places in the server's journal this store has read to, oldest first, each
+    with the mark the server gave for it: `[[entry, mark], ...]`."""
+    try:
+        got = json.loads(_meta(conn, "sync_down_marks") or "[]")
+        return [[int(a), str(b)] for a, b in got]
+    except (ValueError, TypeError):
+        return []
+
+
+def _keep_mark(conn: sqlite3.Connection, seq: int, mark: str) -> None:
+    """Remember one more place. Past MARKS_KEPT, every second one of the older
+    half goes: recent places stay close together, old ones thin out."""
+    marks = [m for m in _marks(conn) if m[0] < seq] + [[int(seq), mark]]
+    if len(marks) > MARKS_KEPT:
+        half = len(marks) // 2
+        marks = marks[:half:2] + marks[half:]
+    _set_meta(conn, sync_down_marks=json.dumps(marks))
+
+
+def _read_before_restore(conn: sqlite3.Connection, cli, heard: int) -> int:
+    """How far this store had read the journal the server has NOW, after the
+    server went back to a backup: the last remembered place, at most `heard`,
+    whose mark the server still gives. Entries after it were written after the
+    backup or are not known to be the ones read here, so a removal among them
+    is one this store has not heard of. 0 when no place can be confirmed. A
+    request that fails ends the sync (SyncError): nothing has been changed yet,
+    and the next one asks again."""
+    marks = _marks(conn)
+    for seq, mark in reversed(marks):
+        if seq > heard:
+            continue
+        now = cli.get("/sync/info", {"since": seq}).get("journal")
+        if (isinstance(now, dict) and isinstance(now.get("top"), int)
+                and now["top"] >= seq and now.get("mark") == mark):
+            _set_meta(conn, sync_down_marks=json.dumps(
+                [m for m in marks if m[0] <= seq]))
+            return seq
+    _set_meta(conn, sync_down_marks=None)
+    return 0
+
+
+def _sent_unlinks(conn: sqlite3.Connection) -> dict:
+    """Removals this store sent and has not yet read back: link -> the server's
+    journal entry they ended at, None while that upload's answer is not in."""
+    try:
+        sent = json.loads(_meta(conn, "sync_sent_unlinks") or "{}")
+        out = {}
+        for x in sent.get("links", ()):
+            top = x[3] if len(x) > 3 else sent.get("top")   # one for all, before
+            out[(int(x[0]), int(x[1]), str(x[2]))] = None if top is None else int(top)
+        return out
+    except (ValueError, TypeError, IndexError, AttributeError):
+        return {}
+
+
+def _keep_sent_unlinks(conn: sqlite3.Connection, sent: dict) -> None:
+    _set_meta(conn, sync_sent_unlinks=json.dumps(
+        {"links": sorted([*k, v] for k, v in sent.items())},
+        default=str) if sent else None)
+
+
+def _knows_own(conn: sqlite3.Connection, made: set, heard: int, now: int = 0) -> int:
+    """How far this store has read the server's journal, for links it says were
+    made. A fetch that failed leaves the cursor before the removals this store
+    itself had just sent, and it does know of those: each up to the entry its
+    own upload ended at. One whose answer never came counts up to `now`, the
+    server's last entry as this sync began: the server may have taken it in."""
+    sent = _sent_unlinks(conn)
+    known = [now if sent[x] is None else sent[x] for x in made if x in sent]
+    return max([heard, *known])
 
 
 def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
@@ -1073,13 +1149,18 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
         raise SyncError("the server's store has the same identity as this one (one is "
                         "a copy of the other); sync needs two different stores")
     if _meta(conn, "sync_server_uuid") not in (None, server):
-        _set_meta(conn, sync_down_seq=0, sync_down_mark=None)     # another server store
+        _set_meta(conn, sync_down_seq=0, sync_down_mark=None,     # another server store
+                  sync_sent_unlinks=None, sync_down_marks=None, sync_restored_read=None)
         marked = ""
     _set_meta(conn, sync_server_uuid=server)
     went_back = _server_went_back(conn, info.get("journal"), marked)
     heard = int(_meta(conn, "sync_down_seq", "0") or 0)    # before anything starts it over
     if went_back:
+        heard = _read_before_restore(conn, cli, heard)   # in the journal it has now
         _start_over(conn)
+        _set_meta(conn, sync_restored_read=heard)   # a sync that fails now starts at 0
+    elif _meta(conn, "sync_restored_read") is not None:    # that upload never finished
+        heard = max(heard, int(_meta(conn, "sync_restored_read") or 0))
     features = info.get("features") or ()
     # The first time this store and a server that both carry forgets meet: send
     # everything forgotten here, and ask for the server's from the start. An
@@ -1128,14 +1209,25 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
             came = {m: (server, sid) for sid, m in conn.execute(
                 "SELECT source_row, memory_id FROM merge_origin WHERE source_store = ? "
                 "ORDER BY source_row", (server,))}
+            cut, made = _unlinked(changed), _made_links(conn, changed)
+            now = (info.get("journal") or {}).get("top")
             c = build_delta(conn, ids, delta, origins=came, untag=_untagged(changed),
-                            unlink=_unlinked(changed), linked=_made_links(conn, changed),
-                            read=heard)
+                            unlink=cut, linked=made,
+                            read=_knows_own(conn, made, heard,
+                                            now if isinstance(now, int) else 0))
+            sent = _sent_unlinks(conn)
+            if cut - set(sent):                 # before the upload: its answer may be lost
+                sent.update({x: None for x in cut if x not in sent})
+                _keep_sent_unlinks(conn, sent)
             after = _upload(cli, delta, progress).get("journal")
             with conn:
                 conn.execute("DELETE FROM sync_journal WHERE seq <= ?" + held, (top,))
+            _set_meta(conn, sync_restored_read=None)
             if isinstance(after, dict) and after.get("top"):    # in case the fetch fails
                 _set_meta(conn, sync_down_mark=f"{int(after['top'])}:{after.get('mark') or ''}")
+                if any(v is None for v in sent.values()):   # each keeps its own upload's
+                    _keep_sent_unlinks(conn, {k: int(after["top"]) if v is None else v
+                                              for k, v in sent.items()})
             rep["sent"] = c["memories"]
         finally:
             delta.unlink(missing_ok=True)
@@ -1196,8 +1288,11 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
         _set_meta(conn, sync_down_seq=since,
                   sync_down_mark=f"{since}:{mark}" if mark else None)
         if not more:
+            if mark:
+                _keep_mark(conn, since, mark)
             break
-    _set_meta(conn, sync_last=time.strftime("%Y-%m-%dT%H:%M:%S"), sync_last_error=None)
+    _set_meta(conn, sync_last=time.strftime("%Y-%m-%dT%H:%M:%S"), sync_last_error=None,
+              sync_sent_unlinks=None)       # the cursor is past them now
     if "tasks" in features:                 # task changes made while offline
         from .tasks import background
         background(conn, cfg)

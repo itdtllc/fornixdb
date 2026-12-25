@@ -311,6 +311,23 @@ class TestProtocol(unittest.TestCase):
         # a genuine tool exception is still a result with isError, not a dead session
         r = self._call("recall_memory")   # missing required 'query' -> isError
         self.assertTrue(r["isError"])
+        self.assertIn("recall_memory takes query", r["content"][0]["text"])
+        self.assertIn("missing: query", r["content"][0]["text"])
+
+    def test_wrongly_named_argument_says_what_the_tool_takes(self):
+        from fornixdb import errlog
+        r = self._call("recall_memory", question="anything")
+        self.assertTrue(r["isError"])
+        self.assertIn("not known: question", r["content"][0]["text"])
+        self.assertIn("missing: query", r["content"][0]["text"])
+        # the caller's slip is no failure of this program: nothing is logged
+        self.assertEqual(errlog.recent(errlog.path_for(self.srv._db_path)), [])
+
+    def test_show_memory_takes_id_for_ref(self):
+        self._call("remember", title="one", content="a single durable fact")
+        r = self._call("show_memory", id=1)
+        self.assertFalse(r["isError"])
+        self.assertIn("a single durable fact", r["content"][0]["text"])
 
 
 class TestSenses(unittest.TestCase):

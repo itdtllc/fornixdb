@@ -3,6 +3,15 @@
 The short version, newest first. The latest is on the [main page](README.md#whats-new),
 and [CHANGELOG.md](CHANGELOG.md) has every change in detail.
 
+## 1.29.0: take back a wrong link (December 2026)
+
+Memories can be linked: this one refines that one, these two are really about different things.
+A link made by mistake can now be taken back with one command. Both memories stay, and the link
+goes from your server and your other computers too, the next time each of them syncs. For
+example, an AI linked "Shed plan" (#21) to "Pancake recipe" (#34) by mistake; `fornixdb unlink 21
+34` takes the link away and leaves both notes as they were. On a server with "introduced senders
+only" on, an app the owner hasn't introduced can no longer forget or replace a memory.
+
 ## 1.28.0: ask a whole question (December 2026)
 
 An AI can ask its memory the way you would say it. Recall sets the filler words of a question

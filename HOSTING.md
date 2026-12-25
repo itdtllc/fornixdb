@@ -27,7 +27,7 @@ it yourself, on a machine you control. There is no FornixDB cloud.
 ## 1. Install on the server machine
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.29.0"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.30.0"
 ```
 
 Use the same Python version you use elsewhere. The core needs nothing beyond
@@ -242,8 +242,10 @@ fornixdb --db /srv/fornixdb/fornix.db server senders --introduced-only
 The first command prints a code that works once, for 10 minutes. Give it to the
 assistant in its own chat, and it gets a pass that it sends with its notes. After
 the second, notes without a pass are saved but not delivered to any machine. An
-app without a pass also can't forget or replace a memory, or change shared tasks
-and the registry.
+app without a pass also can't forget or replace a memory, mark one as replaced,
+remove a topic, delete jotted notes, or change shared tasks and the registry. It
+sees which reminders are due, but can't set one, use them up or confirm them, so
+your computers still show yours and only yours.
 
 - **The assistant has to keep the pass,** for example in its standing
   instructions. If its chats start over and it has nowhere to keep one, stay with

@@ -880,6 +880,15 @@ agree, check as staged visibility.
 This is an adaptation. It has not been checked against the specification's
 conformance section and does not claim conformance.
 
+**Beside MCP and A2A:** the registry is a directory and a record, not a way to
+carry messages. MCP gives one AI its tools, and the Agent2Agent (A2A) protocol
+carries requests between agents; the registry says who is there, what each may
+change, how to reach it, and how earlier requests turned out, and it contacts
+nothing itself. A2A's own discovery guide (read at version 1.0.0) says it "does
+not prescribe a standard API for curated registries"
+(<https://a2a-protocol.org/latest/topics/agent-discovery/>), so the two fit
+side by side.
+
 ## Concurrency (threads, processes, agents on one machine)
 
 A store file is safe to hit from every direction at once — hook processes,

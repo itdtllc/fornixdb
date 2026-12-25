@@ -469,7 +469,8 @@ def proactive_recall(store: MemoryStore, prompt: str, *,
                      session_id: str | None = None,
                      limit: int | None = None,
                      max_chars: int | None = None,
-                     active_project: str | None = None) -> str | None:
+                     active_project: str | None = None,
+                     reminders: bool = True) -> str | None:
     """The once-per-turn hook's whole job: a provenance-tagged "possibly-relevant
     past" block for `prompt`, or None when disabled / the prompt is trivial /
     nothing clears the relevance floor. ADDITIVE — the host's native injection
@@ -477,7 +478,7 @@ def proactive_recall(store: MemoryStore, prompt: str, *,
     gates: a reminder is due by CLOCK, not by topical similarity to the prompt."""
     if not auto_background_enabled(store):              # ingest_mode=explicit
         return None
-    due_part = due_reminder_block(store, session_id)
+    due_part = due_reminder_block(store, session_id) if reminders else None
     try:
         return _with_memories(store, prompt, due_part, session_id=session_id, limit=limit,
                               max_chars=max_chars, active_project=active_project)

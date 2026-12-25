@@ -1329,6 +1329,22 @@ class TestUnlinkAcross(SyncCase):
         self.round("desktop", "laptop")            # knowing of the removal, it counts
         self.assertEqual(self.everywhere(self.a, self.b), [[self.LINK]] * 3)
 
+    def test_made_again_after_a_fetch_that_failed(self):
+        for only_sends in (False, True):
+            with self.subTest(only_sends=only_sends):
+                if only_sends:
+                    self.push_only("laptop")
+                self.a.link(self.x, self.y)
+                self.round("laptop", "desktop")
+                self.a.unlink(self.x, self.y)
+                with mock.patch.object(self.hub, "sync_page", None), self.assertRaises(sy.SyncError):
+                    self.sync("laptop")
+                self.assertEqual(self.everywhere(), [[]])      # the removal did arrive
+                self.a.link(self.x, self.y)
+                self.round("laptop", "desktop", "laptop")
+                self.assertEqual(self.everywhere(self.a, self.b), [[self.LINK]] * 3)
+                self.assertIsNone(sy._meta(self.a.conn, "sync_sent_unlinks"))
+
     def test_made_again_after_the_backup_a_server_went_back_to(self):
         self.a.link(self.x, self.y)
         self.round("laptop", "desktop")
@@ -1347,6 +1363,119 @@ class TestUnlinkAcross(SyncCase):
         self.assertTrue(self.sync("laptop")["server_restored"])
         self.round("desktop", "laptop")
         self.assertEqual(self.everywhere(self.a, self.b), [[self.LINK]] * 3)
+
+    def test_removed_after_a_server_went_back_is_not_undone_by_a_late_computer(self):
+        """The other computer read the old journal further than the restored one
+        goes: that says nothing about a removal written after the restore."""
+        self.a.link(self.x, self.y)
+        self.round("laptop", "desktop")
+
+        def copy(src, dest):
+            a, b = sqlite3.connect(src), sqlite3.connect(dest)
+            a.backup(b)
+            a.close()
+            b.close()
+        copy(self.server_db, self.d / "copy.db")
+        for i in range(6):                      # the journal both read grows on
+            self.a.tag(self.x, f"churn-{i}")
+            self.round("laptop", "desktop")
+            self.a.untag(self.x, f"churn-{i}")
+            self.round("laptop", "desktop")
+        copy(self.d / "copy.db", self.server_db)
+        self.assertTrue(self.sync("laptop")["server_restored"])
+        self.a.unlink(self.x, self.y)
+        self.sync("laptop")
+        self.assertTrue(self.sync("desktop")["server_restored"])
+        self.round("laptop", "desktop")
+        self.assertEqual(self.everywhere(self.a, self.b), [[]] * 3)
+
+    def test_made_again_after_an_upload_answer_that_was_lost(self):
+        """The server took the removal in; the answer never arrived."""
+        self.a.link(self.x, self.y)
+        self.round("laptop", "desktop")
+        self.a.unlink(self.x, self.y)
+        real = sy._upload
+
+        def lost(*a, **k):
+            real(*a, **k)
+            raise sy.SyncError("connection dropped")
+        with mock.patch.object(sy, "_upload", lost), self.assertRaises(sy.SyncError):
+            self.sync("laptop")
+        self.a.link(self.x, self.y)
+        self.round("laptop", "desktop", "laptop")
+        self.assertEqual(self.everywhere(self.a, self.b), [[self.LINK]] * 3)
+
+    def test_a_second_failed_fetch_does_not_cover_a_removal_never_heard_of(self):
+        """Each removal sent counts up to its own upload, not to a later one."""
+        back = (self.y, self.x)
+        self.a.link(self.x, self.y)
+        self.a.link(*back)
+        self.round("laptop", "desktop")
+
+        def fetch_fails():
+            with mock.patch.object(self.hub, "sync_page", None), \
+                    self.assertRaises(sy.SyncError):
+                self.sync("laptop")
+        self.a.unlink(self.x, self.y)
+        fetch_fails()
+        self.sync("desktop")
+        x, y = (self.id(self.b, g) for g in ("the shed plan", "a recipe"))
+        self.b.link(x, y)
+        self.sync("desktop")
+        self.b.unlink(x, y)             # the laptop never hears of this one
+        self.sync("desktop")
+        self.a.unlink(*back)
+        fetch_fails()
+        self.a.link(self.x, self.y)
+        self.round("laptop", "desktop", "laptop")
+        self.assertEqual(self.everywhere(self.a, self.b), [[]] * 3)
+
+    def test_sent_removals_recorded_by_the_version_before_are_still_read(self):
+        sy._set_meta(self.a.conn, sync_sent_unlinks='{"top": 7, "links": [[1, 2, "relates"]]}')
+        self.assertEqual(sy._sent_unlinks(self.a.conn), {(1, 2, "relates"): 7})
+        self.assertEqual(sy._knows_own(self.a.conn, {(1, 2, "relates")}, 3), 7)
+        self.assertEqual(sy._knows_own(self.a.conn, {(2, 1, "relates")}, 3), 3)
+
+    def made_again_only_on_the_desktop_then_the_server_goes_back(self):
+        self.a.link(self.x, self.y)
+        self.round("laptop", "desktop")
+        self.a.unlink(self.x, self.y)
+        self.round("laptop", "desktop")
+
+        def copy(src, dest):
+            a, b = sqlite3.connect(src), sqlite3.connect(dest)
+            a.backup(b)
+            a.close()
+            b.close()
+        copy(self.server_db, self.d / "copy.db")
+        self.b.link(self.id(self.b, "the shed plan"), self.id(self.b, "a recipe"))
+        self.sync("desktop")
+        copy(self.d / "copy.db", self.server_db)
+
+    def test_made_again_after_the_backup_when_a_question_to_the_server_fails(self):
+        self.made_again_only_on_the_desktop_then_the_server_goes_back()
+        real, asked = sy._SyncClient.get, []
+
+        def get(cli, path, body=None, **k):
+            if path == "/sync/info":
+                asked.append(path)
+                if len(asked) == 2:
+                    raise sy.SyncError("timed out")
+            return real(cli, path, body, **k)
+        with mock.patch.object(sy._SyncClient, "get", get), \
+                self.assertRaises(sy.SyncError):
+            self.sync("desktop")
+        self.round("desktop", "laptop", "desktop")
+        self.assertEqual(self.everywhere(self.a, self.b), [[self.LINK]] * 3)
+
+    def test_made_again_after_the_backup_when_the_upload_fails_once(self):
+        self.made_again_only_on_the_desktop_then_the_server_goes_back()
+        with mock.patch.object(sy, "_upload", side_effect=sy.SyncError("dropped")), \
+                self.assertRaises(sy.SyncError):
+            self.sync("desktop")
+        self.round("desktop", "laptop", "desktop")
+        self.assertEqual(self.everywhere(self.a, self.b), [[self.LINK]] * 3)
+        self.assertIsNone(sy._meta(self.b.conn, "sync_restored_read"))
 
     def test_made_again_beside_a_journal_from_before_this_version(self):
         for when in ("linked after the upgrade", "linked before it"):
