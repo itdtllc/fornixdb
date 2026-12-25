@@ -551,9 +551,10 @@ def _merge_side_tables(src, t, idmap: dict, rep: MergeReport, *,
 
     # A link taken back here stays away, unless the sender made it anew, knowing
     # of the removal: one that has not heard of it yet doesn't undo it.
-    gone, made, read = {}, set(), 0
+    gone, made, read, before = {}, set(), 0, 0
     if sync and journaled:
-        from .sync import new_links, removed_links
+        from .sync import journal_max, new_links, removed_links
+        before = journal_max(t)              # what this delta adds comes after
         gone = removed_links(t)
         if gone and side("sync_linked"):
             made = {tuple(r) for r in src.execute(
@@ -593,9 +594,26 @@ def _merge_side_tables(src, t, idmap: dict, rep: MergeReport, *,
     if sync and side("sync_unlink"):
         # one made here again since, and not sent yet, is newer than what was fetched
         again = new_links(t) if fetched and journaled else set()
-        for r in src.execute("SELECT memory_id, related_id, relation "
-                             "FROM sync_unlink").fetchall():
+        # A removal says how far its sender had read this store's journal when
+        # it first sent it. Sent again after a lost answer, it leaves alone a
+        # link another store has made again since.
+        dated = "read" in {c[1] for c in src.execute("PRAGMA table_info(sync_unlink)")}
+        rows = src.execute("SELECT memory_id, related_id, relation, "
+                           + ("read" if dated else "NULL") + " FROM sync_unlink").fetchall()
+        since = {}
+        reads = [int(r[3]) for r in rows if r[3] is not None]
+        if reads and journaled and not fetched:
+            from .sync import _link_rows
+            for seq, mid, what in t.execute(
+                    "SELECT seq, memory_id, what FROM sync_journal WHERE seq > ? "
+                    "AND seq <= ? AND what LIKE 'link:%' ORDER BY seq",
+                    (min(reads), before)):
+                for k in _link_rows([(mid, what)], "link:"):
+                    since[k] = seq
+        for r in rows:
             x = (idmap.get(r[0]), idmap.get(r[1]), r[2])
+            if r[3] is not None and since.get(x, 0) > int(r[3]):
+                continue
             if x not in again and not replaced(*x):
                 t.execute("DELETE FROM memory_link WHERE memory_id = ? AND related_id = ? "
                           "AND relation = ?", x)

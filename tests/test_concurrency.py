@@ -222,12 +222,20 @@ class TestWriteTxn(ConcurrencyCase):
         old = store.store("the fact", kind="semantic", name="the-name")
         a = store.store("successor a", kind="semantic")
         b = store.store("successor b", kind="semantic")
-        t1 = threading.Thread(target=store.supersede, args=(old, a))
-        t2 = threading.Thread(target=store.supersede, args=(old, b))
+        refused = []
+
+        def supersede(new):             # the one that comes second may be refused
+            try:
+                store.supersede(old, new)
+            except ValueError as e:
+                refused.append(e)
+        t1 = threading.Thread(target=supersede, args=(a,))
+        t2 = threading.Thread(target=supersede, args=(b,))
         t1.start(); t2.start(); t1.join(10); t2.join(10)
         holders = store.conn.execute(
             "SELECT id FROM memory WHERE name = 'the-name'").fetchall()
         self.assertEqual(len(holders), 1)
+        self.assertLessEqual(len(refused), 1)
         store.close()
 
 

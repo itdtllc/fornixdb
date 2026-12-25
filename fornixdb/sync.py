@@ -250,7 +250,7 @@ def build_delta(conn: sqlite3.Connection, ids, dest: Path, *,
                 closed: bool = False, origins: dict | None = None,
                 topics: dict | None = None, untag: dict | None = None,
                 unlink: set | None = None, linked: set | None = None,
-                read: int = 0) -> dict:
+                read: int = 0, unlink_read: dict | None = None) -> dict:
     """Write the memories `ids` (and every row they point at) to a new store
     file at `dest`, keeping their ids and this store's identity, so `merge`
     on the other side maps them exactly as it maps a whole store. Returns
@@ -266,7 +266,10 @@ def build_delta(conn: sqlite3.Connection, ids, dest: Path, *,
     in the same form: links made here since the last sync. The others in the
     delta are only copies, which don't bring back one the receiver has removed.
     `read` is how far this store has read the receiver's journal: a link made
-    before it heard of a removal doesn't undo that one either."""
+    before it heard of a removal doesn't undo that one either. `unlink_read`
+    ({link: journal entry}) says the same for each removal: the receiver's last
+    entry when this store first sent it. Sent again after a lost answer, it
+    doesn't take back a link another store has made again since."""
     from .db import _setup
     from .merge import store_uuid
     uid = store_uuid(conn)                 # may write: before the read snapshot
@@ -275,7 +278,8 @@ def build_delta(conn: sqlite3.Connection, ids, dest: Path, *,
         conn.execute("BEGIN")              # one consistent view of the source
     try:
         return _build_delta(conn, ids, dest, uid, _setup, closed, origins, topics,
-                            untag or {}, unlink or set(), linked or set(), read)
+                            untag or {}, unlink or set(), linked or set(), read,
+                            unlink_read or {})
     finally:
         if own:
             conn.rollback()
@@ -283,7 +287,7 @@ def build_delta(conn: sqlite3.Connection, ids, dest: Path, *,
 
 def _build_delta(conn, ids, dest: Path, uid: str, _setup, closed: bool,
                  origins: dict | None, topics: dict | None, untag: dict,
-                 unlink: set, linked: set, read: int) -> dict:
+                 unlink: set, linked: set, read: int, unlink_read: dict) -> dict:
     from .merge import recorded_then
     from .tiers import DetailReader
     ids = {int(i) for i in ids}
@@ -400,8 +404,9 @@ def _build_delta(conn, ids, dest: Path, uid: str, _setup, closed: bool,
             out.executemany("INSERT INTO sync_untag VALUES (?, ?)", gone)
         if cut:
             out.execute("CREATE TABLE sync_unlink (memory_id INTEGER, related_id INTEGER, "
-                        "relation TEXT)")
-            out.executemany("INSERT INTO sync_unlink VALUES (?, ?, ?)", cut)
+                        "relation TEXT, read INTEGER)")
+            out.executemany("INSERT INTO sync_unlink VALUES (?, ?, ?, ?)",
+                            [(*x, unlink_read.get(tuple(x))) for x in cut])
         if linked:
             out.execute("CREATE TABLE sync_linked (memory_id INTEGER, related_id INTEGER, "
                         "relation TEXT)")
@@ -1109,9 +1114,26 @@ def _sent_unlinks(conn: sqlite3.Connection) -> dict:
         return {}
 
 
-def _keep_sent_unlinks(conn: sqlite3.Connection, sent: dict) -> None:
+def _first_sent(conn: sqlite3.Connection, own: bool = False) -> dict:
+    """For the same removals: link -> the server's last journal entry when this
+    store first tried to send it (absent when the server did not say). With
+    `own`: this store's own journal entry of the removal at that first try."""
+    at = 5 if own else 4
+    try:
+        sent = json.loads(_meta(conn, "sync_sent_unlinks") or "{}")
+        return {(int(x[0]), int(x[1]), str(x[2])): int(x[at])
+                for x in sent.get("links", ()) if len(x) > at and x[at] is not None}
+    except (ValueError, TypeError, IndexError, AttributeError):
+        return {}
+
+
+def _keep_sent_unlinks(conn: sqlite3.Connection, sent: dict,
+                       first: dict | None = None, own: dict | None = None) -> None:
+    first = _first_sent(conn) if first is None else first
+    own = _first_sent(conn, own=True) if own is None else own
     _set_meta(conn, sync_sent_unlinks=json.dumps(
-        {"links": sorted([*k, v] for k, v in sent.items())},
+        {"links": sorted(([*k, v, first.get(k), own.get(k)] for k, v in sent.items()),
+                         key=lambda x: x[:3])},
         default=str) if sent else None)
 
 
@@ -1211,14 +1233,32 @@ def run(conn: sqlite3.Connection, cfg: dict, *, work_dir: Path | None = None,
                 "ORDER BY source_row", (server,))}
             cut, made = _unlinked(changed), _made_links(conn, changed)
             now = (info.get("journal") or {}).get("top")
+            read = _knows_own(conn, made, heard, now if isinstance(now, int) else 0)
+            # before the upload: its answer may be lost. A removal whose earlier
+            # upload was answered is a new one: the link was made again since.
+            # So is one journaled here after the first try: this store made the
+            # link again itself in between, and took it back once more.
+            sent, first = _sent_unlinks(conn), _first_sent(conn)
+            own = _first_sent(conn, own=True)
+            last = {}                        # link -> its newest removal in the journal
+            for seq, mid, what in conn.execute(
+                    "SELECT seq, memory_id, what FROM sync_journal WHERE seq <= ? "
+                    "AND what LIKE 'unlink:%' ORDER BY seq", (top,)):
+                for x in _unlinked([(mid, what)]):
+                    last[x] = seq
+            fresh = {x for x in cut if sent.get(x, 0) is not None
+                     or last.get(x, 0) > own.get(x, top)}
+            if fresh:
+                sent.update({x: None for x in fresh})
+                for x in fresh:
+                    first.pop(x, None)
+                    own[x] = last.get(x, top)
+                    if isinstance(now, int):
+                        first[x] = max(now, heard)
+                _keep_sent_unlinks(conn, sent, first, own)
             c = build_delta(conn, ids, delta, origins=came, untag=_untagged(changed),
-                            unlink=cut, linked=made,
-                            read=_knows_own(conn, made, heard,
-                                            now if isinstance(now, int) else 0))
-            sent = _sent_unlinks(conn)
-            if cut - set(sent):                 # before the upload: its answer may be lost
-                sent.update({x: None for x in cut if x not in sent})
-                _keep_sent_unlinks(conn, sent)
+                            unlink=cut, linked=made, read=read,
+                            unlink_read={x: first[x] for x in cut if x in first})
             after = _upload(cli, delta, progress).get("journal")
             with conn:
                 conn.execute("DELETE FROM sync_journal WHERE seq <= ?" + held, (top,))

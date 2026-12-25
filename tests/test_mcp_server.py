@@ -413,3 +413,23 @@ class TestStdioRoundTrip(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTaskSlipIsNotAFailure(unittest.TestCase):
+    def test_a_wrong_step_is_answered_and_not_logged(self):
+        import tempfile
+        from fornixdb import errlog
+        from fornixdb.adapters.mcp_server import FornixMCP
+        d = tempfile.mkdtemp()
+        m = FornixMCP(db_path=os.path.join(d, "s.db"), shared=False)
+
+        def call(name, args):
+            return m.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                             "params": {"name": name, "arguments": args}})["result"]
+        call("update_task", {"task": "rel", "action": "add", "steps": ["a", "b"]})
+        r = call("update_task", {"task": "rel", "action": "close", "step": 2})
+        self.assertTrue(r["isError"])
+        self.assertIn("whole task", r["content"][0]["text"])
+        self.assertIn("a", call("list_tasks", {"task": "rel"})["content"][0]["text"])
+        self.assertEqual(errlog.recent(errlog.path_for(m._db_path)), [])
+        m.store.close()

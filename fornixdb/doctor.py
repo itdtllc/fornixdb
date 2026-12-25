@@ -212,7 +212,7 @@ def host_hook_status(paths=DEFAULT_HOST_SETTINGS) -> list[dict]:
         fp = Path(p).expanduser()
         if fp.is_file():
             try:
-                blobs.append((str(fp), fp.read_text()))
+                blobs.append((str(fp), fp.read_text(encoding="utf-8", errors="replace")))
             except OSError:
                 pass
     rows = []

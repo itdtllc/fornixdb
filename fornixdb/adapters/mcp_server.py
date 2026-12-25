@@ -1586,6 +1586,10 @@ class FornixMCP:
                               "isError": True})
             except Exception as e:          # never crash the session over one call
                 self._drop_open_write()
+                from ..tasks import TaskError
+                if isinstance(e, TaskError):    # the caller's slip, not a failure here
+                    return reply({"content": [{"type": "text", "text": f"error: {e}"}],
+                                  "isError": True})
                 from .. import errlog       # ...and never lose the failure either
                 errlog.record(self._db_path, f"mcp {name}", e)
                 return reply({"content": [{"type": "text", "text": f"error: {e}"}],

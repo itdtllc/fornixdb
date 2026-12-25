@@ -33,6 +33,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
 import time
 import uuid
 
@@ -416,6 +417,19 @@ def server_change(conn, c: dict, *, by: str, computer: str | None, op_id: str,
                       "the server needs a newer FornixDB", 400)
     if op == "state":                       # a report, not a change: never stored as one
         return report(conn, c, computer=computer, by=by)
+    # One change at a time: the same one sent twice at the same moment (two
+    # processes on one computer both emptying its outbox) is applied once, and
+    # the second sender gets the first one's answer.
+    with _ONE_CHANGE:
+        return _server_change(conn, c, op, by=by, computer=computer, op_id=op_id,
+                              age=age, login=login)
+
+
+_ONE_CHANGE = threading.Lock()
+
+
+def _server_change(conn, c: dict, op: str, *, by: str, computer: str | None, op_id: str,
+                   age: float, login: str | None) -> dict:
     done = conn.execute("SELECT answer FROM reg_op WHERE op_id = ?", (op_id,)).fetchone()
     if done:
         return json.loads(done[0])

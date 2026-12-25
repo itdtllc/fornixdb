@@ -460,3 +460,11 @@ class TestIntroducedOnly(tis.ConnectorCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCloseWithAStep(unittest.TestCase):
+    def test_close_with_a_step_is_refused_for_every_caller(self):
+        from fornixdb import tasks
+        with self.assertRaises(tasks.TaskError):
+            tasks.clean_change({"op": "close", "task": "rel", "step": 2})
+        self.assertEqual(tasks.clean_change({"op": "close", "task": "rel"})["op"], "close")

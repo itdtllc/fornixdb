@@ -1405,6 +1405,81 @@ class TestUnlinkAcross(SyncCase):
         self.round("laptop", "desktop", "laptop")
         self.assertEqual(self.everywhere(self.a, self.b), [[self.LINK]] * 3)
 
+    def lost_answer(self):
+        real = sy._upload
+
+        def lost(*a, **k):
+            real(*a, **k)
+            raise sy.SyncError("connection dropped")
+        with mock.patch.object(sy, "_upload", lost), self.assertRaises(sy.SyncError):
+            self.sync("laptop")
+
+    def test_a_removal_sent_again_leaves_a_link_made_again_elsewhere(self):
+        """The server took the removal in, the answer was lost; another computer
+        heard of it and made the link again on purpose. The same old removal,
+        sent a second time, is not about that new link."""
+        for only_sends in (False, True):
+            with self.subTest(only_sends=only_sends):
+                if only_sends:
+                    self.push_only("laptop")
+                self.a.link(self.x, self.y)
+                self.round("laptop", "desktop")
+                self.a.unlink(self.x, self.y)
+                self.lost_answer()
+                self.assertEqual(self.everywhere(), [[]])
+                self.sync("desktop")
+                self.b.link(self.id(self.b, "the shed plan"), self.id(self.b, "a recipe"))
+                self.sync("desktop")
+                self.sync("laptop")                 # the removal goes out again
+                self.assertEqual(self.everywhere(self.b), [[self.LINK]] * 2)
+                self.b.unlink(self.id(self.b, "the shed plan"), self.id(self.b, "a recipe"))
+                self.round("desktop", "laptop", "desktop")
+
+    def test_a_removal_of_a_link_whose_own_upload_went_unanswered_still_counts(self):
+        """This computer made the link, the answer to that upload was lost, and
+        it took the link back before its next sync: the server's entry for the
+        link is its own, not news it has yet to hear."""
+        self.round("laptop", "desktop")
+        self.a.link(self.x, self.y)
+        self.lost_answer()
+        self.assertEqual(self.everywhere(), [[self.LINK]])
+        self.a.unlink(self.x, self.y)
+        self.round("laptop", "desktop", "laptop")
+        self.assertEqual(self.everywhere(self.a, self.b), [[]] * 3)
+
+    def test_removed_again_after_own_remake_between_two_lost_answers(self):
+        """Removed, answer lost; made again here, answer lost; removed again.
+        The server's entry for the link is this computer's own second make."""
+        self.a.link(self.x, self.y)
+        self.round("laptop", "desktop")
+        self.a.unlink(self.x, self.y)
+        self.lost_answer()
+        self.a.link(self.x, self.y)
+        self.lost_answer()
+        self.assertEqual(self.everywhere(), [[self.LINK]])
+        self.a.unlink(self.x, self.y)
+        self.round("laptop", "desktop", "laptop")
+        self.assertEqual(self.everywhere(self.a, self.b), [[]] * 3)
+
+    def test_removed_made_and_removed_again_between_failed_fetches(self):
+        """A second removal of the same link is a new one, counted from its own
+        first upload."""
+        self.a.link(self.x, self.y)
+        self.round("laptop", "desktop")
+
+        def fetch_fails():
+            with mock.patch.object(self.hub, "sync_page", None), \
+                    self.assertRaises(sy.SyncError):
+                self.sync("laptop")
+        self.a.unlink(self.x, self.y)
+        fetch_fails()
+        self.a.link(self.x, self.y)
+        fetch_fails()
+        self.assertEqual(self.everywhere(), [[self.LINK]])
+        self.a.unlink(self.x, self.y)
+        self.round("laptop", "desktop", "laptop")
+        self.assertEqual(self.everywhere(self.a, self.b), [[]] * 3)
+
     def test_a_second_failed_fetch_does_not_cover_a_removal_never_heard_of(self):
         """Each removal sent counts up to its own upload, not to a later one."""
         back = (self.y, self.x)

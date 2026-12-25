@@ -9,6 +9,25 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.30.1] - 2026-12-25
+
+*Repairs from two reviews.* Five faults in sync, the registry, tasks and `doctor` are fixed.
+Nothing new to learn. Update the server before the computers that sync with it.
+
+### Fixed
+- **Sync:** a link removal that is sent a second time, because the answer to its first upload was
+  lost, no longer deletes the same link when another computer made it again on purpose in
+  between. Each removal now says how far the server's journal went when it was first sent; the
+  server needs this version too.
+- **Registry:** a change sent to the server twice at the same moment (two programs on one
+  computer both sending what waited) is now applied once. Before, an outcome could be recorded
+  twice.
+- **Tasks:** closing a task through the MCP tool with a step named is refused, as the command
+  already did; before, it closed the whole task. A slip in a task call is no longer listed by
+  `doctor` as a failure.
+- **doctor:** no longer stops when a settings file holds characters the system's own encoding
+  can't read (seen on Windows).
+
 ## [1.30.0] - 2026-12-24
 
 *Reminders only from apps you introduced.* With "introduced senders only" on, the hosted server

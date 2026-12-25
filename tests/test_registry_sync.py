@@ -156,6 +156,32 @@ class TestOutbox(RegCase):
         rs.server_change(conn, c, by="s", computer="laptop", op_id=op)
         self.assertEqual(len(cap.records(conn, "tx")), 1)
 
+    def test_sent_twice_at_the_same_moment_is_applied_once(self):
+        """Two processes on one computer both empty its outbox."""
+        import sqlite3
+        import threading
+        self.add(self.lap, "tx")
+        path = self.server_conn().execute("PRAGMA database_list").fetchone()[2]
+        c = {"op": "record", "name": "tx", "outcome": "done", "request": "one thing"}
+        for _ in range(8):
+            op, gate, failed = uuid.uuid4().hex, threading.Barrier(2), []
+
+            def send():
+                conn = sqlite3.connect(path, timeout=10)
+                conn.row_factory = sqlite3.Row
+                try:
+                    gate.wait(5)
+                    rs.server_change(conn, c, by="s", computer="laptop", op_id=op)
+                except Exception as e:      # shown below, not lost in the thread
+                    failed.append(e)
+                finally:
+                    conn.close()
+            ts = [threading.Thread(target=send) for _ in range(2)]
+            [t.start() for t in ts]
+            [t.join(20) for t in ts]
+            self.assertEqual(failed, [])
+        self.assertEqual(len(cap.records(self.server_conn(), "tx")), 8)
+
     def test_an_old_change_never_beats_a_newer_one(self):
         self.add(self.lap, "tx")
         conn = self.server_conn()

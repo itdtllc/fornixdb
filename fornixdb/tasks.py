@@ -173,6 +173,8 @@ def clean_change(d: dict) -> dict:
     step = d.get("step")
     if step not in (None, ""):
         out["step"] = step if type(step) is int else _line(step, STEP_MAX)
+    if op == "close" and "step" in out:
+        raise TaskError("close ends the whole task; for one step use done with that step")
     if op in ("done", "reopen") and "step" not in out:
         if op == "done":
             raise TaskError("say which step is done, by number or by its text "
