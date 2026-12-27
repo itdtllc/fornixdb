@@ -5,6 +5,7 @@ and a command must never materialize a store merely by falling back to the
 default path — only `init` (or --create) creates the default store, so a
 read-only command can't litter ~/.fornixdb."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import contextlib
 import io
 import os

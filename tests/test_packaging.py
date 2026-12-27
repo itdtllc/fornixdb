@@ -1,6 +1,7 @@
 """What the installed package must carry. Against a wheel install (the Windows
 gate) this checks the wheel itself; against a checkout, the source tree."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import unittest
 from pathlib import Path
 

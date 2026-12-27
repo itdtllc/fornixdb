@@ -7,6 +7,7 @@ nothing to do with the question. Measured on a lived-in store against queries it
 has no answer to, the chance of accidentally agreeing about two things was 0% up
 to 800 characters and 0.47% past 1600.
 """
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import unittest
 
 from fornixdb.core import (AGREEMENT_WINDOW_CHARS, RECALL_ANSWER_MIN_TERMS,

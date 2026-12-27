@@ -20,7 +20,7 @@ import os
 import re
 from pathlib import Path
 
-from .core import MemoryStore
+from .core import MemoryStore, without_request
 from .db import DEFAULT_SHARED_PATH, SHARED_ENV, shared_db_path  # noqa: F401
                                         # (canonical in db.py; re-exported)
 
@@ -102,8 +102,10 @@ def multi_brief(stores, **kw) -> dict:
         out["salient"] += _tag(b["salient"], alias)
         out["useful"] += _tag(b.get("useful", []), alias)
         out["threads"] += _tag(b.get("threads", []), alias)
-    # the session's own project first (see MemoryStore.brief), then by time
+    # the session's own project first, sessions without a request last (see
+    # MemoryStore.brief), then by time
     out["recent"].sort(key=lambda r: (bool(r.get("in_active_project")),
+                                      not without_request(r),
                                       r["event_time"]), reverse=True)
     out["salient"].sort(key=lambda r: r["salience"], reverse=True)
     out["threads"].sort(key=lambda r: r["event_time"], reverse=True)

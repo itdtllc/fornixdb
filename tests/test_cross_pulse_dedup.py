@@ -2,6 +2,7 @@
 per-turn hook or an L4 tick) is not pushed again that session. L3 and L4 share
 one per-session injected set; reversible via `config cross_pulse_dedup off`."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import os
 import tempfile
 import unittest

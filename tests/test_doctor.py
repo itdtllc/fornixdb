@@ -2,6 +2,7 @@
 store is set up, with suggested defaults (notably a disk cap, which is the one
 recommended setting NOT applied out of the box)."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import json
 import os
 import tempfile
@@ -111,10 +112,18 @@ class TestDiagnose(_FileStoreCase):
                             for r in rows))
 
     def test_missing_hooks_warn_when_no_settings_file(self):
-        rows = doctor.diagnose(self.s, host_paths=())
+        with tempfile.TemporaryDirectory() as d:       # Claude Code's folder, no settings yet
+            rows = doctor.diagnose(self.s, host_paths=[str(Path(d) / "settings.json")])
         warns = [r["msg"] for r in rows if r["level"] == "warn"]
         self.assertTrue(any("SessionEnd" in m for m in warns))
         self.assertTrue(any("UserPromptSubmit" in m for m in warns))
+
+    def test_no_warning_about_claude_code_where_it_is_not_installed(self):
+        with tempfile.TemporaryDirectory() as d:
+            rows = doctor.diagnose(
+                self.s, host_paths=[str(Path(d) / "none" / "settings.json")])
+        self.assertFalse([r for r in rows if r["level"] == "warn" and "hook" in r["msg"]])
+        self.assertTrue([r for r in rows if "INTEGRATION.md" in r["msg"]])
 
     def test_hooks_detected_when_module_in_settings(self):
         with tempfile.TemporaryDirectory() as d:

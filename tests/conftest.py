@@ -9,8 +9,20 @@ default to ~/.fornixdb. The suite points every one of them at a throwaway
 folder, so a test run never writes to, registers in, or prunes against the
 real ones — on a dev box or on a server that also runs its own FornixDB."""
 
+import atexit
 import os
+import shutil
 import tempfile
+
+# One temp folder per run, removed at its end: several tests make folders they
+# never remove, about 190 a run (2026-12-25). A process a test starts uses the
+# folder of the run that started it, and leaves the removing to that run.
+_tmp = os.environ.get("FORNIXDB_TESTS_TMP")
+if not (_tmp and os.path.isdir(_tmp)):
+    _tmp = tempfile.mkdtemp(prefix="fornixdb-tests-")
+    os.environ["FORNIXDB_TESTS_TMP"] = _tmp
+    atexit.register(shutil.rmtree, _tmp, ignore_errors=True)
+tempfile.tempdir = _tmp
 
 for _k in ("FORNIXDB_URL", "FORNIXDB_TOKEN", "FORNIXDB_TOKEN_FILE", "FORNIXDB_REMOTE",
            "FORNIXDB_DB"):
@@ -35,4 +47,5 @@ os.environ["CLAUDE_CONFIG_DIR"] = os.path.join(_home, "claude-config")
 
 # The suite is often run by a session. What a command does on the owner's
 # terminal must not depend on that: tests that need a session id set their own.
-os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
+for _k in ("CLAUDE_CODE_SESSION_ID", "FORNIXDB_SESSION_ID", "FORNIXDB_SESSION_NAME"):
+    os.environ.pop(_k, None)

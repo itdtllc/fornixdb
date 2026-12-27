@@ -2,6 +2,7 @@
 become sparse `see` memories with event-time spans; frames that never commit
 never touch disk. Pure — fake frames, fake embedder, explicit timestamps."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import tempfile
 import unittest
 from datetime import datetime

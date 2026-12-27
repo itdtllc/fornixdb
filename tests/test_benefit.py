@@ -2,6 +2,7 @@
 flat MEMORY.md has already lost? The harness must classify honestly — overlap
 with the seed files is NOT benefit."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import json
 import tempfile
 import unittest

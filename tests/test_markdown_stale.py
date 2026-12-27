@@ -5,6 +5,7 @@ language, cosine, distinct-pair accept, missing file row), the dream/propose
 wiring (native_dir + config gate), and the persisted-flags → brief-line loop
 with its cheap revalidation.
 """
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import json
 import os
 import contextlib

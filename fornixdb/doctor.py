@@ -353,7 +353,15 @@ def diagnose(store, *, host_paths=DEFAULT_HOST_SETTINGS) -> list[dict]:
                            "— open the store once to migrate"})
 
     hs = host_hook_status(host_paths)
-    for row in hs["hooks"]:
+    # without a Claude Code folder the agent here is another host's: its own way
+    # to capture and recall cannot be seen from here, so nothing is wrong
+    other_host = not any(Path(p).expanduser().parent.is_dir() for p in host_paths)
+    if other_host:
+        out.append({"level": "info",
+                    "msg": "no Claude Code on this computer, so its hooks are not checked. An agent "
+                           "of another host saves and recalls through MCP or the commands: "
+                           "INTEGRATION.md says what to run at the start and end of a session"})
+    for row in [] if other_host else hs["hooks"]:
         if row["wired"]:
             out.append({"level": "ok",
                         "msg": f"{row['hook']} hook wired ({row['where'][0]})"})

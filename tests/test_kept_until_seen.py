@@ -1,6 +1,7 @@
 """What a person has not seen yet stays: a due reminder, a task change the
 server would not take, a member that changed between the screen and the yes."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import io
 import json
 import os

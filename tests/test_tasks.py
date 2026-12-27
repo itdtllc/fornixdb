@@ -1,6 +1,7 @@
 """Shared tasks: one copy, whoever asks. Two computers and a connected assistant
 against a real server over HTTP, plus a store that syncs with nothing."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import contextlib
 import io
 import os

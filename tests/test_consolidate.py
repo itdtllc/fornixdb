@@ -1,3 +1,4 @@
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import os
 import tempfile
 import unittest
@@ -98,6 +99,17 @@ class TestPropose(unittest.TestCase):
         self.assertIsNone(_gist_problem("the cache size is 512mb",
                                         "the cache size is 512mb by default"))
 
+    def test_readable_numbers_are_not_noise(self):
+        for g in ("2026-07-20: prefill 3.3x (1936 tok/s), 42.6 tok/s, 100% vs 90%",
+                  "v1.24.1 -> v1.25.0 on 12/21 at 11:29, 0 waiting",
+                  "cache 512MB + 2GB = 2.5GB, 8-10 ms, L5 only"):
+            self.assertIsNone(_gist_problem(g, None), g)
+        # hashes, coordinates in codes, and bare numbers still are
+        for g in ("commit d61c069 5df803f 4cf3e91",
+                  "covered: hn|x|52,-176; hn|x|19,-155",
+                  "12 34 56"):
+            self.assertIsNotNone(_gist_problem(g, None), g)
+
     def test_poor_gist_proposed_with_reason(self):
         ok = self.s.store("a perfectly healthy gist", "detail")
         bad = self.s.store("x", "detail")
@@ -129,6 +141,29 @@ class TestPropose(unittest.TestCase):
         self.assertEqual(len(work["merges"]), 1)
         self.assertCountEqual(work["merges"][0]["ids"], [a, b])
         self.assertGreaterEqual(work["merges"][0]["cosine"], 0.88)
+
+    def test_the_same_words_about_another_release_are_not_a_merge(self):
+        text = "the server on the desk was upgraded to {} and the check passed"
+        a, b = self._pair(text.format("1.2.0"), text.format("1.3.0"))
+        with mock.patch("fornixdb.consolidate.cosine", return_value=0.95):
+            work = propose(self.s)
+            self.assertEqual(work["merges"], [])
+            self.assertCountEqual(work["contradictions"][0]["ids"], [a, b])
+            self.s.set_gist(b, text.format("1.2.0") + " again")
+            embed_memory(self.s, self.emb, b)
+            self.assertEqual(len(propose(self.s)["merges"]), 1)
+
+    def test_dated_reports_come_after_facts_in_the_contradictions(self):
+        self._pair("2026-08-01: the desk was checked", "2026-08-02: the lamp was checked")
+        facts = self._pair("the desk has one launcher icon", "the desk has two launcher icons")
+        def cos(a, b):
+            return 0.8
+        with mock.patch("fornixdb.consolidate.cosine", side_effect=cos):
+            work = propose(self.s)["contradictions"]
+        self.assertEqual(len(work), 6)                     # nothing is dropped
+        self.assertCountEqual(work[-1]["gists"], ["2026-08-01: the desk was checked",
+                                                  "2026-08-02: the lamp was checked"])
+        self.assertIn(set(facts), [set(w["ids"]) for w in work[:-1]])
 
     def test_different_kinds_never_merge(self):
         self._pair("the deploy script reads config from env",
@@ -247,12 +282,12 @@ class TestPropose(unittest.TestCase):
         import io
         from fornixdb.cli import LONG_LIST_SHOWN, main
         for i in range(LONG_LIST_SHOWN + 3):
-            self.s.store("1234 5678 9012 " + str(i), kind="semantic")
+            self.s.store("5df803f d61c069 4cf3e91 " + str(i), kind="semantic")
         for cmd in (["dream"], ["consolidate", "propose"]):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 main(["--db", str(Path(self.tmp.name) / "t.db"), *cmd])
-            self.assertEqual(out.getvalue().count("tokens are non-alpha"), LONG_LIST_SHOWN)
+            self.assertEqual(out.getvalue().count("tokens are codes, not words"), LONG_LIST_SHOWN)
             self.assertIn("and 3 more (--json lists them all)", out.getvalue())
 
     def test_dream_counts_match_worklist_and_narrates(self):
@@ -407,6 +442,80 @@ class TestResolutionHeal(unittest.TestCase):
         embed_memory(self.s, self.emb, close)
         return task, close
 
+    def test_a_note_that_says_it_replaces_another_is_proposed(self):
+        def said():
+            return [(r["ids"], r.get("said")) for r in propose(self.s)["resolutions"]
+                    if r.get("said")]
+        old = self.s.store("the garden pump controller needs a google key")
+        new = self.s.store(f"the garden pump controller needs no key. CORRECTS #{old}.")
+        self.assertEqual(said(), [([old, new], f"CORRECTS #{old}")])
+        # another store's number: the note here with that number is about something else
+        other = self.s.store("violin strings were ordered")
+        self.s.store(f"the kitchen lamp has a new switch, supersedes #{other}")
+        self.assertEqual([p for p, _ in said()], [[old, new]])
+        # a plain mention proposes nothing, and a settled pair is not proposed again
+        self.s.store(f"garden pump controller: see also #{new}, key google")
+        self.assertEqual(len(said()), 1)
+        self.s.supersede(old, new)
+        self.assertEqual(said(), [])
+
+    def test_storing_a_said_replacement_tells_the_writer(self):
+        import contextlib
+        import io
+        from fornixdb.adapters.mcp_server import FornixMCP
+        from fornixdb.cli import main
+        db = str(Path(self.tmp.name) / "t.db")
+
+        def put(gist, *more):
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                self.assertEqual(main(["--db", db, "--no-shared", "store", "--gist", gist, *more]), 0)
+            return self.s.conn.execute("SELECT max(id) FROM memory").fetchone()[0], err.getvalue()
+        old, err = put("the garden pump controller needs a google key")
+        self.assertNotIn("still counts as current", err)
+        new, err = put(f"the garden pump controller needs no key. CORRECTS #{old}.")
+        self.assertIn(f'it says "CORRECTS #{old}", but #{old} still counts as current', err)
+        self.assertIn(f"`supersede {old} {new}`", err)
+        self.assertIn(f"`link {new} {old} --relation refines`", err)
+        # only a part changed: that answer settles the pair for consolidation too
+        self.assertTrue(propose(self.s)["resolutions"])
+        self.s.link(new, old, "refines")
+        self.assertEqual(propose(self.s)["resolutions"], [])
+        # a new edition under the same name has replaced it already
+        first, _ = put("the garden pump controller runs at noon", "--name", "pump")
+        _, err = put(f"the garden pump controller runs at dawn, replaces #{first}",
+                     "--name", "pump")
+        self.assertNotIn("still counts as current", err)
+        here = FornixMCP(db, shared=False)
+        try:
+            said = here.remember("note", f"the garden pump controller needs a fuse, corrects #{new}")
+            self.assertIn(f"#{new} still counts as current", said)
+            self.assertIn("with relation `refines`", said)
+            last = self.s.conn.execute("SELECT max(id) FROM memory").fetchone()[0]
+            here.link(str(last), str(new), "refines")
+            self.assertIn("refines", [ln["relation"] for ln in self.s.show(last)["links"]])
+        finally:
+            here.store.close()
+
+    def test_a_said_replacement_is_shown_in_every_listing(self):
+        import contextlib
+        import io
+        from fornixdb.adapters.mcp_server import FornixMCP
+        from fornixdb.cli import main
+        old = self.s.store("the garden pump controller needs a google key")
+        self.s.store(f"the garden pump controller needs no key. CORRECTS #{old}.")
+        db = str(Path(self.tmp.name) / "t.db")
+        for cmd in (["dream"], ["consolidate", "propose"]):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                main(["--db", db, *cmd])
+            self.assertIn(f'it says "CORRECTS #{old}"', out.getvalue())
+        here = FornixMCP(db, shared=False)
+        try:
+            self.assertIn(f'it says "CORRECTS #{old}"', here.dream())
+        finally:
+            here.store.close()
+
     def test_resolution_proposed_with_old_to_new_direction(self):
         task, close = self._task_then_close()        # cross-kind sem -> epi (the #165/#166 shape)
         res = propose(self.s)["resolutions"]
@@ -481,7 +590,7 @@ class TestResolutionHeal(unittest.TestCase):
         task, close = self._task_then_close()
         rep = dream(self.s)
         self.assertEqual(rep["counts"]["resolutions"], 1)
-        self.assertIn("complete", rep["narrative"].lower())
+        self.assertIn("settles", rep["narrative"].lower())
         # on wake, the remaining-heal nudge names the supersede with direction
         woke = dream(self.s, done=True)
         self.assertIn(f"old=#{task} new=#{close}", woke["narrative"])
@@ -837,6 +946,27 @@ class TestDistinctOk(unittest.TestCase):
         work = propose(self.s)
         self.assertEqual(work["merges"], [])
         self.assertEqual(work["contradictions"], [])
+
+    def test_a_partial_correction_is_settled_in_every_list(self):
+        """Merging it would retire a note of which a part is still true."""
+        a, b = self._pair("the deploy script reads config from env",
+                          "the deploy script reads config from env always")
+        self.assertEqual(len(propose(self.s)["merges"]), 1)
+        self.s.link(b, a, "refines")
+        work = propose(self.s)
+        self.assertEqual((work["merges"], work["contradictions"]), ([], []))
+        c, d = self._pair("alpha beta gamma delta one", "alpha beta gamma delta two")
+        self.assertIn([c, d], [w["ids"] for w in propose(self.s)["contradictions"]])
+        self.s.link(d, c, "refines")
+        self.assertNotIn([c, d], [w["ids"] for w in propose(self.s)["contradictions"]])
+        task = self.s.store(self.TASK, kind="semantic")
+        _age(self.s, task, 4)
+        close = self.s.store(self.CLOSE, kind="episodic")
+        embed_memory(self.s, self.emb, task)
+        embed_memory(self.s, self.emb, close)
+        self.assertEqual(len(propose(self.s)["resolutions"]), 1)
+        self.s.link(close, task, "refines")
+        self.assertEqual(propose(self.s)["resolutions"], [])
 
     def test_distinct_accept_works_from_either_direction(self):
         a, b = self._pair("the deploy script reads config from env",

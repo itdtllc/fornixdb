@@ -5,6 +5,7 @@ session whether used or not) or PULLED (the agent runs a reader verb itself,
 paid for only when asked for). Only pushes were measured, so the honesty layer
 credited the expensive, less-referenced channel with the whole question.
 """
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import json
 import tempfile
 import unittest

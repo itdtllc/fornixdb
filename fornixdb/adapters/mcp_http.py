@@ -1039,7 +1039,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             msg = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             msg = None
         from .mcp_server import modern_version
         if isinstance(msg, dict) and modern_version(msg) is not None:
@@ -1082,7 +1082,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             try:
                 msg = json.loads(raw)
-            except ValueError:
+            except (ValueError, RecursionError):
                 msg = None
             if not isinstance(msg, dict):
                 self._rec["refused"] = "parse error" if msg is None else "invalid request"
@@ -1200,6 +1200,10 @@ class Handler(BaseHTTPRequestHandler):
                     "isError": True}}
             args = params.get("arguments")
             args = dict(args) if isinstance(args, dict) else {}
+            from ._mcp_args import too_deep
+            if too_deep(args):
+                return {"jsonrpc": "2.0", "id": mid, "error":
+                        {"code": -32602, "message": "arguments are nested too deep"}}
 
             def say(text, err=True):
                 return {"jsonrpc": "2.0", "id": mid, "result": {
@@ -1326,7 +1330,7 @@ class Handler(BaseHTTPRequestHandler):
             what = CLI_REPLACES.get(verb)
             if verb == "task" and need == "memory.write":
                 what = CHANGES["update_task"]
-            elif verb == "store" and self._title_in_use(p, args.name):
+            elif verb == "store" and (args.supersedes or self._title_in_use(p, args.name)):
                 what = "replacing a memory"
             elif verb == "link" and args.relation == "supersedes":
                 what = "marking a memory as replaced"
@@ -1898,11 +1902,12 @@ def _shared_count() -> int:
     """How many live memories this computer's shared file holds; it is only
     looked at, never created."""
     import sqlite3
-    from ..db import shared_db_path
+    from ..db import refuse_emptied, shared_db_path
     try:
         path = shared_db_path()
         if not path.exists():
             return 0
+        refuse_emptied(path)
         c = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
         try:
             return c.execute("SELECT count(*) FROM memory WHERE superseded_time IS NULL"

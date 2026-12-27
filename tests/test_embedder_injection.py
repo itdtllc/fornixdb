@@ -8,6 +8,7 @@ path picks them up, and never raise on a bad spec. See INTEGRATION.md,
 "Warm embedding on dedicated hardware."
 """
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import os
 import unittest
 

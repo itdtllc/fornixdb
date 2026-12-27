@@ -1,4 +1,5 @@
 """Writes that fail, titles that look like ids, undo, scripts and times."""
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import os
 import sqlite3
 import tempfile

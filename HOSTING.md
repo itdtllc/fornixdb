@@ -27,7 +27,7 @@ it yourself, on a machine you control. There is no FornixDB cloud.
 ## 1. Install on the server machine
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.31.0"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.32.0"
 ```
 
 Use the same Python version you use elsewhere. The core needs nothing beyond
@@ -192,6 +192,13 @@ fornixdb sync
   server. Switching to push-only keeps what was already copied. `fornixdb
   configure` offers the same choice. A store that was syncing before 1.13.0
   stays two-way until you change it.
+- **If you put a machine's store back from a backup**
+  (`fornixdb backup --put-back FILE`), what it sent since that
+  backup is still on the server: `fornixdb recall --hosted` finds it. To have it
+  in the machine's own store again, run `fornixdb sync set --two-way`, `fornixdb
+  sync`, and then `fornixdb sync set --push-only`. This copies the other
+  machines' memories too. If the server goes back to a backup instead, each
+  machine sends what is missing with its next sync; there is nothing to do.
 - **After that** the Claude Code hooks sync in the background at session end,
   and at most every ten minutes while you work. They never wait on the
   network.

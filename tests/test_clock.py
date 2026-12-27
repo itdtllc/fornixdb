@@ -1,5 +1,6 @@
 """One clock setting for a server that stands in another zone than its owner."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import os
 import tempfile
 import unittest

@@ -1,6 +1,7 @@
 """Token-budget-aware output: recall costs the consuming AI context, so the
 consumer can cap it (--max-chars / MCP max_chars)."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import contextlib
 import io
 import tempfile

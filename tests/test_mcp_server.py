@@ -1,5 +1,6 @@
 """MCP adapter: protocol handling + a real stdio round-trip."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import base64
 import json
 import os

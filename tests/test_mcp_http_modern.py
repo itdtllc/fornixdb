@@ -1,5 +1,6 @@
 """The hosted server speaks MCP revision 2026-07-28 (no handshake, no
 session; version in a header and in the body) beside the older way."""
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import base64
 import json
 import time
@@ -62,6 +63,16 @@ class TestModern(ServerCase):
             "query": "made the new way"}}, headers={"Mcp-Session-Id": "not-a-session"})
         self.assertEqual(st, 200)           # a session id sent anyway is ignored
         self.assertIn("made the new way", r["result"]["content"][0]["text"])
+
+    def test_recent_writes_says_it_cannot_tell_conversations_apart(self):
+        def text(name, **a):
+            return self.post("tools/call", {"name": name, "arguments": a}
+                             )[2]["result"]["content"][0]["text"]
+        self.assertNotIn("this session", text("recent_writes"))
+        text("remember", title="a", content="first talk")
+        out = text("recent_writes")
+        self.assertIn("first talk", out)
+        self.assertIn("in any of its conversations", out)
 
     def test_a_version_not_spoken_is_answered_with_those_that_are(self):
         st, _, r = self.post("tools/list", m=meta("2031-01-01"),

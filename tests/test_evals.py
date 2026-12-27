@@ -1,5 +1,6 @@
 """The eval harness itself must be trustworthy before its numbers are."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import json
 import tempfile
 import unittest

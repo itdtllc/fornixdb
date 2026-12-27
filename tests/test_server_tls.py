@@ -2,6 +2,7 @@
 with a private certificate, clients that trust it only through --ca-file, and
 a stalled handshake that must not hold up anyone else."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import os
 import shutil
 import socket
@@ -57,7 +58,8 @@ class TestBuiltInTLS(unittest.TestCase):
         self.base = f"https://127.0.0.1:{port}"
         self.auth.set("public_url", self.base)
         self.hub.allowed_origins = {self.base}
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(target=self.srv.serve_forever, args=(0.02,),
+                         daemon=True).start()
         _, self.tok = self.auth.create_static("laptop", ADMIN)
 
     def tearDown(self):
@@ -133,7 +135,8 @@ class TestConnectionCap(unittest.TestCase):
         self.hub = Hub(self.db, self.auth, shared=False)
         self.srv = make_server(self.hub, "127.0.0.1", 0)
         self.port = self.srv.server_address[1]
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(target=self.srv.serve_forever, args=(0.02,),
+                         daemon=True).start()
 
     def tearDown(self):
         mcp_http.MAX_CONNECTIONS = self._cap

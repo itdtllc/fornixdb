@@ -9,6 +9,7 @@ Schema notes:
 
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 import sqlite3
@@ -573,7 +574,10 @@ def _register_store(path: Path) -> None:
         return
     try:
         p = str(path.resolve())
-        if p.startswith(str(Path(tempfile.gettempdir()).resolve())):
+        temp = [Path(tempfile.gettempdir())]
+        if os.name == "posix":       # a Mac's own temp folder is another one
+            temp.append(Path("/tmp"))
+        if any(Path(p).is_relative_to(t.resolve()) for t in temp):
             return
         if p in _read_path_list(registry_ignore_path()):
             return  # the owner forgot this one; an incidental open must not
@@ -771,19 +775,128 @@ def _setup(conn: sqlite3.Connection) -> None:
         conn.commit()
 
 
+class StoreUnusable(sqlite3.DatabaseError):
+    """The file named as the store cannot be used as one. The message says why
+    in plain words, and that the file was left as it is."""
+
+
+def both_places(path) -> list[Path]:
+    """`path`, and the real file when it is a link. SQLite keeps the -wal beside
+    the real file on macOS and Linux, and beside the link on Windows."""
+    path = Path(path)
+    return list(dict.fromkeys([path, path.resolve()]))
+
+
+def refuse_emptied(path, *, back: str | None = None) -> None:
+    """A store of 0 bytes with its -wal still beside it: the newest memories can
+    be in that -wal, and SQLite deletes it at ANY opening, read-only too. So it
+    must not be opened at all. (A new store never looks so: its first page is
+    written before it has a -wal.) `back`: how a file that is not a store, such
+    as the server's auth.db, comes back."""
+    for path in both_places(path):
+        wal = path.with_name(path.name + "-wal")
+        try:
+            if not path.stat().st_size and wal.stat().st_size:
+                break
+        except OSError:
+            pass
+    else:
+        return
+    if back:
+        raise StoreUnusable(f"{path} is empty, but {wal.name} beside it can still hold its "
+                            f"newest entries. Both were left as they are. {back}")
+    raise StoreUnusable(
+        f"the store at {path} is empty, but {wal.name} beside it can still hold memories. Both "
+        "were left as they are: copy them to a safe place. If you have a backup, close your AI "
+        f"apps and run: fornixdb --db \"{path}\" backup --put-back FILE (both files are kept)")
+
+
+def _is_damaged(path) -> bool:
+    """Does SQLite's own check fail for the store at `path`? Only reads."""
+    try:
+        refuse_emptied(path)
+    except StoreUnusable:
+        return True
+    try:
+        c = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True)
+    except (sqlite3.Error, ValueError):
+        return False
+    try:
+        return c.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok"
+    except sqlite3.DatabaseError as e:
+        return any(w in str(e).lower() for w in ("malformed", "not a database"))
+    finally:
+        c.close()
+
+
+def store_trouble(exc: BaseException, *paths) -> str | None:
+    """What a SQLite failure means for the owner of the stores at `paths` (those
+    that were open), or None when it is no trouble with a file (a mistake in this
+    program). The one named is the one that failed: advice given for the wrong
+    one could put an old backup in the place of a healthy store."""
+    if isinstance(exc, StoreUnusable):
+        return str(exc)
+    if not isinstance(exc, sqlite3.DatabaseError):
+        return None
+    said = str(exc).lower()                 # error codes: only from Python 3.11
+    path = getattr(exc, "store_path", None)
+    if path is None and ("not a database" in said or "malformed" in said):
+        path = next((p for p in paths if _is_damaged(p)), None)     # met while reading rows
+        if path is None:
+            return ("a store could not be read (" + str(exc) + "), but SQLite's check finds no "
+                    "damage in " + " or ".join(map(str, paths)) + ". Try again.")
+    if path is None:
+        path = " or ".join(map(str, paths))
+    if "not a database" in said:
+        return (f"{path} is not a FornixDB store, or its beginning is damaged. The file was "
+                "left as it is. Check the path ($FORNIXDB_DB or --db).")
+    if "malformed" in said:
+        return (f"the store at {path} is damaged. If you have a backup, close your AI apps "
+                f"and run: fornixdb --db \"{path}\" backup --put-back FILE (the damaged file "
+                "is kept). Don't copy the backup over it by hand.")
+    if "unable to open" in said:
+        return (f"{path} cannot be opened. Is it a folder, or a file this user may not "
+                "read or write? Check the path ($FORNIXDB_DB or --db).")
+    if "readonly" in said:
+        return (f"the store at {path} is read-only for this user. FornixDB must be able to "
+                "write to the file and its folder, also to recall.")
+    if "locked" in said:
+        return (f"the store at {path} is busy: another program has been writing to it for "
+                "long. This step was not saved; try again.")
+    if "disk is full" in said:
+        return f"the disk that holds {path} is full. This step was not saved."
+    return None
+
+
+def _refuse_other_database(conn: sqlite3.Connection, path) -> None:
+    """A wrong path can name another program's database: no table of ours
+    belongs in there. (Only `meta`: our own, its creation was cut short.)"""
+    names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' "
+                                        "AND name NOT LIKE 'sqlite~_%' ESCAPE '~'")}
+    if names - {"meta"} and not names & {"memory", "memory_link", "prospective"}:
+        raise StoreUnusable(f"{path} is another program's database, not a FornixDB store. It "
+                            "was left as it is. Check the path ($FORNIXDB_DB or --db).")
+
+
 class _Connection(sqlite3.Connection):
     """A connection a failed write cannot poison. Python opens a transaction
     before an INSERT/UPDATE/DELETE; when that very statement fails (store
     locked too long, a broken constraint) the transaction stayed open, the next
     write_txn joined it and never committed, and a memory reported as stored
     was lost. So a statement that opened the transaction and failed takes it
-    back; a transaction somebody else opened is left to its owner."""
+    back; a transaction somebody else opened is left to its owner.
+
+    An error also carries the path of its store (`store_path`): with a shared
+    store open beside the own one, the message must name the right file."""
+
+    store_path = None
 
     def _guarded(self, run, *args):
         was_open = self.in_transaction
         try:
             return run(*args)
-        except sqlite3.Error:
+        except sqlite3.Error as e:
+            e.store_path = self.store_path
             if not was_open and self.in_transaction:
                 self.rollback()
             raise
@@ -793,6 +906,38 @@ class _Connection(sqlite3.Connection):
 
     def executemany(self, *args):
         return self._guarded(super().executemany, *args)
+
+    def commit(self):
+        try:
+            super().commit()
+        except sqlite3.Error as e:          # what was open stays open, as always
+            e.store_path = self.store_path
+            raise
+
+
+@contextlib.contextmanager
+def without_disk_wait(conn: sqlite3.Connection, *, new_store: bool = False):
+    """Commits in here don't wait until the disk has them (about 20 ms each on an
+    ordinary Windows PC). In WAL mode a power cut can then lose the last of them,
+    never damage the store, and the next ordinary commit makes them safe too. Only
+    for what may be lost: a new store's empty tables, a "last seen" note. Where WAL
+    is not in use they wait as always, but for a new store (nothing to damage).
+    The body ends its own transaction; one left open is taken back, and it raises."""
+    if conn.in_transaction or not (         # SQLite refuses the change inside one
+            new_store or conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"):
+        yield
+        return
+    conn.execute("PRAGMA synchronous = NORMAL")
+    left_open = False
+    try:
+        yield
+        left_open = conn.in_transaction
+    finally:
+        if conn.in_transaction:             # or the setting could not be put back
+            conn.rollback()
+        conn.execute("PRAGMA synchronous = FULL")
+    if left_open:
+        raise sqlite3.ProgrammingError("without_disk_wait: its transaction was left open")
 
 
 def connect(db_path: str | os.PathLike | None = None, *,
@@ -808,21 +953,35 @@ def connect(db_path: str | os.PathLike | None = None, *,
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         _restrict_to_owner_path(path.parent, is_dir=True)  # Windows ACL too
     creating = path.name != ":memory:" and not path.exists()
+    conn = None
+    refuse_emptied(path)
+    try:
+        conn = sqlite3.connect(path, check_same_thread=check_same_thread,
+                               factory=_Connection)
+        conn.store_path = str(path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        # Wait for a lock instead of erroring instantly. WAL lets readers and a
+        # writer coexist, but writers still serialize — and a BEGIN IMMEDIATE
+        # (write_txn, migration) queues here rather than failing. Per-connection,
+        # so set on every open; configurable per store via `config busy_timeout_ms`
+        # (read after setup — the meta table may not exist yet on a fresh store).
+        conn.execute(f"PRAGMA busy_timeout = {DEFAULT_BUSY_TIMEOUT_MS}")
+        if not creating:
+            _refuse_other_database(conn, path)
+        with without_disk_wait(conn, new_store=True) if creating else contextlib.nullcontext():
+            _setup(conn)
+        ms = _configured_busy_timeout_ms(conn)
+        if ms != DEFAULT_BUSY_TIMEOUT_MS:
+            conn.execute(f"PRAGMA busy_timeout = {ms}")
+    except sqlite3.DatabaseError as e:
+        if conn is not None:
+            conn.close()
+        why = store_trouble(e, path)
+        if why is None or isinstance(e, StoreUnusable) or "locked" in str(e).lower():
+            raise                           # locked: callers that wait look for it
+        raise StoreUnusable(why) from e
     _register_store(path)
-    conn = sqlite3.connect(path, check_same_thread=check_same_thread,
-                           factory=_Connection)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    # Wait for a lock instead of erroring instantly. WAL lets readers and a
-    # writer coexist, but writers still serialize — and a BEGIN IMMEDIATE
-    # (write_txn, migration) queues here rather than failing. Per-connection,
-    # so set on every open; configurable per store via `config busy_timeout_ms`
-    # (read after setup — the meta table may not exist yet on a fresh store).
-    conn.execute(f"PRAGMA busy_timeout = {DEFAULT_BUSY_TIMEOUT_MS}")
-    _setup(conn)
-    ms = _configured_busy_timeout_ms(conn)
-    if ms != DEFAULT_BUSY_TIMEOUT_MS:
-        conn.execute(f"PRAGMA busy_timeout = {ms}")
     if creating:
         _restrict_to_owner(path)
         _announce_new_store(path)

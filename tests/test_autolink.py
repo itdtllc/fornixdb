@@ -2,6 +2,7 @@
 content become real 'relates' edges when it is stored, and the near-duplicate
 note offers linking as well as superseding."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import tempfile
 import unittest
 from pathlib import Path

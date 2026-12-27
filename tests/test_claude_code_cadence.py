@@ -4,6 +4,7 @@ No model: FORNIXDB_VECTORS=off makes recall deterministic keyword matching, so a
 literal token anchor in the seeded memory is what a pulse fires on.
 """
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import io
 import json
 import os

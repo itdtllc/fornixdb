@@ -3,6 +3,15 @@
 The short version, newest first. The latest is on the [main page](README.md#whats-new),
 and [CHANGELOG.md](CHANGELOG.md) has every change in detail.
 
+## 1.31.0: current MCP, and reminders said the way you say them (December 2026)
+
+MCP is the common language AI apps use to reach tools like this one. FornixDB now also speaks
+its version of 2026-07-28, on your own computer and on a server you run. Apps that use the older
+versions work as before, and you change nothing. Reminders understand more of the ways people
+name a time: "today at 5pm", "9:30 monday", "friday evening". For example, you tell your AI
+"remind me monday morning to call the plumber", and the reminder comes up on Monday morning. Ask
+for a date that does not exist, like February 30, and it says so.
+
 ## 1.30.0: reminders only from apps you introduced (December 2026)
 
 If you run a server and have switched on "introduced senders only", an app you have not

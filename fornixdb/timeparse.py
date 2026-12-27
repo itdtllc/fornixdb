@@ -2,7 +2,8 @@
 
 Stdlib-only. Understands the phrasings a person uses when asking a memory a
 time question: "yesterday", "last thursday", "this week", "3 days ago",
-"last 2 weeks", "june 5", ISO dates, and ISO date ranges.
+"last 2 weeks", "2 months ago", "last year", "june 5", "20 december", ISO
+dates, and ranges of any of these ("june to july", "2026-06-01..2026-06-05").
 All returned ranges are half-open [start, end).
 """
 
@@ -46,6 +47,25 @@ def _digitize(t: str) -> str:
     t = _COMPOUND_RE.sub(
         lambda m: str(_TENS[m.group(1)] + _ONES[m.group(2)]), t)
     return _SINGLE_RE.sub(lambda m: str(_SINGLES[m.group(1)]), t)
+
+
+_WEEKDAY_ABBR = re.compile(r"\b(mon|tues?|wed|thur?s?|fri|sat|sun)\b\.?")
+_DAY_FIRST = re.compile(r"(?<!\S)(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?" + _MONTH_RE + r"\b\.?")
+_SLASHED = re.compile(r"(?<!\S)(\d{1,2})/(\d{1,2})/(\d{4})(?!\S)")
+
+
+def _plain_dates(t: str) -> str:
+    """Other ways to write a day, as the one the parsers know: "fri" -> "friday",
+    "20 december" -> "december 20", "12/23/2026" -> "2026-12-23". A slashed
+    date that could be either of two days is left alone, and so refused."""
+    def slashed(m):
+        a, b, year = int(m[1]), int(m[2]), m[3]
+        if a <= 12 and b <= 12 and a != b:
+            return m[0]
+        month, day = (b, a) if a > 12 else (a, b)
+        return f"{year}-{month:02}-{day:02}"
+    t = _WEEKDAY_ABBR.sub(lambda m: next(d for d in WEEKDAYS if d.startswith(m[1][:3])), t)
+    return _SLASHED.sub(slashed, _DAY_FIRST.sub(r"\2 \1", t))
 
 
 def parse_iso(text: str) -> datetime:
@@ -107,9 +127,69 @@ def parse_when(text: str, now: datetime | None = None) -> tuple[datetime, dateti
         raise ValueError(f"That date is out of range: {text!r}") from None
 
 
+def _months_back(d: datetime, n: int) -> datetime:
+    """The same day `n` months earlier, or that month's last day."""
+    y, m = divmod(d.year * 12 + d.month - 1 - n, 12)
+    if y < 1:
+        raise OverflowError
+    first = d.replace(year=y, month=m + 1, day=1)
+    last = ((first + timedelta(days=32)).replace(day=1) - timedelta(days=1)).day
+    return first.replace(day=min(d.day, last))
+
+
+def _range(a: str, b: str, now: datetime, text: str) -> tuple[datetime, datetime]:
+    """From the start of `a` to the end of `b`. A side that names a month or a
+    day without its year takes it from the other: "december 28 to january 3"."""
+    named = _MONTH_RE + r"\.?(?: (\d{1,2})(?!\d)(?:st|nd|rd|th)?)?"
+    bare = r"(\d{1,2})(?:st|nd|rd|th)?"
+    a, b = (re.sub(r"^(?:on|in) ", "", s) for s in (a, b))
+    if re.search(r" (?:to|until|till|through|and|-|\u2013) |\.\.|\bsince ", f"{a} , {b}"):
+        raise ValueError(f"Don't understand time expression: {text!r}")
+    first, last = re.match(named, a), re.match(named, b)
+    if first and first[2] and (m := re.fullmatch(bare + r"(,? \d{4})?", b)):   # "june 5 to 10"
+        month = first[1]
+        if int(m[1]) < int(first[2]) and not m[2]:                  # "december 30 to 2"
+            month = MONTHS[(_MONTH_ABBR.index(month[:3]) + 1) % 12]
+        b = f"{month} {m[1]}{m[2] or ''}"
+    elif last and last[2] and (m := re.fullmatch(bare, a)):         # "5 to 10 june"
+        a = f"{last[1]} {m[1]}"
+    year_of = lambda s: (m := re.fullmatch(r".*\b(\d{4})(?:-\d\d){0,2}", s)) and int(m[1])
+    # the year turns inside a range only when its last month is the earlier one:
+    # "june 10 to june 5" is a mistake, not a year
+    if re.fullmatch(named, a) and year_of(b):
+        end = _parse_when(b, now)[1]
+        start = _parse_when(f"{a} {year_of(b)}", now)[0]
+        if start >= end and start.month > (end - timedelta(days=1)).month:
+            start = _parse_when(f"{a} {year_of(b) - 1}", now)[0]
+    else:
+        start = _parse_when(a, now)[0]
+        if re.fullmatch(named, b):
+            end = _parse_when(f"{b} {start.year}", now)[1]
+            if end <= start and (end - timedelta(days=1)).month < start.month:
+                begin, end = _parse_when(f"{b} {start.year + 1}", now)
+                if not (first or year_of(a)) and begin > now:       # "last week to june"
+                    end = start
+        else:
+            end = _parse_when(b, now)[1]
+            if end <= start and b in WEEKDAYS and a in WEEKDAYS:    # "monday to friday"
+                end += timedelta(days=7)
+    if end <= start:
+        raise ValueError(f"That range ends before it starts: {text!r}")
+    return start, end
+
+
 def _parse_when(text: str, now: datetime | None = None) -> tuple[datetime, datetime]:
     now = now or _clock.now()
-    t = _digitize(text.strip().lower())
+    t = _plain_dates(_digitize(re.sub(r"\s+", " ", text.strip().lower())))
+
+    # "june 5-10", "5-10 june": as if written with spaces
+    t = re.sub(r"\b(" + _MONTH_RE + r"\.? \d{1,2}(?:st|nd|rd|th)?)[-\u2013](?=\d{1,2}\b(?!-)|" + _MONTH_RE + ")",
+               r"\1 - ", t)
+    t = re.sub(r"^(\d{1,2})[-\u2013](\d{1,2}) " + _MONTH_RE + r"\b", r"\1 - \3 \2", t)
+    m = (re.fullmatch(r"between (.+?) and (.+)", t)
+         or re.fullmatch(r"(?:from |since )?(.+?)(?: (?:to|until|till|through|-|\u2013) | ?\.\. ?)(.+)", t))
+    if m:
+        return _range(m[1], m[2], now, text)
 
     # "since june 5" / "since last week": from the start of that time until now
     m = re.fullmatch(r"since\s+(.+)", t)
@@ -118,6 +198,8 @@ def _parse_when(text: str, now: datetime | None = None) -> tuple[datetime, datet
         if start > now:
             raise ValueError(f"That time is in the future: {text!r}")
         return start, now + timedelta(seconds=1)
+
+    t = re.sub(r"^(?:on|in|during) (?=" + _MONTH_RE + "|" + "|".join(WEEKDAYS) + r"|\d{4}\b)", "", t)
 
     if t in ("today",):
         return _day(now)
@@ -209,6 +291,26 @@ def _parse_when(text: str, now: datetime | None = None) -> tuple[datetime, datet
         start = (this_start - timedelta(days=1)).replace(day=1)
         return start, this_start
 
+    if t in ("last weekend", "past weekend", "this weekend"):
+        start = _week_start(now) + timedelta(days=5 if t.startswith("this") else -2)
+        return start, start + timedelta(days=2)
+    if t in ("this year", "last year"):
+        year = now.year - (t == "last year")
+        return datetime(year, 1, 1), datetime(year + 1, 1, 1)
+    # "2 months ago" / "a year ago": that whole month or year
+    m = re.fullmatch(r"(an?|\d{1,4}) (month|year)s? ago", t)
+    if m:
+        n = int(m[1]) if m[1].isdigit() else 1
+        if m[2] == "year":
+            return _parse_when(f"{now.year - n:04}", now)
+        start = _months_back(now, n).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        return start, (start + timedelta(days=32)).replace(day=1)
+    # "last 3 months" / "past year": up to now
+    m = re.fullmatch(r"(?:in )?(?:the )?(?:last|past) (?:(\d{1,4}) )?(month|year)s?", t)
+    if m and (m[1] or "past" in t or "the " in t):
+        n = int(m[1] or 1) * (12 if m[2] == "year" else 1)
+        return _day(_months_back(now, n))[0], now + timedelta(seconds=1)
+
     # "last thursday" / bare weekday ("thursday" = most recent one, incl. today)
     m = re.fullmatch(r"(?:last\s+)?(" + "|".join(WEEKDAYS) + r")", t)
     if m:
@@ -254,10 +356,16 @@ def _parse_when(text: str, now: datetime | None = None) -> tuple[datetime, datet
         month = _MONTH_ABBR.index(m.group(1)[:3]) + 1
         day = int(m.group(2))
         year = int(m.group(3)) if m.group(3) else now.year
-        d = datetime(year, month, day)
-        if not m.group(3) and d > now:  # "june 5" said in january means last year's
-            d = d.replace(year=year - 1)
-        return _day(d)
+        if m.group(3):
+            return _day(datetime(year, month, day))
+        for y in range(year, year - 9, -1):     # "june 5" said in january is last year's;
+            try:                                # "feb 29" is the last one there was
+                d = datetime(y, month, day)
+            except ValueError:
+                continue
+            if d <= now:
+                return _day(d)
+        raise ValueError(f"There is no such date: {text!r}")
 
     # ISO date or prefix: 2026, 2026-06, 2026-06-05
     m = re.fullmatch(r"(\d{4})(?:-(\d{2}))?(?:-(\d{2}))?", t)
@@ -324,13 +432,13 @@ def parse_due(text: str, now: datetime | None = None) -> datetime:
     understand, or an explicit timestamp in the past.
     """
     now = now or _clock.now()
-    t = _digitize(re.sub(r"\s+", " ", text.strip().lower()))
+    t = _plain_dates(_digitize(re.sub(r"\s+", " ", text.strip().lower())))
     day0 = now.replace(hour=0, minute=0, second=0, microsecond=0)
 
     # relative: "in 20 minutes", "in an hour", "in a few minutes",
     # "in half an hour" — never rolled, they're future by construction
     m = re.fullmatch(
-        r"in (?:about )?(\d+|an?|a few|a couple(?: of)?|several|half an?) "
+        r"in (?:about )?(\d{1,6}(?:\.\d{1,3})?|an?|a few|a couple(?: of)?|several|half an?) "
         r"(minute|min|hour|hr|day|week)s?", t)
     if m:
         word, unit = m.group(1), m.group(2)
@@ -341,7 +449,23 @@ def parse_due(text: str, now: datetime | None = None) -> datetime:
             n = float(word)
         per = {"minute": 60, "min": 60, "hour": 3600, "hr": 3600,
                "day": 86400, "week": 7 * 86400}[unit]
-        return now + timedelta(seconds=n * per)
+        try:
+            return now + timedelta(seconds=n * per)
+        except OverflowError:
+            raise ValueError(f"That is too far away: {text!r}") from None
+
+    # "in 2 months": the same day and time of that month, or its last day
+    # when the month is shorter
+    m = re.fullmatch(r"in (?:about )?(\d{1,3}|a|a few|a couple(?: of)?|several) "
+                     r"months?", t)
+    if m:
+        n = {"a": 1, "a few": 3, "several": 5,
+             "a couple": 2, "a couple of": 2}.get(m.group(1))
+        months = now.month - 1 + (int(m.group(1)) if n is None else n)
+        first = now.replace(year=now.year + months // 12,
+                            month=months % 12 + 1, day=1)
+        last = ((first + timedelta(days=32)).replace(day=1) - timedelta(days=1)).day
+        return first.replace(day=min(now.day, last))
 
     # optional trailing clock: "<phrase> at 3pm" (or "<phrase> 3pm")
     when_part, clock = t, None

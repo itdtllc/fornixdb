@@ -2,6 +2,7 @@
 whom, who started what. The registry starts, stops and sends nothing; these
 tests check what it works out and what it refuses."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import contextlib
 import io
 import json

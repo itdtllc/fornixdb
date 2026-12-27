@@ -2,6 +2,7 @@
 permissions (B1), shared-tier writer provenance (B3), auto-capture
 provenance flags at recall (B4)."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import contextlib
 import io
 import os

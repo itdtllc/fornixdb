@@ -1,7 +1,8 @@
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import unittest
 from datetime import datetime, timedelta
 
-from fornixdb.timeparse import parse_when
+from fornixdb.timeparse import parse_due, parse_when
 
 NOW = datetime(2026, 6, 10, 15, 30)  # a Wednesday
 
@@ -160,6 +161,91 @@ class TestParseWhen(unittest.TestCase):
         for bad in ("since " * 2000 + "june", "december 9999", "since since june"):
             with self.assertRaises(ValueError):
                 self.r(bad)
+
+    def test_ranges(self):
+        d = datetime
+        for text, want in {
+            "june to july": (d(2026, 6, 1), d(2026, 8, 1)),
+            "2026-05-17..2026-05-19": (d(2026, 5, 17), d(2026, 5, 20)),
+            "2026-05-17 - 2026-05-19": (d(2026, 5, 17), d(2026, 5, 20)),
+            "between dec 20 and jan 2": (d(2025, 12, 20), d(2026, 1, 3)),
+            "from december 28 to january 3 2025": (d(2024, 12, 28), d(2025, 1, 4)),
+            "june 5 2025 to june 10": (d(2025, 6, 5), d(2025, 6, 11)),
+            "june 5 to 8": (d(2026, 6, 5), d(2026, 6, 9)),
+            "monday to friday": (d(2026, 6, 8), d(2026, 6, 13)),
+            "last week to yesterday": (d(2026, 6, 1), d(2026, 6, 10)),
+            "since june 5 until june 8": (d(2026, 6, 5), d(2026, 6, 9)),
+            "june 5 to 10, 2025": (d(2025, 6, 5), d(2025, 6, 11)),
+            "june 5-8": (d(2026, 6, 5), d(2026, 6, 9)),
+            "june 5-june 8": (d(2026, 6, 5), d(2026, 6, 9)),
+            "5 to 8 june": (d(2026, 6, 5), d(2026, 6, 9)),
+            "5-8 june 2025": (d(2025, 6, 5), d(2025, 6, 9)),
+            "december 30 to 2": (d(2025, 12, 30), d(2026, 1, 3)),
+            "2025-12-28 to january 3": (d(2025, 12, 28), d(2026, 1, 4)),
+        }.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.r(text), want)
+        for bad in ("yesterday to last week", "june to", "to june", "2026-06-05..2026-06-01",
+                    "a to b", "june to july to august", "june 5 to 99", "may 2026 to 5", "june 5 to june 1", "8 to 5 june",
+                    "june 10 to june 5 2025", "june 5 2025 to june 1", "yesterday to june 5",
+                    "last week to may", "yesterday to monday", "june to " * 3000 + "june", "since june to since may", "-", "..", "between and"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.r(bad)
+
+    def test_dates_as_people_write_them(self):
+        d = datetime
+        for text, want in {
+            "20 december": (d(2025, 12, 20), d(2025, 12, 21)),
+            "3rd of may 2024": (d(2024, 5, 3), d(2024, 5, 4)),
+            "in june 5": (d(2026, 6, 5), d(2026, 6, 6)),
+            "on tue": (d(2026, 6, 9), d(2026, 6, 10)),
+            "12/23/2025": (d(2025, 12, 23), d(2025, 12, 24)),
+            "23/12/2025": (d(2025, 12, 23), d(2025, 12, 24)),
+            "feb 29": (d(2024, 2, 29), d(2024, 3, 1)),
+        }.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.r(text), want)
+        for bad in ("1/2/2026", "13/13/2026", "30 february", "feb 30"):    # 1/2: which of two days?
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.r(bad)
+
+    def test_months_years_and_weekends(self):
+        d, soon = datetime, NOW + timedelta(seconds=1)
+        for text, want in {
+            "this year": (d(2026, 1, 1), d(2027, 1, 1)),
+            "last year": (d(2025, 1, 1), d(2026, 1, 1)),
+            "a month ago": (d(2026, 5, 1), d(2026, 6, 1)),
+            "six months ago": (d(2025, 12, 1), d(2026, 1, 1)),
+            "2 years ago": (d(2024, 1, 1), d(2025, 1, 1)),
+            "last 3 months": (d(2026, 3, 10), soon),
+            "the past year": (d(2025, 6, 10), soon),
+            "last weekend": (d(2026, 6, 6), d(2026, 6, 8)),
+            "this weekend": (d(2026, 6, 13), d(2026, 6, 15)),
+        }.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.r(text), want)
+        self.assertEqual(parse_when("last month", d(2026, 3, 31))[0], d(2026, 2, 1))
+        self.assertEqual(parse_when("last 1 month", d(2026, 3, 31))[0], d(2026, 2, 28))
+        for bad in ("9999 years ago", "last 9999 years"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.r(bad)
+
+    def test_around_new_year(self):
+        d = datetime
+        eve, day = d(2026, 12, 31, 23, 30), d(2027, 1, 1, 0, 10)
+        for text, now, start in (
+            ("december", eve, d(2026, 12, 1)), ("december", day, d(2026, 12, 1)),
+            ("last december", eve, d(2025, 12, 1)), ("last december", day, d(2026, 12, 1)),
+            ("january", eve, d(2026, 1, 1)), ("january", day, d(2027, 1, 1)),
+            ("last month", day, d(2026, 12, 1)), ("last year", day, d(2026, 1, 1)),
+            ("a month ago", day, d(2026, 12, 1)), ("dec 28 to jan 3", eve, d(2026, 12, 28)),
+            ("dec 28 to jan 3", day, d(2026, 12, 28)), ("last week", day, d(2026, 12, 21)),
+        ):
+            with self.subTest(text=text, now=now):
+                self.assertEqual(parse_when(text, now)[0], start)
+        self.assertEqual(parse_when("dec 28 to jan 3", day)[1], d(2027, 1, 4))
+        self.assertEqual(parse_due("2 january", eve), d(2027, 1, 2, 9))
+        self.assertEqual(parse_due("fri at 3pm", eve), d(2027, 1, 1, 15))
 
     def test_garbage_raises(self):
         with self.assertRaises(ValueError):

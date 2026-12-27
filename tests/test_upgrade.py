@@ -2,6 +2,7 @@
 from this package's own files. On Windows the MCP program is really running
 while it is replaced, which is the case the command exists for."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import io
 import json
 import os

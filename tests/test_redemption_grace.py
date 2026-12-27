@@ -7,6 +7,7 @@ silently undid every deliberate "this one matters" signal the system has: an
 explicit undo, a `show`, a `mark_helpful`, a rewrite. Suppression must be
 re-earned from pushes that happened AFTER the redemption.
 """
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import unittest
 
 from fornixdb.core import MemoryStore

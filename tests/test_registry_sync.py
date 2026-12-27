@@ -1,6 +1,7 @@
 """The capability registry seen from every computer (loop 1 step B): two
 computers and a server over HTTP, as the shared-task tests do."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import json
 import os
 import tempfile
@@ -827,7 +828,7 @@ class TestMovingUp(_OwnSharedTier, SyncCase):
                                       "request": "once", "goal": o["uid"]}, by="b", here=here)
             rs.change(lap.conn, cfg, {"op": "verdict", "uid": g["uid"], "result": "done",
                                       "note": "after all"}, by="agent a", here=here)
-        self.assertIsNone(rs.refresh(lap.conn, cfg, here=here, force=True))
+        self.assertIsNone(rs.refresh(lap.conn, cfg, here=here, force=True, timeout=30))
         srv = self.hub.mcp_for(RegCase._principal(None, "laptop")).store.conn
         for conn in (srv, lap.conn):
             got = rg.get(conn, g["uid"])
@@ -850,7 +851,7 @@ class TestMovingUp(_OwnSharedTier, SyncCase):
         cap.confirm(lap.conn, "tx", by="owner", add=["never deletes files"])
         cap.add(lap.conn, "notes", purpose="takes notes", location=place("laptop", "/n"))
         here = cap.this_computer(lap.conn)
-        self.assertIsNone(rs.refresh(lap.conn, sy.load(lap._db_path), here=here, force=True))
+        self.assertIsNone(rs.refresh(lap.conn, sy.load(lap._db_path), here=here, force=True, timeout=30))
         srv = self.hub.mcp_for(RegCase._principal(None, "laptop")).store.conn
         p = cap.get(srv, "tx")
         self.assertEqual(p["status"], "confirmed")
@@ -886,7 +887,7 @@ class TestMovingUp(_OwnSharedTier, SyncCase):
         cap.add(lap.conn, "tx", purpose="turns speech into text", location=place("laptop"))
         cap.confirm(lap.conn, "tx", by="owner")
         here = cap.this_computer(lap.conn)
-        self.assertIsNone(rs.refresh(lap.conn, sy.load(lap._db_path), here=here, force=True))
+        self.assertIsNone(rs.refresh(lap.conn, sy.load(lap._db_path), here=here, force=True, timeout=30))
         self.assertEqual(cap.get(srv, "tx")["status"], "confirmed")
         self.assertEqual(cap.get(srv, "helper")["status"], "proposed")
 
@@ -903,7 +904,7 @@ class TestMovingUp(_OwnSharedTier, SyncCase):
         cap.add(lap.conn, "tx", purpose="turns speech into text", location=place("laptop"))
         cap.confirm(lap.conn, "tx", by="owner")
         here = cap.this_computer(lap.conn)
-        self.assertIsNone(rs.refresh(lap.conn, sy.load(lap._db_path), here=here, force=True))
+        self.assertIsNone(rs.refresh(lap.conn, sy.load(lap._db_path), here=here, force=True, timeout=30))
         self.assertEqual(cap.get(srv, "tx")["status"], "confirmed")
         self.assertEqual(cap.get(srv, "pcjob")["status"], "confirmed")
 
@@ -921,7 +922,7 @@ class TestMovingUp(_OwnSharedTier, SyncCase):
         # an earlier try's claim on the name is answered by the rename
         rs._conflict(srv, "name", "tx", "laptop", {"name": "tx"}, "a session")
         here = cap.this_computer(lap.conn)
-        self.assertIsNone(rs.refresh(lap.conn, sy.load(lap._db_path), here=here, force=True))
+        self.assertIsNone(rs.refresh(lap.conn, sy.load(lap._db_path), here=here, force=True, timeout=30))
         for conn in (srv, lap.conn):
             p = cap.get(conn, "tx")
             self.assertEqual((p["status"], p["purpose"]), ("confirmed", "turns speech into text"))
@@ -948,7 +949,7 @@ class TestMovingUp(_OwnSharedTier, SyncCase):
         _, note = rs.change(lap.conn, cfg, {"op": "set", "name": "box", "fields": {
             "start_how": "ssh studio and run it"}}, by="s", here=here)
         self.assertIsNone(note)
-        self.assertIsNone(rs.refresh(lap.conn, cfg, here=here, force=True))
+        self.assertIsNone(rs.refresh(lap.conn, cfg, here=here, force=True, timeout=30))
         srv = self.hub.mcp_for(RegCase._principal(None, "laptop")).store.conn
         self.assertEqual(sorted(x["name"] for x in cap.all_providers(srv)), ["box", "tx"])
         self.assertEqual(cap.get(srv, "tx")["status"], "confirmed")
@@ -969,7 +970,7 @@ class TestMovingUp(_OwnSharedTier, SyncCase):
             cap.add(lap.conn, n, purpose="mine", location=place("laptop", "/" + n[0]))
             cap.confirm(lap.conn, n, by="owner")
         here = cap.this_computer(lap.conn)
-        self.assertIsNone(rs.refresh(lap.conn, sy.load(lap._db_path), here=here, force=True))
+        self.assertIsNone(rs.refresh(lap.conn, sy.load(lap._db_path), here=here, force=True, timeout=30))
         for n in names:
             self.assertEqual(cap.get(srv, n)["purpose"], "mine")
             moved = n[:60 - len("-proposed")] + "-proposed"

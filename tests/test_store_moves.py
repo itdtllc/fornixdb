@@ -1,4 +1,5 @@
 """Memories survive merging, syncing, tiering, budgets, moving and backup."""
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import os
 import random
 import shutil

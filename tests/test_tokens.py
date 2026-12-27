@@ -1,5 +1,6 @@
 """Token-footprint report (FornixDB #165)."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import unittest
 
 from fornixdb.core import MemoryStore
@@ -65,7 +66,8 @@ class TestTokens(unittest.TestCase):
         # to set a topic, so every memory stored through it was unclusterable;
         # topics are half the glue the field settles on, and measured on a live
         # store restoring them to untagged rows lifted the settle rate by 2.7
-        # points, 11 queries gained and none lost) —
+        # points, 11 queries gained and none lost) -> ... -> 2720 (link
+        # `refines`: a note that corrects only a part of another) —
         # each a deliberate raise for named tools. This measures
         # ALL defined tools; the
         # live footprint is the
@@ -82,13 +84,13 @@ class TestTokens(unittest.TestCase):
         # included — has its own, deliberately higher ceiling for stores that
         # enable the senses (owner principle 2026-06-25: raise the budget, never
         # trim a description to fit).
-        DEFAULT_SCHEMA_TOKEN_BUDGET = 2700  # memory tools; link distinct + dream
+        DEFAULT_SCHEMA_TOKEN_BUDGET = 2720  # memory tools; link distinct + dream
                                             # + remind_me (prospective, 0.8.5;
                                             # urgent nag param, 0.8.6; forget
                                             # lineage guidance, 1.0.0;
                                             # topics on remember, 1.4.0;
                                             # list_tasks + update_task, 1.18.0)
-        FULL_SCHEMA_TOKEN_BUDGET = 4000     # + look/feel/see/recaption (opt-in)
+        FULL_SCHEMA_TOKEN_BUDGET = 4020     # + look/feel/see/recaption (opt-in)
                                             # + find_provider/update_provider
                                             # (capability registry, opt-in;
                                             # running and stopping, 1.26.0;

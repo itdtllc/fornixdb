@@ -5,6 +5,7 @@ under. The case that proved it: field-stats reported 90 dissent-emitted beats
 while the dial that produces them was off — all 90 predated the trial's close,
 and a 30-day window reports 0.
 """
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import json
 import tempfile
 import unittest

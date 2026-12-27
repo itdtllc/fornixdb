@@ -1,6 +1,7 @@
 """The operating-levels ladder (L0–L6) as a configurable surface: cumulative
 set/toggle, locked floor, planned rungs, and incoherence detection."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import unittest
 
 from fornixdb import levels

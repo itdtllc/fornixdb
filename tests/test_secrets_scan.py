@@ -1,6 +1,7 @@
 """secrets-scan: finds credential-shaped text, never prints it, ignores prose
 about passwords, honours secret-ok, and shows up in the dream worklist."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import io
 import json
 import os

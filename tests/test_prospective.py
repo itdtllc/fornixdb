@@ -1,6 +1,7 @@
 """Prospective memory — remind / due / upcoming, and parse_due (the future
 twin of parse_when). All pure: in-memory store, pinned clock, no scheduler."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import unittest
 from datetime import datetime, timedelta
 

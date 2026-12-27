@@ -6,6 +6,7 @@ gives the field no edges to settle on. Measured on a lived-in store, topic
 coverage of new memories fell from 89% in one month to 32% in the next, and the
 projects written during that stretch are the ones whose beats stopped settling.
 """
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import contextlib
 import io
 import os

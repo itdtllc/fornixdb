@@ -9,14 +9,17 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import math
 import os
+import re
+import sqlite3
 import sys
 from datetime import datetime
 from pathlib import Path
 
 from . import __version__, clock
-from .consolidate import META_GC_KEEP_DAYS, mark_done
-from .consolidate import status as consolidate_status
+from .consolidate import META_GC_KEEP_DAYS, mark_done, pair_evidence
+from .consolidate import DUE_MIN_NEW, status as consolidate_status
 from .core import (AUTO_CAPTURE_SOURCES, DEFAULT_MAX_CHARS,
                    FrozenStoreError, GIST_MAX_CHARS, MemoryStore, one_line)
 from .db import DEFAULT_DB_ENV, KINDS, RELATIONS, REGISTRY_ENV, default_db_path
@@ -24,28 +27,7 @@ from .multistore import (CAPTURE_MODE_HELP, get_config, multi_brief, multi_recal
                          multi_timeline, open_stores, resolve_ref, set_config,
                          shared_db_path)
 from .timeparse import parse_when
-
-
-def _transcripts_source(store, arg):
-    """The transcript source a push-usefulness command reads: the explicit
-    --transcripts flag, else env FORNIXDB_TRANSCRIPTS, else this STORE's
-    configured transcripts_path, else the Claude host default (matching the
-    env>config precedence dream's refreshes already use). Config-before-default
-    matters on a second-consumer store with its own transcript source: the old
-    hardcoded default silently scanned another host's sessions against it —
-    the cross-store id-collision mode of the 2026-07-03 phantom-credit bug
-    (hit live on a second-consumer store, 2026-07-26). An explicit empty string means
-    "no transcripts" (value's skip) and is passed through as None."""
-    if arg is not None:
-        return arg or None
-    for cand in ((os.environ.get("FORNIXDB_TRANSCRIPTS") or "").strip(),
-                 (get_config(store, "transcripts_path") or "").strip()):
-        if cand:
-            # same off-sentinels dream honors (consolidate.py) — an operator
-            # who disabled transcript scanning disabled it here too
-            return (None if cand.lower() in ("off", "none", "no", "false", "0")
-                    else cand)
-    return "~/.claude/projects"
+from .value import transcripts_source
 
 
 def fit_chars(lines: list[str], max_chars: int | None) -> tuple[list[str], int]:
@@ -264,24 +246,29 @@ def main(argv: list[str] | None = None) -> int:
     verb, rest = ag.split(raw)
     guard = ag.guarded(verb, rest)
     if not guard and not ag.counted(verb):
-        return _main(raw)
+        try:
+            return _main(raw)
+        except Exception as e:
+            return _failed(e, raw)
     kind, reason = ag.caller(), ag.reason_in(raw)
     hold = guard and kind == "agent"            # other answers are counted, never held
-    real = sys.stdout
-    held = io.StringIO() if hold else ag.Counter(real)
-    sys.stdout = held
+    real, real_err = sys.stdout, sys.stderr
+    out = ag.Counter(real)
+    held = io.StringIO() if hold else out
+    sys.stdout, sys.stderr = held, ag.Counter(real_err)
     rc, exc = None, None
     try:
         rc = _main(raw)
     except BaseException as e:                  # argparse exits, errors: after the check
         exc = e
     finally:
-        sys.stdout = real
+        sys.stderr.flush()
+        sys.stdout, sys.stderr = real, real_err
     chars = len(held.getvalue()) if hold else held.n
     refused = hold and chars > ag.LIMIT and not reason
     if hold and not refused:
-        real.write(held.getvalue())
-        real.flush()
+        out.write(held.getvalue())
+    out.flush()
     if chars > ag.LIMIT:
         db = ag.db_in(raw) or os.environ.get("FORNIXDB_DB")
         ag.record(db, where=f"cli {verb}", chars=chars, sent=not refused, caller_kind=kind,
@@ -289,9 +276,51 @@ def main(argv: list[str] | None = None) -> int:
     if refused:
         print(ag.refusal(chars, verb), file=sys.stderr)
         return ag.EXIT
+    if isinstance(exc, Exception):
+        return _failed(exc, raw)
     if exc is not None:
         raise exc
     return rc
+
+
+def _number(text: str) -> float:
+    n = float(text)                         # ValueError: argparse says which option
+    if not math.isfinite(n):
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number to work with")
+    return n
+
+
+_number.__name__ = "number"                 # as argparse names it: "invalid number value"
+
+
+def _failed(exc: Exception, raw: list[str]) -> int:
+    """A store that cannot be used, a file that is not there, a value no command
+    can take: a sentence instead of a traceback. (The error log has it already.)
+    A failure that is this program's own mistake still shows where it happened."""
+    from . import answer_guard as ag
+    from .db import shared_db_path, store_trouble
+    why = None
+    if isinstance(exc, sqlite3.DatabaseError):
+        paths = [ag.db_in(raw) or default_db_path()]
+        if "--no-shared" not in raw and shared_db_path().exists():
+            paths.append(shared_db_path())
+        why = store_trouble(exc, *paths)
+    elif isinstance(exc, OSError) and exc.filename is not None:
+        names = [str(n) or "an empty file name" for n in (exc.filename, exc.filename2)
+                 if n is not None]
+        why = f"{' -> '.join(names)}: {exc.strerror or exc}"
+    elif isinstance(exc, FileNotFoundError):
+        why = str(exc)
+    elif isinstance(exc, OverflowError) and any(
+            re.search(r"(?<!\w)(?:\d{10}|\d[\d.]*e\+?\d+\b)", w) for w in raw):
+        why = "a number in this command is too large"
+    elif isinstance(exc, UnicodeEncodeError) and "surrogates" in exc.reason and any(
+            "\ud800" <= ch <= "\udfff" for w in raw for ch in w):
+        why = "the text in this command holds a broken character; type it again"
+    if why is None:
+        raise exc
+    print(f"fornixdb: {why}", file=sys.stderr)
+    return 1
 
 
 def _main(argv: list[str] | None = None) -> int:
@@ -333,20 +362,24 @@ def _main(argv: list[str] | None = None) -> int:
     sp.add_argument("--shared", action="store_true",
                     help="write to the machine-level shared tier (owner facts/preferences "
                          "every agent should know) instead of this agent's store")
-    sp.add_argument("--gist", required=True,
+    sp.add_argument("text", nargs="?", help="the gist, when --gist is not used")
+    sp.add_argument("--gist",
                     help=f"one-line summary (always recalled first); over "
                          f"{GIST_MAX_CHARS} chars the overflow is moved into "
                          f"--detail, so write the headline here and the rest there")
     sp.add_argument("--detail", help="full detail (recalled on drill-down)")
     sp.add_argument("--kind", choices=KINDS, default="semantic")
     sp.add_argument("--name", help="optional unique slug handle")
+    sp.add_argument("--supersedes", action="append", default=[], metavar="ID",
+                    help="id or name of a memory this one replaces (kept as history; "
+                         "repeatable)")
     sp.add_argument("--topic", action="append", default=[], help="repeatable")
     sp.add_argument("--project")
     sp.add_argument("--event-time", help="when it happened (ISO, or a phrase such as "
                                              "'yesterday 3pm'; default now)")
     sp.add_argument("--event-time-end", help="end of span, e.g. for sessions")
     sp.add_argument("--session-id")
-    sp.add_argument("--salience", type=float, default=0.5)
+    sp.add_argument("--salience", type=_number, default=0.5)
     sp.add_argument("--source", default="cli")
     sp.add_argument("--source-ref")
 
@@ -398,7 +431,7 @@ def _main(argv: list[str] | None = None) -> int:
 
     erp = sub.add_parser("errors", help="FornixDB failures that callers swallowed "
                                         "(the error_log.jsonl beside the store)")
-    erp.add_argument("--hours", type=float, default=24 * 7,
+    erp.add_argument("--hours", type=_number, default=24 * 7,
                      help="how far back to list (default: 168 = one week)")
     erp.add_argument("--large-answers", action="store_true",
                      help="list the answers over 50,000 characters instead: sent to "
@@ -419,7 +452,7 @@ def _main(argv: list[str] | None = None) -> int:
                                     "delivered; --peek to look without consuming)")
     dp.add_argument("--peek", action="store_true",
                     help="don't mark delivered — just look")
-    dp.add_argument("--upcoming", type=float, metavar="HOURS", default=None,
+    dp.add_argument("--upcoming", type=_number, metavar="HOURS", default=None,
                     help="also list undelivered reminders due within HOURS")
     dp.add_argument("--audit", action="store_true",
                     help="every reminder ever stored with its truthful status "
@@ -488,6 +521,9 @@ def _main(argv: list[str] | None = None) -> int:
     rgp.add_argument("--via", help="it is reached only through this provider ('' = not)")
     rgp.add_argument("--needs-ok", choices=["yes", "no"], help="the owner's OK first?")
     rgp.add_argument("--good-at", help="what it does well")
+    rgp.add_argument("--ended", action="store_true",
+                     help="with `here`: this session is closing (for a host without hooks, "
+                          "which names its session in FORNIXDB_SESSION_ID)")
     rgp.add_argument("--poor-at", help="what it does badly or not at all")
     rgp.add_argument("--example", action="append", help="an example request (repeatable)")
     rgp.add_argument("--check", help="how to check its result; goal: how you know how it went")
@@ -541,21 +577,21 @@ def _main(argv: list[str] | None = None) -> int:
                      help="with --normalize, actually write the rewrites")
 
     up = sub.add_parser("supersede", help="newer memory replaces older (older kept, tombstoned)")
-    up.add_argument("old_id", type=int)
-    up.add_argument("new_id", type=int)
+    up.add_argument("old_id", help="memory id or name")
+    up.add_argument("new_id", help="memory id or name")
 
     rsp = sub.add_parser("restore", help="bring a forgotten or wrongly replaced memory "
                                          "back, as a live copy (the old row stays as history)")
     rsp.add_argument("ref", help="memory id or name")
 
     lp = sub.add_parser("link", help="link two memories")
-    lp.add_argument("memory_id", type=int)
-    lp.add_argument("related_id", type=int)
+    lp.add_argument("memory_id", help="memory id or name")
+    lp.add_argument("related_id", help="memory id or name")
     lp.add_argument("--relation", choices=RELATIONS, default="relates")
 
     ulp = sub.add_parser("unlink", help="take back a link made by mistake (both memories stay)")
-    ulp.add_argument("memory_id", type=int)
-    ulp.add_argument("related_id", type=int)
+    ulp.add_argument("memory_id", help="memory id or name")
+    ulp.add_argument("related_id", help="memory id or name")
     ulp.add_argument("--relation", choices=RELATIONS,
                      help="which one, when the two have several links")
 
@@ -642,7 +678,7 @@ def _main(argv: list[str] | None = None) -> int:
                                        "one-shot shrink to a target size")
     dg.add_argument("action", nargs="?", default="status",
                     choices=["status", "enforce", "shrink"])
-    dg.add_argument("mb", nargs="?", type=float,
+    dg.add_argument("mb", nargs="?", type=_number,
                     help="shrink target in MB (shrink only) — TRUE deletion to "
                          "reach it; the standing cap/policy are not changed")
     dg.add_argument("--dry-run", action="store_true")
@@ -653,7 +689,7 @@ def _main(argv: list[str] | None = None) -> int:
     vp.add_argument("--verbose", action="store_true", help="show passing cases too")
     vp.add_argument("--keyword-only", action="store_true",
                     help="score without vectors (the no-model baseline)")
-    vp.add_argument("--min-hitk", type=float,
+    vp.add_argument("--min-hitk", type=_number,
                     help="exit 1 if hit@k falls below this fraction (CI fence)")
     vp.add_argument("--max-drift", type=int,
                     help="exit 1 if more than N rank1-asserted cases have "
@@ -677,7 +713,7 @@ def _main(argv: list[str] | None = None) -> int:
     ap.add_argument("--record", metavar="PATH",
                     help="append this run to a JSONL history (track lift as the "
                          "live store grows; personal data, keep by the store)")
-    ap.add_argument("--min-lift", type=float,
+    ap.add_argument("--min-lift", type=_number,
                     help="exit 1 if lift falls below this fraction (CI fence)")
     ap.add_argument("--max-regress", type=int,
                     help="exit 1 if more than N cases regressed (recall made a "
@@ -740,11 +776,11 @@ def _main(argv: list[str] | None = None) -> int:
     flp.add_argument("--live", action="store_true",
                      help="watch the battery and commit on every state change "
                           "(+ heartbeat); Ctrl-C stops cleanly")
-    flp.add_argument("--seconds", type=float, default=60.0,
+    flp.add_argument("--seconds", type=_number, default=60.0,
                      help="--live: how long to watch (default 60)")
-    flp.add_argument("--interval", type=float, default=5.0,
+    flp.add_argument("--interval", type=_number, default=5.0,
                      help="--live: seconds between samples (default 5)")
-    flp.add_argument("--heartbeat", type=float, default=300.0,
+    flp.add_argument("--heartbeat", type=_number, default=300.0,
                      help="--live: commit a proof row after this much quiet "
                           "(default 300; 0 disables)")
     flp.add_argument("--percent-step", type=int, default=5,
@@ -759,14 +795,14 @@ def _main(argv: list[str] | None = None) -> int:
     wtp.add_argument("--source", default="screen",
                      help="screen (default, zero-permission) | camera (prompts "
                           "for camera access) | a video-file path")
-    wtp.add_argument("--seconds", type=float, default=60.0,
+    wtp.add_argument("--seconds", type=_number, default=60.0,
                      help="how long to watch (default 60)")
-    wtp.add_argument("--rate", type=float,
+    wtp.add_argument("--rate", type=_number,
                      help="sampling rate in Hz (default 2 camera/file, 1 screen)")
-    wtp.add_argument("--window", type=float, default=30.0,
+    wtp.add_argument("--window", type=_number, default=30.0,
                      help="MAX event-time window per memory in seconds "
                           "(default 30; a scene change cuts the window earlier)")
-    wtp.add_argument("--threshold", type=float,
+    wtp.add_argument("--threshold", type=_number,
                      help="salience-gate commit distance (default 0.20, "
                           "field-tuned for camera+CLIP; lower = more sensitive)")
     wtp.add_argument("--max-commits", type=int,
@@ -976,6 +1012,9 @@ def _main(argv: list[str] | None = None) -> int:
                                        "beside the store, if present)")
     bkp.add_argument("--verify", metavar="FILE",
                      help="report what a backup file holds instead of making one")
+    bkp.add_argument("--put-back", metavar="FILE",
+                     help="make this backup the store again (--db says which); the files "
+                          "there now are moved aside, not deleted. Close your AI apps first")
     upg = sub.add_parser("upgrade", help="install a new FornixDB version, with AI sessions "
                                          "still open: backs up the stores, checks the new "
                                          "version, puts the old one back if it fails")
@@ -1009,7 +1048,7 @@ def _main(argv: list[str] | None = None) -> int:
     tkp.add_argument("--transcripts",
                      help="transcript .jsonl file or directory for --billed "
                           "(default ~/.claude/projects)")
-    tkp.add_argument("--since-days", type=float,
+    tkp.add_argument("--since-days", type=_number,
                      help="only transcripts modified in the last N days (--billed)")
     tlp = sub.add_parser("tools", help="list/enable/disable the MCP tools this "
                                        "store advertises (all on by default)")
@@ -1147,7 +1186,7 @@ def _main(argv: list[str] | None = None) -> int:
                      help="write the confident re-projections (records an undo set)")
     rpj.add_argument("--undo", action="store_true",
                      help="restore the labels changed by the last --apply")
-    rpj.add_argument("--min-margin", type=float, default=None,
+    rpj.add_argument("--min-margin", type=_number, default=None,
                      help="confidence threshold (vector: cosine gap, default 0.06; "
                           "keyword: overlap gap, default 1)")
     rpj.add_argument("--suspect", action="append", default=[], metavar="LABEL",
@@ -1208,6 +1247,13 @@ def _main(argv: list[str] | None = None) -> int:
         rest = []
     if rest and not (args.cmd == "task" and _task_words(args, rest)):
         p.error("unrecognized arguments: " + " ".join(rest))
+
+    if args.cmd == "store":
+        if args.text is not None and args.gist is not None:
+            p.error("store takes one gist: quote it, and give it once")
+        args.gist = args.text if args.gist is None else args.gist
+        if args.gist is None:
+            p.error('store needs the gist: fornixdb store --gist "..."')
 
     if guard is not None:
         guard(args)
@@ -1313,8 +1359,26 @@ def _backup_cmd(args) -> int:
         for k, v in info.items():
             print(f"{k:10} {v}")
         return 0 if info["integrity"] == "ok" else 1
+    if args.put_back:
+        db = Path(args.db or os.environ.get(DEFAULT_DB_ENV) or default_db_path()).expanduser()
+        try:
+            r = bk.put_back(Path(args.put_back), db)
+        except bk.PutBackRefused as e:
+            print(f"backup: nothing was changed: {e}", file=sys.stderr)
+            return 1
+        print(f"{db} is the backup now ({r['memories']} memories)")
+        if r["missing"]:
+            print(f"  warning: the detail of {r['missing']} old memories was in archive files "
+                  "that this backup does not hold", file=sys.stderr)
+        for p in r["aside"]:
+            print(f"  moved aside: {p}")
+        if r["aside"]:
+            if len({p.parent for p in r["aside"]}) > 1:
+                print("  (they belong together: to read them again, give them one folder and one name)")
+            print("  delete those when you have checked that everything is there")
+        return 0
     if not args.to:
-        print("backup: --to DIR is required (or --verify FILE)", file=sys.stderr)
+        print("backup: --to DIR is required (or --verify FILE, --put-back FILE)", file=sys.stderr)
         return 2
     db = Path(args.db or os.environ.get(DEFAULT_DB_ENV) or default_db_path()).expanduser()
     if not db.is_file():
@@ -1596,6 +1660,65 @@ def _server_aware_ref(stores, ref: str):
     except Exception:
         note = None
     return target, inner, note
+
+
+def _project_hint(stores, project) -> None:
+    """An answer kept to a project no store knows is empty for that reason, not
+    because nothing is stored: say so (stderr, so the answer stays as it was)."""
+    if not project:
+        return
+    from difflib import get_close_matches
+    from .context import _norm, _stored_label_counts, project_equivalents
+    try:
+        known = {}
+        for _, s in stores:
+            labels = [lab for lab, _n in _stored_label_counts(s)]
+            if set(labels) & set(project_equivalents(s, project)):
+                return
+            known.update({_norm(lab): lab for lab in labels})
+    except Exception:
+        return                          # a hint must never break the command
+    near = [known[k] for k in get_close_matches(_norm(project), list(known), n=3, cutoff=0.6)]
+    print(f"no memory here belongs to a project '{one_line(project, 60)}'"
+          + (f"; similar: {', '.join(one_line(n, 60) for n in near)}" if near else "")
+          + " (`fornixdb projects` lists them)", file=sys.stderr)
+
+
+def _mem_id(store, ref: str) -> int:
+    """The id behind an id or a name, for the verbs that change `store` itself.
+    ValueError says why there is none."""
+    ref = str(ref).strip().lstrip("#")
+    if ref.isdecimal():
+        i = int(ref) if len(ref) < 19 else -1           # longer: no id SQLite can hold
+        if store.conn.execute("SELECT 1 FROM memory WHERE id = ?", (i,)).fetchone() is None:
+            raise ValueError(f"no memory #{one_line(ref, 24)} in this store")
+        return i
+    if ref.startswith("shared:"):
+        raise ValueError(f"{ref} is in the shared tier, and this command changes only "
+                         "this agent's own store")
+    row = store.by_name(ref)
+    if row is None:
+        raise ValueError(f"no memory is named '{one_line(ref, 60)}' in this store")
+    return row["id"]
+
+
+def _replaced_ids(target, args) -> list[int]:
+    """`store --supersedes`: checked before anything is stored, so that a wrong
+    number never leaves the new memory beside the old one."""
+    out = []
+    for ref in args.supersedes:
+        if args.shared:
+            ref = ref.strip().lstrip("#").removeprefix("shared:")
+        i = _mem_id(target, ref)
+        row = target.conn.execute("SELECT superseded_time, superseded_by FROM memory "
+                                  "WHERE id = ?", (i,)).fetchone()
+        if row["superseded_time"] is not None:
+            raise ValueError(f"#{i} is already retired" + (
+                f" (replaced by #{row['superseded_by']}: name that one)"
+                if row["superseded_by"] else ""))
+        if i not in out:
+            out.append(i)
+    return out
 
 
 def _miss(target, stores, args, verb: str, extra: list) -> int:
@@ -2006,7 +2129,8 @@ def _registry_ready(conn, cfg, action, here_comp, stores) -> str | None:
 
 
 def _registry_brief_line(store) -> str | None:
-    """`brief`: one line while things wait for the owner in the registry.
+    """`brief`: one line while things wait for the owner in the registry, and
+    one for a member whose own entry says too little to be found by.
     Reads this computer's copy as it is (no fetch); never breaks a brief."""
     try:
         from . import capability as cap
@@ -2015,7 +2139,10 @@ def _registry_brief_line(store) -> str | None:
         if conn is None:
             return None
         try:
-            return rr.brief_line(conn, cap.this_computer(conn, store.conn))
+            from .tasks import session_id
+            lines = [rr.brief_line(conn, cap.this_computer(conn, store.conn)),
+                     rr.own_profile_line(conn, session_id())]
+            return "\n".join(x for x in lines if x) or None
         finally:
             if mine:
                 conn.close()
@@ -2265,6 +2392,9 @@ def _registry_cmd(args, store, stores) -> int:
         stale = _registry_ready(conn, cfg, action, here_comp, stores)
         if stale and not args.json:
             print(stale)
+    if args.ended and action != "here":
+        print("registry: --ended goes with `registry here`", file=sys.stderr)
+        return 2
     if _registry_writes(action, words):
         try:                                # before any question on the terminal
             rs.check_writable(conn, cfg)
@@ -2285,10 +2415,27 @@ def _registry_cmd(args, store, stores) -> int:
                                   "unlisted": cap.unlisted(conn)}, indent=2, default=str)
                       if args.json else "\n".join(cap.map_lines(conn, here_comp)))
                 return 0
-            from .tasks import session_id
-            from .adapters.claude_code_sessions import session_facts
+            from .tasks import own_session_id, session_id
+            from .adapters.claude_code_sessions import named_facts
             sid = session_id()
-            res = cap.here(conn, session_facts(sid, os.getcwd(), comp), sid)
+            facts = named_facts(sid, os.getcwd(), comp)
+            if args.ended:
+                if not own_session_id():
+                    print("registry here --ended: set FORNIXDB_SESSION_ID to the session "
+                          "that closes", file=sys.stderr)
+                    return 2
+                print("noted: this session has ended" if cap.end(conn, sid) else
+                      f"nothing to end: the registry has no running session {sid}")
+                return 0
+            if own_session_id():
+                # no hook speaks for this session: asking is its sign of life
+                cap.beat(conn, facts, sid, reach=cap.OWN_SESSION)
+            res = cap.here(conn, facts, sid)
+            res["looked_for"] = facts
+            if own_session_id() and os.environ.get("CLAUDE_CODE_SESSION_ID"):
+                res["note"] = ("FORNIXDB_SESSION_ID and a Claude Code session id are both set; the "
+                               "first is used. If you are that Claude Code session, unset "
+                               "FORNIXDB_SESSION_ID")
             me = res.get("member")
             res["goal"] = _registry_my_goal(args, conn, by, me["uid"] if me else None,
                                             here_comp, current=False)
@@ -2392,13 +2539,14 @@ def _registry_cmd(args, store, stores) -> int:
             f = _registry_fields(args)
             if more and "purpose" not in f:
                 f["purpose"] = " ".join(more)
+            placed = cap.on_computer(f, here_comp)
             c = {"op": "add", "name": name, "fields": f, "observed": args.observed}
             if args.method:
                 c["address"] = {"method": args.method, "computer": args.computer,
                                 "endpoint": args.endpoint}
             p, note = send(c)
             said = f"listed {p['name']} (proposed: the owner confirms its limits)"
-            said += _cut_note(cap, f, p)
+            said += placed + cap.one_place_note(p) + _cut_note(cap, f, p)
         elif action == "set":
             stray = [f for f, v in (("--what-for", args.what_for), ("--not-for", args.not_for),
                                     ("--note", args.note), ("--outcome", args.outcome))
@@ -2412,6 +2560,8 @@ def _registry_cmd(args, store, stores) -> int:
             p, note = send({"op": "set", "name": name, "observed": args.observed,
                             "fields": _registry_fields(args)})
             said = f"changed {p['name']}"
+            if args.place:
+                said += cap.one_place_note(p)
             # a waiting change is checked against what waits, not what is in force
             said += _cut_note(cap, _registry_fields(args),
                               {**p, **(p.get("pending_proposed") or {})})
@@ -2606,6 +2756,8 @@ def _sync_cmd(args, store) -> int:
                 sy.set_mode(path, conn, m)
             sy.save(path, args.to, token, ca_file=args.ca_file,
                     insecure_lan=args.insecure_lan, mode=m, inbox=box)
+            if m == "both" and not have:
+                sy.fetch_all_again(conn)    # it may have synced before, push-only
         except (PushError, OSError) as e:
             print(f"sync set: {e}", file=sys.stderr)
             return 1
@@ -2757,6 +2909,8 @@ def _moved_to(db_path) -> str | None:
     if not path.exists():
         return None
     try:
+        from .db import refuse_emptied
+        refuse_emptied(path)
         c = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         try:
             r = c.execute("SELECT value FROM meta WHERE key = 'pushed_to'").fetchone()
@@ -2912,6 +3066,11 @@ def _dispatch(p, args, store, stores) -> int:
             print(f"not stored: {e}", file=sys.stderr)
             return 2
         try:
+            replaced = _replaced_ids(target, args)
+        except ValueError as e:
+            print(f"not stored: {e}", file=sys.stderr)
+            return 1
+        try:
             mem_id = target.store(
                 args.gist, args.detail, kind=args.kind, name=args.name,
                 topics=args.topic, project=args.project,
@@ -2935,6 +3094,13 @@ def _dispatch(p, args, store, stores) -> int:
             if prev:
                 print(f"  supersedes #{where}{prev['related_id']} (same name "
                       f"'{args.name}'; `lineage {args.name}` reads the history)")
+        for old_id in replaced:
+            try:
+                target.supersede(old_id, mem_id)
+            except (FrozenStoreError, ValueError) as e:
+                print(f"  stored, but #{where}{old_id} was not replaced: {e}", file=sys.stderr)
+                return 1
+            print(f"  supersedes #{where}{old_id} (kept, tombstoned)")
         # Say it out loud rather than splitting silently: the writer is usually
         # an agent, and the point is that the NEXT gist arrives the right size.
         if len(args.gist) > GIST_MAX_CHARS:
@@ -2969,10 +3135,15 @@ def _dispatch(p, args, store, stores) -> int:
             stale = stale_status_note(args.name, args.gist + "\n" + (args.detail or ""))
             if stale:
                 print(f"  note: {stale}", file=sys.stderr)
-        from .consolidate import supersede_suggestion
+        from .consolidate import said_note, supersede_suggestion
+        said, said_ids = said_note(target, mem_id)
+        for ln in said.splitlines():
+            print(f"  note: {ln}", file=sys.stderr)
         sug = supersede_suggestion(target, mem_id, args.gist + " " + (args.detail or ""),
                                    args.kind)
-        if sug and sug.get("reason") == "resolves":
+        if sug and sug["id"] in said_ids:
+            pass        # said above, in the writer's own words
+        elif sug and sug.get("reason") == "resolves":
             print(f"  note: this MIGHT close open task memory #{sug['id']} "
                   f"\"{one_line(sug['gist'], 60)}\" — a guess from wording; read that "
                   f"memory first, then `supersede {sug['id']} {mem_id}` only if "
@@ -3079,6 +3250,7 @@ def _dispatch(p, args, store, stores) -> int:
             _registry_pointer(stores, args.query)
         _print_rows(rows, args.json, args.max_chars)
         if not rows:
+            _project_hint(stores, args.project)
             from .sync import hosted_hint
             hint = hosted_hint(store.conn)
             if hint:
@@ -3097,9 +3269,16 @@ def _dispatch(p, args, store, stores) -> int:
             active = known_project_for_cwd(store)
         b = multi_brief(stores, project=args.project, days=args.days,
                         active_project=active)
+        if not b.get("recent"):
+            _project_hint(stores, args.project)
         from . import tasks
         remote = REMOTE_WRITER.get() is not None
+        # the folder is this computer's, so it says nothing about a remote
+        # caller's project, nor about another one named with --project
+        from .context import goals_file
+        goals = None if remote or args.project else goals_file()
         if args.json:
+            b["goals_file"] = goals
             b["tasks"] = tasks.view(store, here=remote, timeout=4)["tasks"]
             b["consolidation"] = consolidate_status(store)
             from . import errlog
@@ -3120,6 +3299,9 @@ def _dispatch(p, args, store, stores) -> int:
                 print("--- open shared tasks (`task done NAME STEP` as soon as a step is "
                       "done; `task list` before saying something is open) ---")
                 print("\n".join(open_tasks))
+            if goals:
+                print(f"--- this project's goals: {goals} (when the list of work runs "
+                      "out, write the next one from them) ---")
             print(f"--- recent sessions (since {b['since']}) ---")
             _print_rows(b["recent"], False)
             folded = b.get("recent_folded") or {}
@@ -3130,15 +3312,8 @@ def _dispatch(p, args, store, stores) -> int:
                     + " — `timeline --project <name>` lists them)")
             print("--- most salient standing knowledge ---")
             _print_rows(b["salient"], False)
-            if b.get("useful"):
-                print("--- most useful so far (endorsed / used / recalled) ---")
-                for m in b["useful"]:
-                    sid = f"{m['_store']}:{m['id']}" if m.get("_store") else m["id"]
-                    print(f"#{sid} [helpful x{m['helpful_count']}, "
-                          f"used x{m.get('referenced_count') or 0}, "
-                          f"recalled x{m['recall_count']}]  {one_line(m.get('gist'), 80)}")
             st = consolidate_status(store)
-            if st["due"]:
+            if st["due"] and st["new_memories"] >= DUE_MIN_NEW:
                 print(f"--- consolidation DUE: {st['reason']} "
                       f"(run a pass, then `consolidate done`) ---")
             # markdown staleness: the dream's standing flags, revalidated
@@ -3203,10 +3378,10 @@ def _dispatch(p, args, store, stores) -> int:
                         print(f"#{t['id']:<5} {sug}   {one_line(t['gist'], 60)}")
                     if len(tl) > 20:
                         print(f"      … and {len(tl) - 20} more")
-                print(f"--- close completed tasks ({len(work.get('resolutions', []))}) ---")
+                print(f"--- older notes a newer one settles ({len(work.get('resolutions', []))}) ---")
                 for m in work.get("resolutions", []):
                     print(f"supersede old=#{m['ids'][0]} new=#{m['ids'][1]} "
-                          f"cos {m['cosine']:.2f} ({m['kinds'][0]}/{m['kinds'][1]})")
+                          f"{pair_evidence(m)} ({m['kinds'][0]}/{m['kinds'][1]})")
                     for g in m["gists"]:
                         print(f"        {one_line(g or '', 90)}")
                 print(f"--- merge near-duplicates ({len(work['merges'])}) ---")
@@ -3285,15 +3460,15 @@ def _dispatch(p, args, store, stores) -> int:
             # on done the wake narrative already names the remaining heal
             # candidates; the full worklist is the entering (not-done) view
             if work.get("resolutions") and not args.done:
-                print(f"\n--- completed tasks to close "
-                      f"({len(work['resolutions'])}) — supersede the open one "
+                print(f"\n--- older notes a newer one settles "
+                      f"({len(work['resolutions'])}) — supersede the old one "
                       "(accept a reviewed pair with: link <a> <b> "
                       "--relation distinct) ---")
                 for m in work["resolutions"]:
                     print(f"supersede old=#{m['ids'][0]} new=#{m['ids'][1]} "
-                          f"cos {m['cosine']:.2f} ({m['kinds'][0]}/{m['kinds'][1]})")
-                    print(f"        task:  {one_line(m['gists'][0] or '', 80)}")
-                    print(f"        close: {one_line(m['gists'][1] or '', 80)}")
+                          f"{pair_evidence(m)} ({m['kinds'][0]}/{m['kinds'][1]})")
+                    print(f"        old: {one_line(m['gists'][0] or '', 80)}")
+                    print(f"        new: {one_line(m['gists'][1] or '', 80)}")
             if work["contradictions"] and not args.done:
                 print(f"\n--- possible outdated memories to reconcile "
                       f"({len(work['contradictions'])}) — supersede the stale one "
@@ -3449,6 +3624,10 @@ def _dispatch(p, args, store, stores) -> int:
               f"ranks higher everywhere, reinforced against staleness")
 
     elif args.cmd == "tag":
+        if not store.conn.execute("SELECT 1 FROM memory WHERE id = ?",
+                                  (args.memory_id,)).fetchone():
+            print(f"no memory #{args.memory_id}", file=sys.stderr)
+            return 1
         try:
             store.tag(args.memory_id, args.topic)
         except FrozenStoreError as e:
@@ -3718,13 +3897,15 @@ def _dispatch(p, args, store, stores) -> int:
             except ValueError as err:
                 p.error(str(err))
             start, end = s.isoformat(), e.isoformat()
-        else:
-            p.error("timeline needs a phrase ('last thursday') or --since/--until")
+        else:       # `timeline --project x`, as `brief` suggests: the latest --limit
+            start, end = "0000", clock.now().isoformat()
         rows = multi_timeline(stores, start, end, kind=args.kind,
                               project=args.project, limit=args.limit,
                               topics=args.topic, exclude_topics=args.exclude_topic,
                               current=args.current)
         _print_rows(rows, args.json, args.max_chars)
+        if not rows:
+            _project_hint(stores, args.project)
 
     elif args.cmd == "show":
         target, ref, note = _server_aware_ref(stores, args.ref)
@@ -3823,6 +4004,8 @@ def _dispatch(p, args, store, stores) -> int:
 
     elif args.cmd == "supersede":
         try:
+            args.old_id, args.new_id = (_mem_id(store, args.old_id),
+                                        _mem_id(store, args.new_id))
             store.supersede(args.old_id, args.new_id)
         except (FrozenStoreError, ValueError) as e:
             print(f"refused: {e}", file=sys.stderr)
@@ -3842,14 +4025,18 @@ def _dispatch(p, args, store, stores) -> int:
 
     elif args.cmd == "link":
         try:
+            args.memory_id, args.related_id = (_mem_id(store, args.memory_id),
+                                               _mem_id(store, args.related_id))
             store.link(args.memory_id, args.related_id, args.relation)
-        except FrozenStoreError as e:
+        except (FrozenStoreError, ValueError) as e:
             print(f"refused: {e}", file=sys.stderr)
             return 1
         print(f"#{args.memory_id} {args.relation} #{args.related_id}")
 
     elif args.cmd == "unlink":
         try:
+            args.memory_id, args.related_id = (_mem_id(store, args.memory_id),
+                                               _mem_id(store, args.related_id))
             relation = store.unlink(args.memory_id, args.related_id, args.relation)
         except (FrozenStoreError, ValueError) as e:
             print(f"not unlinked: {e}", file=sys.stderr)
@@ -4112,7 +4299,7 @@ def _dispatch(p, args, store, stores) -> int:
     elif args.cmd == "value":
         from . import value
         r = value.report(store,
-                         transcripts=_transcripts_source(store, args.transcripts),
+                         transcripts=transcripts_source(store, args.transcripts),
                          memory_md=args.memory_md, memory_dir=args.memory_dir)
         print(json.dumps(r, indent=2, default=str) if args.json
               else value.format_report(r))
@@ -4267,7 +4454,7 @@ def _dispatch(p, args, store, stores) -> int:
                   "windowed scan would erase credit earned outside the window. "
                   "Run --apply without --since-days.")
             return 2
-        us_src = _transcripts_source(store, args.transcripts)
+        us_src = transcripts_source(store, args.transcripts)
         if us_src is None:
             print("transcript scanning is off (env FORNIXDB_TRANSCRIPTS or "
                   "transcripts_path) — pass --transcripts PATH to scan anyway.")
@@ -4345,7 +4532,7 @@ def _dispatch(p, args, store, stores) -> int:
                               f"since {(r['proactive_suppressed_at'] or '')[:10]}  "
                               f"{one_line(r['gist'], 60)}")
         else:   # --scan (default)
-            sup_src = _transcripts_source(store, args.transcripts)
+            sup_src = transcripts_source(store, args.transcripts)
             if sup_src is None:
                 print("transcript scanning is off (env FORNIXDB_TRANSCRIPTS or "
                       "transcripts_path) — pass --transcripts PATH to scan "

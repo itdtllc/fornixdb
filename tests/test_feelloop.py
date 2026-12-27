@@ -3,6 +3,7 @@ memories — commit the first, commit on any watched-field change, commit a
 heartbeat after quiet. Pure: fake readings, explicit timestamps, no sensor.
 Plus the Mac power adapter's pure `parse_batt` (no subprocess)."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import unittest
 from datetime import datetime
 

@@ -10,6 +10,7 @@ These cover the fold (write-side), the filter that must still find pre-fold rows
 (read-side), and the propose-then-apply normalization of an existing store.
 """
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import os
 import unittest
 

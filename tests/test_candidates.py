@@ -1,6 +1,7 @@
 """Lower-friction capture (§15.2 #1): jot a candidate cheaply mid-work, review
 and promote at a checkpoint. Candidates are NOT memories until promoted."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import tempfile
 import unittest
 from pathlib import Path

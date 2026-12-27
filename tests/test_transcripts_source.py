@@ -1,10 +1,11 @@
-"""_transcripts_source: which transcript source a push-usefulness CLI command
+"""transcripts_source: which transcript source a push-usefulness CLI command
 reads. The old hardcoded ~/.claude/projects default silently scanned another
 host's sessions against a second-consumer store (a second consumer's, live 2026-07-26) —
 the cross-store id-collision mode of the 2026-07-03 phantom-credit bug. The
 resolver's precedence is flag > env FORNIXDB_TRANSCRIPTS > the STORE's
 transcripts_path config > the Claude host default, matching dream's refreshes."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import contextlib
 import io
 import json
@@ -13,7 +14,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from fornixdb.cli import _transcripts_source, main
+from fornixdb.cli import main
+from fornixdb.value import transcripts_source
 from fornixdb.core import MemoryStore
 from fornixdb.multistore import set_config
 
@@ -34,7 +36,7 @@ class TestTranscriptsSource(unittest.TestCase):
         set_config(self.store, "transcripts_path", "/cfg/dir")
         os.environ["FORNIXDB_TRANSCRIPTS"] = "/env/dir"
         try:
-            self.assertEqual(_transcripts_source(self.store, "/flag/dir"),
+            self.assertEqual(transcripts_source(self.store, "/flag/dir"),
                              "/flag/dir")
         finally:
             del os.environ["FORNIXDB_TRANSCRIPTS"]
@@ -43,13 +45,13 @@ class TestTranscriptsSource(unittest.TestCase):
         # value's documented "empty string to skip" stays a skip, never a
         # fall-through to config (that would scan a source the caller opted out of)
         set_config(self.store, "transcripts_path", "/cfg/dir")
-        self.assertIsNone(_transcripts_source(self.store, ""))
+        self.assertIsNone(transcripts_source(self.store, ""))
 
     def test_env_beats_config(self):
         set_config(self.store, "transcripts_path", "/cfg/dir")
         os.environ["FORNIXDB_TRANSCRIPTS"] = "/env/dir"
         try:
-            self.assertEqual(_transcripts_source(self.store, None), "/env/dir")
+            self.assertEqual(transcripts_source(self.store, None), "/env/dir")
         finally:
             del os.environ["FORNIXDB_TRANSCRIPTS"]
 
@@ -57,21 +59,21 @@ class TestTranscriptsSource(unittest.TestCase):
         # the second-consumer mode: a second-consumer store with its own source must NEVER
         # default to another host's sessions
         set_config(self.store, "transcripts_path", "/her/own/transcripts")
-        self.assertEqual(_transcripts_source(self.store, None),
+        self.assertEqual(transcripts_source(self.store, None),
                          "/her/own/transcripts")
 
     def test_off_sentinel_disables(self):
         # same sentinels dream honors (consolidate.py): disabled is disabled
         os.environ["FORNIXDB_TRANSCRIPTS"] = "off"
         try:
-            self.assertIsNone(_transcripts_source(self.store, None))
+            self.assertIsNone(transcripts_source(self.store, None))
         finally:
             del os.environ["FORNIXDB_TRANSCRIPTS"]
         set_config(self.store, "transcripts_path", "OFF")
-        self.assertIsNone(_transcripts_source(self.store, None))
+        self.assertIsNone(transcripts_source(self.store, None))
 
     def test_unset_falls_back_to_claude_default(self):
-        self.assertEqual(_transcripts_source(self.store, None),
+        self.assertEqual(transcripts_source(self.store, None),
                          "~/.claude/projects")
 
 

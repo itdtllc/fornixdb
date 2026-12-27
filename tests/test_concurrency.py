@@ -15,6 +15,7 @@ Processes use multiprocessing spawn (the macOS/Windows default) so nothing
 here depends on fork-inherited state — exactly like the real hook processes.
 """
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import json
 import multiprocessing as mp
 import os

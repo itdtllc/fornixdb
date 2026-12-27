@@ -4,6 +4,7 @@ Covers the rule, the store mechanics + redemption, the shared push filter across
 L3/L4/L5, the recall/show/timeline invariant, the self-correcting scan, and
 migration idempotence.
 """
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import json
 import os
 import contextlib

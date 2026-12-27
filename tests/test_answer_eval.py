@@ -3,6 +3,7 @@ ANSWER, not just its ranking? The machinery is tested with a FAKE answerer so
 scoring is verified without the Claude API — the API is the default answerer in
 production, injected here."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import json
 import tempfile
 import unittest

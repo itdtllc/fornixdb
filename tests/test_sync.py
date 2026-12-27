@@ -3,6 +3,7 @@ machine keeps its own full store, writes and recall stay local (offline is
 normal), and `sync` brings two machines and a server into step both ways
 without ever storing a memory twice. A store that never syncs is untouched."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import contextlib
 import io
 import os
@@ -72,7 +73,8 @@ class SyncCase(unittest.TestCase):
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
         self.auth.set("public_url", self.url)
         self.hub.allowed_origins = {self.url}
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(target=self.srv.serve_forever, args=(0.02,),
+                         daemon=True).start()
         self.stores = {}
 
     def tearDown(self):
@@ -209,6 +211,39 @@ class TestServerPutBack(SyncCase):
         self.assertEqual(st.recall("tax deadline", embedder=False), [])
         self.assertFalse(self.sync("laptop")["server_restored"])
 
+    def test_a_computer_that_only_sends_goes_back_itself(self):
+        """Its notes since the backup are on the server; new ones that get the
+        same numbers don't touch them, and one two-way sync brings them back."""
+        st = self.machine("laptop", mode="push")
+        st.store("note one")
+        self.sync("laptop")
+        self.copy(st._db_path, self.d / "copy.db")
+        lost = [st.store(g) for g in ("tax deadline is April 15", "garage code is 4411")]
+        self.sync("laptop")
+        self.copy(self.d / "copy.db", st._db_path)
+        new = st.store("dentist on Friday", recorded_time="2036-01-01T10:00:00")
+        self.assertEqual(new, lost[0])
+        self.sync("laptop")
+        self.assertEqual(st.supersede(new, st.store(
+            "dentist on Monday", recorded_time="2036-01-01T10:05:00")), None)
+        self.sync("laptop")
+        kept = ["dentist on Monday", "garage code is 4411", "note one",
+                "tax deadline is April 15"]
+
+        def live(s):
+            return sorted(r[0] for r in s.conn.execute(
+                "SELECT gist FROM memory WHERE superseded_time IS NULL"))
+        with self.server() as s:
+            self.assertEqual(live(s), kept)
+        self.assertEqual(live(st), ["dentist on Monday", "note one"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            for switch in ("--two-way", "--push-only"):
+                self.assertEqual(cli_main(["--db", st._db_path, "sync", "set", switch]), 0)
+                self.sync("laptop")
+                self.assertEqual(live(st), kept)
+        with self.server() as s:
+            self.assertEqual(live(s), kept)
+
     def test_a_number_used_again_is_no_restore(self):
         for mode in ("both", "push"):
             st = self.machine(mode, mode=mode)
@@ -265,6 +300,24 @@ class TestServerPutBack(SyncCase):
         self.assertFalse(self.sync("laptop")["server_restored"])
         for journal in (None, {}, {"top": 10 ** 6, "mark": None}):
             self.assertFalse(sy._server_went_back(st.conn, journal, "3:abc"))
+
+
+class TestSetUpAgain(SyncCase):
+    def test_off_and_then_two_way_fetches_what_push_mode_left(self):
+        """`sync off` forgets the mode, not how far the server was read."""
+        desk, lap = self.machine("desktop", mode="push"), self.machine("laptop", mode="push")
+        desk.store("written on the desktop")
+        lap.store("written on the laptop")
+        self.sync("desktop")
+        self.sync("laptop")
+        tok = self.d / "tok"
+        tok.write_text(sy.load(lap._db_path)["token"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli_main(["--db", lap._db_path, "sync", "off"]), 0)
+            self.assertEqual(cli_main(["--db", lap._db_path, "sync", "set", "--to", self.url,
+                                       "--token-file", str(tok), "--two-way"]), 0)
+        self.sync("laptop")
+        self.assertEqual(gists(lap), ["written on the desktop", "written on the laptop"])
 
 
 class TestTwoMachines(SyncCase):
@@ -386,6 +439,85 @@ class TestTwoMachines(SyncCase):
         with self.assertRaises(sy.SyncError) as cm:
             self.sync("viewer")
         self.assertIn("memory.write", str(cm.exception))
+
+
+class TestAnIdleSyncWritesLittle(SyncCase):
+    def test_a_sync_with_nothing_new_commits_once(self):
+        """Each commit waits for the disk, which is slow on some computers."""
+        for name, mode in (("laptop", "push"), ("desktop", "both")):
+            a = self.machine(name, mode=mode)
+            a.store("one from " + name)
+            self.sync(name)
+            self.sync(name)
+            seen = []
+            a.conn.set_trace_callback(seen.append)
+            self.sync(name)
+            a.conn.set_trace_callback(None)
+            self.assertLessEqual(sum(s.startswith("COMMIT") for s in seen), 2, mode)
+            self.assertIsNotNone(sy._meta(a.conn, "sync_last"))
+
+    def test_an_open_transaction_is_still_closed(self):
+        a = self.machine("laptop")
+        sy._set_meta(a.conn, sync_inbox="x")
+        a.conn.execute("INSERT INTO meta(key, value) VALUES ('other', '1')")
+        sy._set_meta(a.conn, sync_inbox="x")
+        self.assertFalse(a.conn.in_transaction)
+
+
+class TestReplacementOverADroppedConnection(SyncCase):
+    """`store --supersedes` made while the connection fails arrives on the
+    server as a replacement, once, wherever the connection broke."""
+
+    OLD, NEW = "the meeting is on Tuesday", "the meeting moved to Wednesday"
+
+    def replace(self, name):
+        st = self.stores[name]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = cli_main(["--db", str(st._db_path), "store", self.NEW,
+                           "--supersedes", "meeting-day"])
+        self.assertEqual(rc, 0, out.getvalue())
+
+    def dropped(self, name, before):
+        real = sy._upload
+
+        def drop(*a, **k):
+            if not before:
+                real(*a, **k)
+            raise sy.SyncError("connection dropped")
+        with mock.patch.object(sy, "_upload", drop), self.assertRaises(sy.SyncError):
+            self.sync(name)
+
+    def arrived_once(self, store):
+        self.assertEqual(gists(store), [self.OLD, self.NEW])
+        self.assertEqual(gists(store, live_only=True), [self.NEW])
+        rows = store.conn.execute(
+            "SELECT o.gist, n.gist, o.superseded_time IS NOT NULL FROM memory o "
+            "JOIN memory n ON n.id = o.superseded_by").fetchall()
+        self.assertEqual([tuple(r) for r in rows], [(self.OLD, self.NEW, 1)])
+        self.assertEqual(store.conn.execute(
+            "SELECT COUNT(*) FROM memory_link WHERE relation = 'supersedes'").fetchone()[0], 1)
+
+    def test_it_arrives_once(self):
+        for mode in ("push", "both"):
+            for old_is_there in (True, False):
+                for before in (True, False):
+                    with self.subTest(mode=mode, old_is_there=old_is_there, before=before):
+                        if self.stores:                # a clean pair each time
+                            self.tearDown()
+                            self.setUp()
+                        a = self.machine("laptop", mode=mode)
+                        a.store(self.OLD, name="meeting-day")
+                        if old_is_there:
+                            self.sync("laptop")
+                        self.replace("laptop")
+                        self.dropped("laptop", before)
+                        self.dropped("laptop", before)
+                        self.sync("laptop")
+                        self.sync("laptop")
+                        self.arrived_once(a)
+                        with self.server() as s:
+                            self.arrived_once(s)
 
 
 class TestPushOnly(SyncCase):
@@ -1674,6 +1806,8 @@ class TestSyncCli(SyncCase):
     def test_a_failed_sync_is_recorded_not_raised(self):
         path = self.d / "cli2" / "fornix.db"
         path.parent.mkdir()
+        # a new shared tier says once which cap it took; not part of this output
+        MemoryStore(db_path=os.environ["FORNIXDB_SHARED_DB"]).close()
         MemoryStore(db_path=str(path)).close()
         _, tok = self.auth.create_static("cli2")
         sy.save(path, "http://127.0.0.1:9", tok)

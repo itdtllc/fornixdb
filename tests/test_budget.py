@@ -1,5 +1,6 @@
 """Disk budget + boundary policy (Design §13.2) and the standalone freeze."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import os
 import tempfile
 import unittest

@@ -5,6 +5,7 @@ keyword overlap, no model download) so the DIRECTION of every axis is asserted
 reproducibly in CI. The runnable report (examples/vector_tradeoff_report.py)
 prints the real magnitudes with model2vec."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import unittest
 import zlib
 

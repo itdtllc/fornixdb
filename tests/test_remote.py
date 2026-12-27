@@ -2,6 +2,7 @@
 a local file — same results, the transcript stays home, offline captures wait
 in an outbox, and nothing about it breaks a prompt or a tool call."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import io
 import json
 import os

@@ -3,6 +3,7 @@ query-conditional penalty. A memory marked irrelevant for a query is
 downweighted for similar queries, fully ranked for everything else, and
 never hidden or deleted."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import unittest
 import zlib
 

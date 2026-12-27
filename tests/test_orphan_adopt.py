@@ -4,6 +4,7 @@ order in which supersede() can never record lineage. store() repairs it at the
 rewrite — a near-identical row stored within the adoption window writes
 superseded_by on the recent successor-less tombstone."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import unittest
 from datetime import datetime, timedelta
 

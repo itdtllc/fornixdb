@@ -1,6 +1,7 @@
 """`fornixdb merge`: one store's memory moves into another without losing its
 history, and running it again changes nothing."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import hashlib
 import os
 import sqlite3

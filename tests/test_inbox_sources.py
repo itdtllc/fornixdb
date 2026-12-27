@@ -3,6 +3,7 @@ from a connected assistant do; another computer's text does not, whichever
 route it takes. Then the two ways to tell assistants apart that share one
 login: computers report their own saves, and the owner introduces a sender."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import contextlib
 import io
 import json
@@ -433,6 +434,8 @@ class TestIntroduction(ConnectorCase):
         pw = self.introduce()
         self.assertIsNone(self.auth.check_pass(pw, "another login"))
         self.assertIsNotNone(self.auth.check_pass(pw, self.cid))
+        self.assertIsNotNone(self.auth.check_pass(pw + "\u00a0\n", self.cid))  # pasted so
+        self.assertIsNone(self.auth.check_pass(pw + "\ud83d", self.cid))
         with self.auth.conn as db:
             db.execute("UPDATE sender SET last_used = last_used - ?", (au.SENDER_IDLE + 1,))
         out = self.call("remember", **{**self.NOTE, "pass": pw})

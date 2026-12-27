@@ -139,6 +139,17 @@ def session_facts(session_id: str | None, cwd: str | None, computer: str,
     return f
 
 
+def named_facts(session_id: str | None, cwd: str | None, computer: str) -> dict:
+    """session_facts, and the session name a host that names its own session
+    (FORNIXDB_SESSION_ID) gives beside it. For the command and the agent's tools."""
+    from ..tasks import own_session_id
+    f = session_facts(session_id, cwd, computer)
+    name = (os.environ.get("FORNIXDB_SESSION_NAME") or "").strip()
+    if name and own_session_id():
+        f["session-name"] = name
+    return f
+
+
 def live_sessions(folder: Path | None = None) -> list[dict] | None:
     """[{session_id, facts, reach, started}] for every Claude Code session
     running on this computer, or None when that can't be known here."""

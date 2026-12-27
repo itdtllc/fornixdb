@@ -3,6 +3,7 @@ be disabled per-store to shrink prefill, core tools cannot, and the live senses
 ship OFF until opted in. No hardcoded token ceiling — curation is per-deployment
 (owner direction 2026-06-16)."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import tempfile
 import unittest
 from pathlib import Path

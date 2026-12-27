@@ -1,3 +1,4 @@
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import unittest
 from datetime import datetime, timedelta
 
@@ -54,6 +55,25 @@ class TestEffectiveSalience(unittest.TestCase):
         _age(self.s, mid, 700)
         row = dict(self.s.conn.execute("SELECT * FROM memory WHERE id=?", (mid,)).fetchone())
         self.assertGreater(self.s.effective_salience(row), 0.7)
+
+    def test_age_alone_does_not_sink_the_better_match(self):
+        best = self.s.store("the boiler valve is replaced every spring", kind="episodic",
+                            salience=0.5)
+        dull = self.s.store("the boiler valve is noisy", kind="episodic", salience=0.1)
+        for i in (best, dull):
+            _age(self.s, i, 400)
+        self.s.store("the boiler room was painted, a long note about colours and paint",
+                     kind="episodic", salience=0.5)
+        for n in range(8):
+            self.s.store(f"garden note {n}")
+        rows = {r["id"]: r for r in self.s.recall("boiler valve replaced", embedder=False)}
+        self.assertEqual(next(iter(rows)), best)
+        # ranked as 0.3, or as what it was stored with when that is less ...
+        for i, eff in ((best, 0.3), (dull, 0.1)):
+            r = rows[i]
+            self.assertAlmostEqual(r["score"], r["relevance"] * (1 + eff), delta=0.05)
+            # ... while what to compress or prune still sees the full decay
+            self.assertAlmostEqual(self.s.effective_salience(r), 0.05, places=3)
 
     def test_decay_affects_brief_ordering(self):
         stale = self.s.store("stale loud fact", salience=0.9)

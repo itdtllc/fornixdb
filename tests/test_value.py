@@ -1,5 +1,6 @@
 """The one-shot value summary: cost always present; reach + used are optional
 (so it answers on any store, air-gapped or without the host's flat memory)."""
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import json
 import os
 import pathlib

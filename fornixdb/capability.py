@@ -114,6 +114,9 @@ RULE_SOURCES = ("root", "observed", "suggested")
 PLACES_MAX = 6
 BEAT_EVERY = 60               # seconds: a beat sooner than this writes nothing
 TAKEOVER_AFTER = 12 * 3600    # a silent holder older than this can be replaced
+# How the registry marks a session that named itself (FORNIXDB_SESSION_ID). A
+# host's own list of running sessions ends only sessions of that host.
+OWN_SESSION = "named-by-host"
 SILENT_AFTER = 86400          # no sign for this long: "may be down"
 HEARD_WITHIN = 2 * 3600       # another computer silent longer: "not heard from since"
 UNLISTED_KEEP = 7 * 86400     # an ended unlisted session is dropped after this
@@ -334,6 +337,8 @@ def _upgraded(conn) -> bool:
         return False
     if "facts" not in {r[1] for r in conn.execute("PRAGMA table_info(reg_unlisted)")}:
         return False
+    if _search_text_version(conn) != SEARCH_TEXT:
+        return False
     # a row written by an older version has no uid or super yet
     return conn.execute("SELECT 1 FROM reg_provider WHERE uid IS NULL OR super IS NULL "
                         "LIMIT 1").fetchone() is None
@@ -373,6 +378,11 @@ def _upgrade(conn) -> None:
         now = time.time()
         conn.execute("INSERT OR IGNORE INTO reg_super(name, what, by, at) "
                      "SELECT super, purpose, created_by, ? FROM reg_provider", (now,))
+        if _search_text_version(conn) != SEARCH_TEXT:
+            for (pid,) in conn.execute("SELECT id FROM reg_provider").fetchall():
+                _reindex(conn, pid)
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) "
+                         "VALUES ('registry_search_text', ?)", (SEARCH_TEXT,))
 
 
 @contextmanager
@@ -410,10 +420,11 @@ def open_registry(store_conn: sqlite3.Connection | None = None):
     The registry lives in the shared tier when that file exists; it is opened
     without ever creating it. Otherwise it is the store the caller already has
     open. A computer that never used a registry pays only for this check."""
-    from .db import shared_db_path
+    from .db import refuse_emptied, shared_db_path
     path = shared_db_path()
     if path.is_file():
         try:
+            refuse_emptied(path)
             conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=rw", uri=True,
                                    timeout=HOOK_BUSY_MS / 1000.0)
             conn.row_factory = sqlite3.Row
@@ -620,6 +631,27 @@ def contains(outer: list[dict], inner: list[dict]) -> bool:
     return len(a) <= len(b) and b[:len(a)] == a
 
 
+def on_computer(fields: dict, here: str | None) -> str:
+    """A new entry's folder is on some computer. When its location begins with
+    the folder, this one is put first, and the text returned says so ('' = nothing
+    added). A folder inside another place (server=nas) is not on this computer.
+    Without it no running session would ever be recognised as this entry."""
+    places = _location(fields.get("location"))
+    if not here or here == HOSTED or not places or places[0]["kind"] != "folder" \
+            or any(p["kind"] == "computer" for p in places):
+        return ""
+    fields["location"] = [{"kind": "computer", "value": here}, *places]
+    return f"; no computer was named, so it is listed on this one, {here}"
+
+
+def one_place_note(p: dict) -> str:
+    """A session entry whose location can't recognise a session, said once it is set."""
+    if p.get("kind") != "session" or len(p.get("location") or []) != 1:
+        return ""
+    return ("; it has one place only, and no running session is recognised by one: give its "
+            "computer and its folder together")
+
+
 def location_text(loc: list[dict]) -> str:
     if not loc:
         return "no place"
@@ -790,7 +822,29 @@ def _search_text(conn, pid: int) -> str:
              (sup or "").replace("-", " "), p["purpose"], p["good_at"] or "",
              *json.loads(p["examples"]), *[c.replace("-", " ") for c in caps],
              *[v.replace("-", " ") for v in places]]
-    return " ".join(x for x in parts if x)
+    text = " ".join(x for x in parts if x)
+    return " ".join([text, *_split_names(text)])
+
+
+# Raise it when _search_text says something else for an entry nobody changed.
+SEARCH_TEXT = "2"
+_JOINED = re.compile(r"\b[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+)+\b")
+
+
+def _split_names(text: str) -> list[str]:
+    """The words inside joined names: whoever needs the garden planner doesn't
+    know that its project is spelled GardenPlanner."""
+    return [" ".join(re.findall(r"[A-Z][a-z0-9]+", w))
+            for w in dict.fromkeys(_JOINED.findall(text))]
+
+
+def _search_text_version(conn) -> str | None:
+    """The version the index was made with; the current one for a file that has
+    no place to note it (then only changed entries are indexed anew)."""
+    if not _has_table(conn, "meta"):
+        return SEARCH_TEXT
+    r = conn.execute("SELECT value FROM meta WHERE key = 'registry_search_text'").fetchone()
+    return r[0] if r else None
 
 
 def _reindex(conn, pid: int) -> None:
@@ -1763,21 +1817,23 @@ def beat(conn, facts: dict, session_id: str, *, reach: str | None = None,
     return _touch(conn, facts, session_id, now or time.time(), reach=reach)
 
 
-def end(conn, session_id: str, *, now: float | None = None) -> None:
-    """The session closed."""
+def end(conn, session_id: str, *, now: float | None = None) -> bool:
+    """The session closed. False when the registry did not have it as running."""
     if not session_id or not has_registry(conn):
-        return
+        return False
     ensure(conn)
     now = now or time.time()
     with _writing(conn):
-        for (pid,) in conn.execute("SELECT provider_id FROM reg_state WHERE session_id = ? "
-                                   "AND ended_at IS NULL", (session_id,)).fetchall():
+        held = conn.execute("SELECT provider_id FROM reg_state WHERE session_id = ? "
+                            "AND ended_at IS NULL", (session_id,)).fetchall()
+        for (pid,) in held:
             conn.execute("UPDATE reg_state SET ended_at = ? WHERE provider_id = ?", (now, pid))
             _event(conn, pid, "down", f"session {session_id[:8]}")
-        conn.execute("UPDATE reg_unlisted SET ended_at = ? WHERE session_id = ? "
-                     "AND ended_at IS NULL", (now, session_id))
+        other = conn.execute("UPDATE reg_unlisted SET ended_at = ? WHERE session_id = ? "
+                             "AND ended_at IS NULL", (now, session_id)).rowcount
         conn.execute("DELETE FROM reg_unlisted WHERE ended_at IS NOT NULL AND ended_at < ?",
                      (now - UNLISTED_KEEP,))
+    return bool(held or other)
 
 
 def observe(conn, computer: str, sessions: list[dict], *, reach: str | None = None,
@@ -2358,7 +2414,15 @@ def here_lines(res: dict, now: float | None = None) -> list[str]:
         L = [f"this session is not a member: {res['why']}."]
         if res.get("holder") is not None or str(res.get("why", "")).startswith("could be"):
             L.append(f"  To tell them apart, {WAY_OUT}.")
-        return L + _own_goal(res)
+            st = (res.get("holder") or {}).get("state") or {}
+            if st.get("reach") == OWN_SESSION:      # nothing else can say that it stopped
+                L.append(f"  If session {st['session_id']} no longer runs, say so: run `registry "
+                         "here --ended` with FORNIXDB_SESSION_ID set to that id. Without that the "
+                         f"place is free {TAKEOVER_AFTER // 3600} hours after its last sign of life.")
+        elif res.get("looked_for"):
+            L.append(f"  Looked for a member at {facts_text(facts_of(res['looked_for']))}. A "
+                     "member's own --place must say the same.")
+        return L + _here_tail(res)
     L = [f"this session is {p['name']}"
          + (f" ({p['super']})" if p["super"] != p["name"] else "")
          + f": {p['purpose']}"]
@@ -2367,12 +2431,15 @@ def here_lines(res: dict, now: float | None = None) -> list[str]:
     loc = p.get("location") or []
     if p.get("keeper") and p["status"] == "confirmed" and loc:
         L.append(f"  you keep {loc[0]['value']}'s members running: `registry wanted`")
-    return L + _own_goal(res)
+    return L + _here_tail(res)
 
 
-def _own_goal(res: dict) -> list[str]:
+def _here_tail(res: dict) -> list[str]:
     g = res.get("goal")
-    return [f"  your goal, not closed yet: \"{g['goal']}\" (`registry goal`)"] if g else []
+    note = [f"  note: {res['note']}"] if res.get("note") else []
+    if g:
+        note.append(f"  your goal, not closed yet: \"{g['goal']}\" (`registry goal`)")
+    return note
 
 
 def list_lines(rows: list[dict]) -> list[str]:

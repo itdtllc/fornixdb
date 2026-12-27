@@ -14,6 +14,8 @@ and USED are optional so it still answers on any store / air-gapped endpoint.
 """
 from __future__ import annotations
 
+import os
+
 DEFAULT_TRANSCRIPTS = "~/.claude/projects"
 
 # The savings side of NET cannot be measured (the session-without-FornixDB
@@ -21,6 +23,29 @@ DEFAULT_TRANSCRIPTS = "~/.claude/projects"
 # in the report: what one referenced push replaces — the user re-explaining
 # history, or the AI re-reading files / re-deriving a past decision.
 REDERIVE_TOKENS = {"low": 300, "mid": 1500, "high": 5000}
+
+
+def transcripts_source(store, arg: str | None = None) -> str | None:
+    """The transcript source a push-usefulness command reads: the explicit
+    --transcripts flag, else env FORNIXDB_TRANSCRIPTS, else this STORE's
+    configured transcripts_path, else the Claude host default (matching the
+    env>config precedence dream's refreshes already use). Config-before-default
+    matters on a second-consumer store with its own transcript source: the old
+    hardcoded default silently scanned another host's sessions against it —
+    the cross-store id-collision mode of the 2026-07-03 phantom-credit bug
+    (hit live on a second-consumer store, 2026-07-26). An explicit empty string means
+    "no transcripts" (value's skip) and is passed through as None."""
+    from .multistore import get_config
+    if arg is not None:
+        return arg or None
+    for cand in ((os.environ.get("FORNIXDB_TRANSCRIPTS") or "").strip(),
+                 (get_config(store, "transcripts_path") or "").strip()):
+        if cand:
+            # same off-sentinels dream honors (consolidate.py) — an operator
+            # who disabled transcript scanning disabled it here too
+            return (None if cand.lower() in ("off", "none", "no", "false", "0")
+                    else cand)
+    return DEFAULT_TRANSCRIPTS
 
 
 def report(store, *, transcripts: str | None = None,

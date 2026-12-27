@@ -3,6 +3,7 @@ flag keys SET in a store that no code reads (typo / stale / declarative-only,
 the "L1 was set but never read" class), and guard at dev time that every
 documented dial actually HAS a reader."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import os
 import tempfile
 import unittest

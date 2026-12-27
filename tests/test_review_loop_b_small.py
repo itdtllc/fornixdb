@@ -1,5 +1,6 @@
 """Small repairs from a review: reminder phrases, folder letter case on a
 Mac, a home folder cut at a folder boundary, paths with a space."""
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import sys
 from datetime import datetime
 from pathlib import Path

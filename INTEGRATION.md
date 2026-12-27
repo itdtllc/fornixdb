@@ -83,7 +83,7 @@ contracts are the point.
 | `update_task(task, action, step?, steps?, title?, note?, project?)` | Change one shared task: `add` (create, or add steps), `done` / `reopen` one step, `close` the whole task. | `task add / done / reopen / close` |
 | `review_candidates(discard?, clear?)` | At a checkpoint, list your jotted candidates; promote the keepers into real memories (`remember`/`remember_many`), `discard=[ids]` the rest, or `clear=true` to drop all pending after promoting. | `candidates` |
 | `link(a, b)` | Connect two related memories with a non-destructive `relates` edge — the actionable half of the near-duplicate nudge. (Writing `[[name]]` in a memory already auto-links, so this is for tying to a memory surfaced *after* the fact.) | `link` |
-| `recall_memory(query, when?)` | **Subject axis.** A few words about the *content*; returns the best match (gist first, detail on the winner). Optional `when` window combines subject with time ("that bug last month"). Rows may carry a `[stale Nd]` flag — surface it; it means verify before relying. The same fact duplicated across the agent store and the shared tier answers once (the kept row names its twin). Results honor a `max_chars` context budget (default 4000 on the MCP tools): whole hits best-first, then a `+N more` note. | `recall` / `multi_recall` |
+| `recall_memory(query, when?, project?)` | **Subject axis.** A few words about the *content*; returns the best match (gist first, detail on the winner). Optional `when` window combines subject with time ("that bug last month"). Optional `project` looks only there: name it when you know which project the question is about, because it keeps similar rows of other projects out (a name that finds nothing falls back to all projects, and says so). Rows may carry a `[stale Nd]` flag — surface it; it means verify before relying. The same fact duplicated across the agent store and the shared tier answers once (the kept row names its twin). Results honor a `max_chars` context budget (default 4000 on the MCP tools): whole hits best-first, then a `+N more` note. | `recall` / `multi_recall` |
 | `recall_timeline(when)` | **Time axis.** A natural time phrase — "last night", "yesterday", "june 5" — returns every memory in that window. Future phrases work too ("tomorrow", "upcoming"): reminder rows carry their due time as `event_time`, so "what's coming up?" is just the timeline read forward. | `timeline` / `multi_timeline` + `timeparse` |
 | `remind_me(what, when, urgent?)` | **Prospective memory** — remembering to *remember*. Store an intention with a due time ("remind me tomorrow morning to talk to Joe about his vacation plans"); the host's natural heartbeat (each chat turn, a voice loop's idle tick, session start) polls `due()` and delivers it when the clock arrives — exactly once, `delivered_at` is the tombstone. `urgent=true` nags instead: re-delivered every `nag_interval_minutes` (default 5) up to `nag_max_attempts` (default 6); the host calls `ack()` on every owner turn — the owner responding with *anything* after a delivery is the acknowledgment (observable, never model-interpreted) — and an exhausted, unanswered urgent reminder resurfaces at next session start (`unacknowledged()`, which re-arms it). `when` is natural: "in 20 minutes", "today at 5pm", "friday at 3pm", "monday morning", ISO. Due times are kept as the computer's local clock time, so on the two nights a year the clocks change, a reminder set shortly before the change can come up to an hour early or late. The host owns the clock, the store owns the intentions — FornixDB never runs scheduler threads on the host's behalf. | `prospective.remind` / `due` / `ack` / `unacknowledged` / `upcoming` + `timeparse.parse_due` |
 | `list_memories()` | Titles + one-line hooks of everything saved (exclude episodic session rows — see below). | live-rows query |
@@ -142,7 +142,7 @@ the reads are `recall`, `timeline`, `show`, `lineage`, `brief`, `topics`, `stats
 `secrets-scan`, `errors`, and the reading forms of `task` and `registry`; over MCP, every tool
 that doesn't write. Anything else is never refused, only counted: an answer of any command
 over the limit is noted. Scripts are never stopped. FornixDB treats the caller as an agent
-when `AI_AGENT` or `CLAUDECODE` is set; a script or host can say which it is with
+when `AI_AGENT`, `CLAUDECODE` or `FORNIXDB_SESSION_ID` is set; a script or host can say which it is with
 `FORNIXDB_CALLER=script` or `FORNIXDB_CALLER=agent`. **A program started from an agent's
 shell inherits those variables,** so a monitor or background job an agent launches, that reads
 `--json` answers, should set `FORNIXDB_CALLER=script`; otherwise a large answer reaches it
@@ -290,6 +290,27 @@ reconstructible. Run it on *every* exit path and never let it block shutdown.
   access path.
 - This layer is what makes "what did we do last night?" answerable at all.
 - Reference implementations: the local-agent chat shell stores the session at exit; Claude Code uses a SessionEnd hook running `fornixdb.adapters.claude_code_session_end` (reads the hook JSON on stdin, refreshes in place when a resumed session ends again, always exits 0 — memory capture must never make ending a session look like an error).
+
+### Any other host: a session by commands
+
+An agent that can only run commands gets the same with these. Its host, or the
+agent itself, sets `FORNIXDB_SESSION_ID` first (any text that stays the same
+for the session); `--project` is the project's name.
+
+```bash
+# at the start
+fornixdb brief --project pumps
+fornixdb registry here                     # only where a registry is used
+# while it works
+fornixdb recall "which seal does the north pump take"
+fornixdb store --project pumps --topic seals --gist "The north pump takes seal type B"
+# at the end, and before a long pause: the same name replaces the earlier record
+fornixdb store --project pumps --topic seals --kind episodic \
+    --name "session-${FORNIXDB_SESSION_ID:?}" \
+    --gist "Checked the pumps; the north one leaks, seal ordered" \
+    --detail "what was asked, what was done, what is open"
+fornixdb registry here --ended             # only where a registry is used
+```
 
 ### Interactive — semantic capture
 
@@ -570,7 +591,7 @@ blindly (a high cosine can still be two legitimately distinct memories):
 
 | list | what it is | the AI applies |
 |---|---|---|
-| `resolutions` | an OLDER memory phrased as a task, closed by a NEWER one carrying closure language — direction already known | `supersede old new` (the closure wins), or accept a reviewed pair with `link a b --relation distinct` |
+| `resolutions` | an OLDER memory settled by a NEWER one — direction already known. First those where the newer one says so ("supersedes #12", "correction to #12"; the entry quotes it in `said`), then a task closed by a note carrying closure language | `supersede old new` (the closure wins); `link new old --relation refines` when the newer one changes only a part; or accept a reviewed pair with `link a b --relation distinct` |
 | `contradictions` | same-kind, same-topic pairs — **the headline**: a later fix stored under a different title leaves the stale original live and recallable | `supersede` the outdated one, or `link a b --relation distinct` to accept a reviewed pair (not proposed again unless you `unlink` it) |
 | `merges` | near-duplicates | `supersede` the weaker (or `set-gist` a merged gist) |
 | `reality` | a live memory points at a file under this home that no longer exists | fix/supersede, or accept with `tag <id> reality-ok` (`untag` takes it back if you accepted too fast) |
@@ -692,7 +713,8 @@ on the computer reads it.
   when it is down or runs on demand, and sessions that are not members. Read it
   first when you start cold. `registry here` says which member this session is.
 - An entry is one member in one **location**: a path of places, outermost
-  first (`--place computer=laptop --place folder=~/work/transcriber`). The same
+  first (`--place computer=laptop --place folder=~/work/transcriber`; a new
+  entry with a folder and no computer is listed on this one). The same
   thing in two places is two entries sharing a **super identity** (`--super
   transcriber`); a lookup shows them as one answer with each place beneath it.
   One super identity has at most one member in one place. Each entry has a
@@ -714,6 +736,23 @@ on the computer reads it.
   "state not known from this computer". A second session at a member's
   location is listed as not a member, "nothing tells them apart", and never
   takes its identity.
+- **An agent of any other host** names its session itself: set
+  `FORNIXDB_SESSION_ID` (any text that stays the same for the session) in the
+  environment its commands run in, and `FORNIXDB_SESSION_NAME` if two of them
+  share a folder. `registry here` is then its sign of life as well as its
+  answer: run it when the session starts and now and then while it works, and
+  `registry here --ended` as it closes. An agent that has only the MCP tools
+  needs neither: give the variable (and the project's folder) to the MCP server
+  the host starts, and each tool call is the sign of life, the closed connection
+  the end; `startup_context` then says which member it is. Two servers started with
+  the same id are one session: when one closes, the session counts as ended until
+  the other is used again. A host that kills the server instead of closing the
+  connection leaves the session listed as running for up to 12 hours. What it stores in the registry, its
+  goals and its tasks carry that identity, and it is never taken for the owner
+  at a terminal. A program it starts inherits the variable; clear it for
+  another agent. Keep the same id when a session is restarted: one that stopped
+  without `--ended` keeps its place for 12 hours, or until `registry here
+  --ended` is run with its old id.
 - `--run always|on-demand`, `--start "..."` and `--stop "..."` say how a member
   runs and how to start or stop it, in a line an agent can carry out.
   FornixDB itself never starts or stops anything.

@@ -435,6 +435,13 @@ DECAY_HALFLIFE = {"episodic": 45.0, "semantic": 120.0, "reference": 180.0,
                   "feedback": 365.0}
 DECAY_FLOOR = {"episodic": 0.05, "semantic": 0.15, "reference": 0.15,
                "feedback": 0.35}
+# Ranking alone does not let age push a memory lower than this (or than what it
+# was stored with, when that is less). At 0.05 an event nobody had listed for a
+# few months lost to rows that matched the question less well, and listing a row
+# is what refreshes it, so it could not come back. Measured 2026-12-25: right
+# answer in the top five 34 -> 36 of 36; 45 real recalls unchanged. What to
+# compress or prune still goes by the full decay.
+RANK_SALIENCE_FLOOR = 0.30
 
 # B4 (security assessment 2026-06-12): sources whose content was ingested by
 # machinery with no owner review — transcript back-fill and SessionEnd capture
@@ -454,6 +461,29 @@ _NOT_AN_EARLIER_CAPTURE = (
     "m.source = 'claude-code-transcript' AND EXISTS (SELECT 1 FROM memory n "
     "WHERE n.id = m.superseded_by AND n.session_id = m.session_id "
     "AND n.source = m.source))")
+
+# The brief goes further: any record of a session that a newer record of the
+# same project replaced is left out, whoever wrote it. The newer one says it all, and the line would
+# only cost the reader context. By time (`timeline`) both are still listed.
+_NOT_A_REPLACED_RECORD = (
+    "NOT EXISTS (SELECT 1 FROM memory n WHERE n.id = m.superseded_by "
+    "AND n.kind = 'episodic' "
+    "AND LOWER(COALESCE(n.project, '')) = LOWER(COALESCE(m.project, '')))")
+
+# How a captured session's gist ends when the owner asked nothing in it: another
+# agent or a restart tool opened it and it worked on by itself. It gives a time
+# span and a transcript, no content, so the brief lists every other row first.
+NO_REQUEST = "no request from the owner"
+# IS, not =: a row with no source must give 0 here, not NULL
+_NO_REQUEST_ROW = ("(m.source IS 'claude-code-transcript' AND "
+                   f"m.gist LIKE '%: {NO_REQUEST}')")
+
+
+def without_request(row) -> bool:
+    """_NO_REQUEST_ROW for a row already read."""
+    return (row["source"] == "claude-code-transcript"
+            and (row["gist"] or "").endswith(f": {NO_REQUEST}"))
+
 
 
 class FrozenStoreError(RuntimeError):
@@ -881,6 +911,8 @@ class MemoryStore:
     def link(self, memory_id: int, related_id: int, relation: str = "relates") -> None:
         if relation not in RELATIONS:
             raise ValueError(f"relation must be one of {RELATIONS}")
+        if memory_id == related_id:
+            raise ValueError("a memory cannot link to itself")
         self._check_writable()
         self._refresh_journal()
         with self.write_txn() as conn:
@@ -1806,7 +1838,8 @@ class MemoryStore:
         except (ValueError, TypeError):
             age_days = 365
         recency = RECENCY_WEIGHT * math.exp(-age_days / RECENCY_HALFLIFE_DAYS)
-        eff = self.effective_salience(row, now)
+        eff = max(self.effective_salience(row, now),
+                  min(float(row["salience"]), RANK_SALIENCE_FLOOR))
         return (relevance * (1 + SALIENCE_WEIGHT * eff + self._usefulness(row))
                 + recency)
 
@@ -2374,7 +2407,7 @@ class MemoryStore:
         # The rows it pushes out are counted, not dropped silently.
         cap = recent_per_project if (not project and recent_per_project) else 0
         rank = ("ROW_NUMBER() OVER (PARTITION BY LOWER(COALESCE(m.project, '')) "
-                "ORDER BY m.event_time DESC)") if cap else "0"
+                f"ORDER BY {_NO_REQUEST_ROW}, m.event_time DESC)") if cap else "0"
         # The project this session is IN leads the list and gets half of it:
         # by newest-first alone, a busy automated consumer's latest rows headed
         # every other project's pickup (2026-10-14: a session's brief opened
@@ -2390,13 +2423,21 @@ class MemoryStore:
         # two, its slots were log lines (2026-10-19: one consumer wrote 1017 of
         # ~1080 rows in a week; the busiest human-driven project wrote 17).
         # Working IN that project, or filtering to it, shows its rows as usual.
-        volume = {} if not cap else {
-            r["key"]: (r["label"], r["n"]) for r in self.conn.execute(
-                """SELECT MIN(project) AS label,
-                          LOWER(COALESCE(project, '')) AS key, count(*) AS n
-                   FROM memory WHERE kind = 'episodic'
-                     AND event_time >= ? AND event_time <= ?
-                   GROUP BY key""", [since, now_iso])}
+        # Sessions without a request don't count toward the rate: an agent that
+        # is restarted often passed it with 115 of them and 7 real rows
+        # (2026-12-25), and every other project's brief lost those 7.
+        volume, noted = {}, {}
+        if cap:
+            for r in self.conn.execute(
+                    f"""SELECT MIN(m.project) AS label,
+                              LOWER(COALESCE(m.project, '')) AS key, count(*) AS n,
+                              SUM(NOT {_NO_REQUEST_ROW}) AS noted
+                       FROM memory m WHERE m.kind = 'episodic'
+                         AND m.event_time >= ? AND m.event_time <= ?
+                         AND {_NOT_A_REPLACED_RECORD}
+                       GROUP BY key""", [since, now_iso]):
+                volume[r["key"]] = (r["label"], r["n"])
+                noted[r["key"]] = r["noted"]
         bulk_min = max(1, round(BRIEF_BULK_PER_WEEK * days / 7))
         active_keys = set()
         if active_project:
@@ -2404,20 +2445,21 @@ class MemoryStore:
             active_keys = {str(lb).lower() for lb in
                            project_equivalents(self, active_project)}
             active_keys.add(active_project.strip().lower())
-        bulk = [k for k, (_l, n) in volume.items()
+        bulk = [k for k, n in noted.items()
                 if n >= bulk_min and k not in active_keys]
         bw = (f"AND LOWER(COALESCE(m.project, '')) NOT IN "
               f"({', '.join('?' * len(bulk))})") if bulk else ""
         rows = self.conn.execute(
             f"""SELECT * FROM (
-                    SELECT m.*, {rank} AS _rn, {active} AS _act FROM memory m
+                    SELECT m.*, {rank} AS _rn, {active} AS _act,
+                           {_NO_REQUEST_ROW} AS _bare FROM memory m
                     WHERE m.kind = 'episodic' AND m.event_time >= ?
-                      AND m.event_time <= ? AND {_NOT_AN_EARLIER_CAPTURE} {pw} {bw})
+                      AND m.event_time <= ? AND {_NOT_A_REPLACED_RECORD} {pw} {bw})
                 WHERE ? = 0 OR _rn <= (CASE WHEN _act = 1 THEN ? ELSE ? END)
-                ORDER BY _act DESC, event_time DESC LIMIT ?""",
+                ORDER BY _act DESC, _bare, event_time DESC LIMIT ?""",
             [*ap, since, now_iso, *pp, *bulk, cap, acap, cap,
              recent_limit]).fetchall()
-        recent = [{**{k: r[k] for k in r.keys() if k not in ("_rn", "_act")},
+        recent = [{**{k: r[k] for k in r.keys() if k not in ("_rn", "_act", "_bare")},
                    "in_active_project": bool(r["_act"])} for r in rows]
         recent_folded: dict[str, int] = {}
         if cap:

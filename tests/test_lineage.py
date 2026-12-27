@@ -8,6 +8,7 @@ cover the walk itself and the two ways it can quietly lie: reporting a
 tombstoned ancestor as the current row, and dropping a merged branch.
 """
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import unittest
 
 from fornixdb.core import MemoryStore

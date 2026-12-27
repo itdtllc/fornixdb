@@ -4,6 +4,7 @@ and NO ML dependency — `grab`, `clock`, `sleep`, `encode`, and `open_image`
 are all injectable, and the CLI test patches the adapters with fakes, so the
 whole loop is exercised deterministically the way test_watchloop already does.
 """
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import contextlib
 import io
 import math

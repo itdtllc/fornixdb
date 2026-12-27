@@ -1,5 +1,6 @@
 """Schema v2: name in FTS + chunked detail embeddings (eval-found gaps)."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import tempfile
 import unittest
 from pathlib import Path

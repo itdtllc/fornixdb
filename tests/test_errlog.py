@@ -2,6 +2,7 @@
 background program, an MCP call — is still written down beside the store and
 read back by `brief`, `doctor` and `errors`."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import io
 import json
 import os

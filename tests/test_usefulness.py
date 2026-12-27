@@ -4,6 +4,7 @@ durable and query-INDEPENDENT — it raises a memory's ranking everywhere (scale
 by relevance, so it never lifts an irrelevant row), reinforces it against
 staleness, and surfaces in the session-start usefulness rollup."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import unittest
 
 from fornixdb.core import (MemoryStore, FrozenStoreError, USEFULNESS_WEIGHT,
@@ -146,6 +147,31 @@ class TestUsefulnessRollup(unittest.TestCase):
         b = self.s.brief()
         self.assertIn("useful", b)
         self.assertEqual(b["useful"][0]["id"], m)
+
+    def test_brief_text_leaves_the_useful_list_out(self):
+        # its rows went unused in 411 sessions; the data stays in --json
+        import contextlib
+        import io
+        import os
+        import tempfile
+        from fornixdb.adapters.mcp_server import FornixMCP
+        from fornixdb.cli import main
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "m.db")
+            store = MemoryStore(db)
+            store.mark_helpful(store.store("budget note", name="m"))
+            store.close()
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                main(["--db", db, "brief"])
+            here = FornixMCP(db, shared=False)
+            try:
+                startup = here.startup_context()
+            finally:
+                here.store.close()
+        for text in (out.getvalue(), startup):
+            self.assertIn("budget note", text)
+            self.assertNotIn("most useful", text)
 
 
 if __name__ == "__main__":

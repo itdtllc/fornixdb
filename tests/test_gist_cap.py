@@ -6,6 +6,7 @@ is enforced in core.store rather than at each call site, for the same reason the
 project label is folded there: otherwise the next writer reintroduces the wall
 of text. Nothing is lost — the overflow moves into detail, where `show` reads it.
 """
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import unittest
 
 from fornixdb.core import GIST_MAX_CHARS, MemoryStore, split_gist

@@ -10,9 +10,11 @@ Backups are plain SQLite files, exactly as sensitive as the store itself. Keep
 the backup folder on an encrypted disk (FileVault, BitLocker, LUKS), and encrypt
 any copy that leaves the machine.
 
-Restore is a file copy with the server stopped: put the backup back at the
-store's path (and auth.db beside it, if you backed that up), then start again.
-`verify()` reports what a backup holds before you trust it.
+`put_back()` restores a store from a copy. Never copy the file over by hand: a
+`-wal` file left beside the old store is read into the new one and damages it.
+`verify()` reports what a backup holds before you trust it. With a server, stop
+it first. Its auth.db is not a store: with the server stopped, move the old one
+away with its -wal and -shm, then copy the backup to its place.
 """
 
 from __future__ import annotations
@@ -35,8 +37,9 @@ def _copy(src: Path, dest: Path) -> int:
     """Copy one database. Detail that a store keeps in archive files beside it
     is folded into the copy, so one file restores everything. Returns how many
     memories' archive file was missing."""
-    from .db import _restrict_to_owner_path
+    from .db import _restrict_to_owner_path, refuse_emptied
     from .tiers import fold_cold
+    refuse_emptied(src)
     tmp = dest.with_name(dest.name + ".part")
     if tmp.exists():
         tmp.unlink()
@@ -102,7 +105,9 @@ def backup(sources: list[Path], dest_dir: Path, *, keep: int = 14,
 def verify(path: Path) -> dict:
     """What a backup holds: integrity, and row counts for the tables a person
     would check before restoring (memories, live ones, clients)."""
+    from .db import refuse_emptied
     path = Path(path).expanduser()
+    refuse_emptied(path)
     c = sqlite3.connect(_ro_uri(path), uri=True)
     try:
         info = {"path": str(path), "integrity": c.execute(
@@ -123,3 +128,86 @@ def verify(path: Path) -> dict:
         return info
     finally:
         c.close()
+
+
+class PutBackRefused(RuntimeError):
+    """Nothing was changed; the message says why."""
+
+
+def _in_use(db: Path) -> bool:
+    """Is a healthy store open somewhere else? Every connection to a store in
+    WAL mode, idle or not, keeps the journal mode from changing. A damaged one
+    is not asked: SQLite would clear away its -wal, which can hold the newest
+    memories."""
+    from .db import _is_damaged
+    if _is_damaged(db):
+        return False
+    try:
+        c = sqlite3.connect(db.resolve().as_uri() + "?mode=rw", uri=True, timeout=0.5)
+    except sqlite3.Error:
+        return False
+    try:
+        c.execute("PRAGMA journal_mode = DELETE").fetchone()
+        return False
+    except sqlite3.DatabaseError as e:
+        return "locked" in str(e).lower()
+    finally:
+        c.close()
+
+
+def put_back(copy: Path, db: Path, *, now: datetime | None = None) -> dict:
+    """Make `copy` the store at `db`. The files that are there now are moved
+    aside, never deleted: the store with its -wal and -shm, which must not stay
+    beside the copy. Raises PutBackRefused before anything is changed; when the
+    last step fails, the old files are moved back.
+    Returns {"aside": [paths], "memories": n, "missing": memories whose archived
+    detail the backup does not hold}."""
+    from .db import both_places
+    copy, db = Path(copy).expanduser(), Path(db).expanduser()
+    places = both_places(db)
+    db = places[-1]                         # behind a link: the real file is replaced
+    if not copy.is_file():
+        raise PutBackRefused(f"no file at {copy}")
+    if db.exists() and copy.resolve() == db.resolve():
+        raise PutBackRefused(f"{copy} is the store itself, not a copy of it")
+    try:
+        info = verify(copy)
+    except sqlite3.DatabaseError as e:
+        raise PutBackRefused(f"{copy} cannot be used as a backup: {e}") from e
+    if info["integrity"] != "ok":
+        raise PutBackRefused(f"{copy} is damaged itself: {info['integrity'][:200]}")
+    if "memories" not in info:
+        raise PutBackRefused(f"{copy} holds no memories: it is not the backup of a store")
+    if db.is_file() and _in_use(db):
+        raise PutBackRefused(f"{db} is open in another program. Close every AI app and "
+                             "session that uses it (and stop the server), then try again")
+    db.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    stamp = (now or datetime.now()).strftime(_STAMP)
+    new = db.with_name(f"{db.name}.new-{stamp}")
+    part = new.with_name(new.name + ".part")
+    if new.exists() or part.exists():
+        raise PutBackRefused(f"{new} is there already; try again")
+    try:
+        missing = _copy(copy, new)          # checked again, owner-only
+    except (OSError, RuntimeError, sqlite3.Error) as e:     # such as a full disk
+        for f in (new, part):
+            f.unlink(missing_ok=True)
+        raise PutBackRefused(f"the backup could not be copied to {db.parent}: {e}") from e
+    moved: list[tuple[Path, Path]] = []
+    try:
+        for f, end in [(db, "")] + [(p.with_name(p.name + end), end)
+                                    for p in places for end in ("-wal", "-shm")]:
+            if f.exists():
+                to = f.with_name(f"{f.name.removesuffix(end)}.aside-{stamp}{end}")
+                if to.exists():
+                    raise FileExistsError(17, "is there already; try again", str(to))
+                os.replace(f, to)
+                moved.append((f, to))
+        os.replace(new, db)
+    except OSError as e:
+        for f, to in reversed(moved):
+            os.replace(to, f)
+        new.unlink(missing_ok=True)
+        raise PutBackRefused(f"{e.filename}: {e.strerror}. Everything is as it was. Is the "
+                             "store open in another program?") from e
+    return {"aside": [to for _, to in moved], "memories": info["memories"], "missing": missing}

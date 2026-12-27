@@ -181,6 +181,27 @@ def known_project_for_cwd(store, cwd: str | None = None) -> str | None:
     return project_canon_map(store).get(_norm(name))
 
 
+GOALS_FILE = "GOALS.md"
+
+
+def goals_file(cwd: str | None = None) -> str | None:
+    """The project's GOALS.md: in the working directory or a folder above it, up
+    to the repository's root. Only its path; nothing here reads it."""
+    import os
+    from pathlib import Path
+    try:
+        here = Path(cwd or os.getcwd()).resolve()
+        home = Path.home().resolve()
+        for folder in (here, *here.parents):
+            if (folder / GOALS_FILE).is_file():
+                return str(folder / GOALS_FILE)
+            if folder == home or (folder / ".git").exists():
+                return None
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
 # A gist that names its project usually OPENS with it ("Garden 2026-05-01: …",
 # "2026-05-01: Garden …"). Skip one leading date (with an optional time/range
 # tail and a colon), then look at the first few words.

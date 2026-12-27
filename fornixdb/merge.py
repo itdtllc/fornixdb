@@ -44,7 +44,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .db import _setup
+from .db import _setup, refuse_emptied
 from .tiers import DetailReader, fold_cold
 
 _UUID_KEY = "store_uuid"
@@ -105,6 +105,7 @@ def _snapshot(path: Path, sync: bool = False) -> sqlite3.Connection:
     """A private, consistent, in-memory copy of the source, brought up to the
     current schema. Reading the copy means the merge never migrates, locks
     for long, or otherwise writes to the source store."""
+    refuse_emptied(path)
     src = sqlite3.connect(str(path))
     try:
         mem = sqlite3.connect(":memory:")
@@ -136,6 +137,7 @@ def _source_identity(path: Path, dry_run: bool = False) -> str:
     source can't be written (read-only media), fall back to an id derived from
     its oldest rows, which is stable across copies of the same store. A dry run
     writes nothing: a store with no id yet was never merged anywhere."""
+    refuse_emptied(path)
     conn = sqlite3.connect(str(path))
     try:
         if dry_run:

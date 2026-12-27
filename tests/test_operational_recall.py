@@ -3,6 +3,7 @@ needs. A name is a handle that versions (a second write supersedes), topics
 filter, `order="recent"` answers "have I done this lately?", and writes and
 the brief pick up the project of the directory they run in."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import json
 import os
 import tempfile

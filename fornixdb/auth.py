@@ -32,6 +32,7 @@ token presented twice means it leaked, so the whole grant is revoked.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import ipaddress
@@ -46,6 +47,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, urlsplit
+
+from .db import refuse_emptied, without_disk_wait
 
 ACCESS_TTL = 3600                 # 1 hour
 REFRESH_TTL = 30 * 86400          # 30 days, rolling
@@ -315,10 +318,14 @@ class AuthStore:
         # thread-per-request server never piles up handles (see MemoryStore)
         self._conns: list = []
         self._conns_lock = threading.Lock()
+        refuse_emptied(self.path, back="Stop the server and move both to a safe place. Then copy "
+                       "your backup of this file here, or set the server up again: "
+                       "fornixdb server init")
         creating = not self.path.exists()
         if creating:
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.conn.executescript(_SCHEMA)
+        with without_disk_wait(self.conn, new_store=True) if creating else contextlib.nullcontext():
+            self.conn.executescript(_SCHEMA)
         # 1.12.0.dev4 and earlier kept ONE global lock that any stranger could
         # trip; it is replaced by per-source backoff, so its keys are dropped.
         with self.conn:
@@ -968,7 +975,8 @@ class AuthStore:
         if (not row or row["revoked"] or row["crevoked"]
                 or (row["expires"] is not None and row["expires"] < now)):
             raise AuthError("invalid_token", "missing, expired or revoked token")
-        with self.conn:
+        # on every request, and only a note: a sync should not wait for the disk for it
+        with without_disk_wait(self.conn), self.conn:
             self.conn.execute("UPDATE client SET last_seen = ?, last_ip = ?, "
                               "calls = calls + 1 WHERE client_id = ?",
                               (now, ip, row["client_id"]))
@@ -1041,8 +1049,9 @@ class AuthStore:
     def check_pass(self, value, client_id: str) -> dict | None:
         """The sender a pass belongs to, on the login it was given to. None for
         one that is unknown, ended, or unused for SENDER_IDLE."""
-        if not isinstance(value, str) or not value:
-            return None
+        value = value.strip() if isinstance(value, str) else ""     # pasted with a space
+        if not value or not value.isascii():
+            return None                     # every pass we give out is plain ASCII
         now = _now()
         r = self.conn.execute(
             "SELECT sender_id, name FROM sender WHERE pass_hash = ? AND client_id = ? "

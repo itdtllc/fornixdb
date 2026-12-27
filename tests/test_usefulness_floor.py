@@ -4,6 +4,7 @@ recalls, and that signal nudges the per-memory relevance floor — a proven-usef
 memory surfaces a touch more easily, a memory pushed over and over but never used
 goes quiet. Reversible via `config usefulness_floor_adapt off`."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import os
 import unittest
 

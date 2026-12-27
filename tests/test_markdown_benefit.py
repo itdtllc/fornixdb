@@ -3,6 +3,7 @@ answer a section-scoped question from far fewer tokens than the whole-doc blob
 it replaces, at an equal-or-better hit rate. If that ever stops being true,
 this test fails — the feature would no longer be earning its place."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import unittest
 from pathlib import Path
 

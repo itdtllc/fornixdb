@@ -3,6 +3,7 @@ with distinctive needles buried in them and asserts recall still finds the
 needles (keyword-only, so it needs no embedder in CI). The heavy, vector-backed
 version is examples/scale_recall_test.py — this just guards the path."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import os
 import tempfile
 import unittest

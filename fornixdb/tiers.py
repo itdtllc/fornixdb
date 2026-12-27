@@ -84,7 +84,9 @@ def cold_file(location: str, db_path: str | Path, beside_only: bool = False) -> 
     `beside_only` is for a store file somebody handed over: a path written in
     it is not a reason to open that file here."""
     name = location.replace("\\", "/").rsplit("/", 1)[-1]     # written on any system
-    here = archive_dir_for(db_path) / name
+    from .db import both_places
+    beside = [archive_dir_for(p) / name for p in both_places(db_path)]
+    here = next((f for f in beside if f.is_file()), beside[0])
     return here if beside_only or here.is_file() else Path(location)
 
 

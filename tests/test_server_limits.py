@@ -2,6 +2,7 @@
 send the browser, what each kind of login may change, what stored text looks
 like when it is listed, and what one login can use up."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import contextlib
 import hashlib
 import io
@@ -309,7 +310,9 @@ class TestIntroducedOnly(Case):
             self.assertEqual(st, 403, argv)
             self.assertIn("no memory tool does it", out["error"])
             self.assertNotIn("pass", out["error"])
-        for argv in (["supersede", old, new],
+        for argv in (["supersede", old, new], ["supersede", "gate", new],
+                     ["store", "--gist", "It never opens", "--supersedes", old],
+                     ["store", "It never opens", "--supersedes", "gate"],
                      ["store", "--gist", "It never opens", "--name", "gate"]):
             st, out = self.run_cli(*argv, tok=self.app)
             self.assertEqual(st, 403, argv)

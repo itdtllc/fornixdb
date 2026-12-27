@@ -1,6 +1,7 @@
 """The capability registry: exact limits, loose matching, owner-only confirmation,
 text kept as data, and tables that never travel with merge or sync."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import contextlib
 import io
 import json
@@ -659,6 +660,21 @@ class UpgradeTest(RegCase):
         self.assertEqual(tables, [tuple(r) for r in self.conn.execute(
             "SELECT name, sql FROM sqlite_master")])
 
+    def test_a_joined_name_is_found_by_its_words(self):
+        self.add("ada", "GardenPlanner: beds and seeds through the year")
+        self.add("bob", "turns speech into text")
+        def found():
+            return [p["name"] for p in cap.find(self.conn, "a fault in the planner")["providers"]]
+        self.assertEqual(found(), ["ada"])
+        self.assertEqual(cap._split_names("GardenPlanner GardenPlanner HTTP iPhone Ada"),
+                         ["Garden Planner"])
+        # an index made by an older version is made again, once
+        with self.conn:
+            self.conn.execute("UPDATE reg_fts SET text = 'ada GardenPlanner beds'")
+            self.conn.execute("DELETE FROM meta WHERE key = 'registry_search_text'")
+        self.assertEqual(found(), ["ada"])
+        self.assertTrue(cap._upgraded(self.conn))
+
     def test_older_reader_still_writes(self):
         self.add("t", "turns speech into text", location=["computer=box"])
         # what a stage 1 FornixDB does: its own columns only
@@ -672,6 +688,33 @@ class UpgradeTest(RegCase):
         p = cap.get(self.conn, "legacy")     # and the next new reader fills it in
         self.assertTrue(p["uid"])
         self.assertNotEqual(p["uid"], cap.get(self.conn, "t")["uid"])
+
+
+class OwnProfileTest(StepACase):
+    def test_a_member_with_a_bare_entry_is_told_in_its_own_session_only(self):
+        from fornixdb import registry_run as rr
+        self.member(purpose="Speech desk")
+        cap.beat(self.conn, self.facts(), "s1")
+        line = rr.own_profile_line(self.conn, "s1")
+        self.assertIn('your entry tx says only "Speech desk"', line)
+        self.assertIn("registry set tx --good-at", line)
+        for other in ("s2", None, ""):
+            self.assertIsNone(rr.own_profile_line(self.conn, other))
+        cap.end(self.conn, "s1")
+        self.assertIsNone(rr.own_profile_line(self.conn, "s1"))
+
+    def test_either_field_ends_it(self):
+        from fornixdb import registry_run as rr
+        for n, kw in enumerate(({"good_at": "long recordings"},
+                                {"examples": ["write down this interview"]})):
+            self.member(f"tx{n}", ("tx", "other")[n], **kw)
+            cap.beat(self.conn, self.facts(("tx", "other")[n]), f"s{n}")
+            self.assertIsNone(rr.own_profile_line(self.conn, f"s{n}"), kw)
+
+    def test_no_registry_no_line(self):
+        from fornixdb import registry_run as rr
+        self.assertIsNone(rr.own_profile_line(None, "s1"))
+        self.assertIsNone(rr.own_profile_line(self.conn, "s1"))
 
 
 class TwinsTest(StepACase):

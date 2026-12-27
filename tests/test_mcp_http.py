@@ -2,6 +2,7 @@
 reachable without a token, OAuth works the way MCP clients drive it, and a
 remote client can do less than a local one."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import base64
 import hashlib
 import json
@@ -74,7 +75,8 @@ class ServerCase(unittest.TestCase):
         self.base = f"http://127.0.0.1:{port}"
         self.auth.set("public_url", self.base)
         self.hub.allowed_origins = {self.base}
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(target=self.srv.serve_forever, args=(0.02,),
+                         daemon=True).start()
 
     def tearDown(self):
         self.srv.shutdown()

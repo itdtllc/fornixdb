@@ -4,6 +4,7 @@ The point of these tests is the DURABILITY. Every connect re-registers, so a
 forget that only deletes the registry entry is undone the moment anything opens
 that file again. That is the same failure shape as a redemption reversed by the
 next suppression scan, and it is the case worth guarding."""
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import contextlib
 import io
 import json

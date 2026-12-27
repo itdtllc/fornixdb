@@ -1,5 +1,6 @@
 """L5 parallel multi-domain activation — the field and its settling."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import os
 import tempfile
 import unittest

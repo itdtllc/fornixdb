@@ -1,5 +1,6 @@
 """The stdio server speaks MCP revision 2026-07-28 (no handshake: every
 request names its version in `_meta`) beside the older `initialize` way."""
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import json
 import os
 import subprocess

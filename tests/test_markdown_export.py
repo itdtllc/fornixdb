@@ -7,6 +7,7 @@ Alternate Data Stream: the visible file is 0 bytes and the real content is
 written to a hidden stream that normal tooling never reads back. These tests
 pin the fix so the regression can't return."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import re
 import unittest
 

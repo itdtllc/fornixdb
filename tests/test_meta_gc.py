@@ -4,6 +4,7 @@ One set of these lands per session (which memories it was pushed, where its
 cadence stood, which project it pinned) and nothing ever removed them, so on a
 lived-in store they outnumbered real configuration roughly twenty to one.
 """
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import unittest
 from datetime import datetime, timedelta
 

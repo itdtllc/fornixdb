@@ -2,6 +2,7 @@
 framing, idle connections, single-use codes and refresh tokens under races,
 and clients that never carry a token through a redirect."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import json
 import os
 import socket
@@ -145,7 +146,8 @@ class TestClientsDontFollowRedirects(unittest.TestCase):
     def setUp(self):
         _Redirector.seen = []
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), _Redirector)
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(target=self.srv.serve_forever, args=(0.02,),
+                         daemon=True).start()
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
 
     def tearDown(self):

@@ -4,6 +4,7 @@ place. Pure and injectable — no camera, no screen, no VLM: real keyframe files
 are written to a temp dir and the captioner is a plain callable, the same way
 test_watchloop drives the loop deterministically.
 """
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import contextlib
 import io
 import json

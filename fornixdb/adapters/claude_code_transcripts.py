@@ -27,7 +27,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .. import clock
-from ..core import MemoryStore
+from ..core import NO_REQUEST, MemoryStore
 from ..proactive import active_project_from_cwd
 
 MAX_GIST_PROMPT = 140
@@ -111,6 +111,21 @@ def _is_sign_off(text: str) -> bool:
             and bool(_SAVE.search(text)))
 
 
+# A restart tool opens the new session with a tagged line that points at a
+# handoff file. The tool typed it, not the owner, and it is the same every time.
+_RESTART = re.compile(r"\[[^\]\n]{2,40}\] .{0,60}\b(?:previous|earlier|last) session\b",
+                      re.I)
+_HANDOFF_FILE = re.compile(r"[\w.-]*handoff[\w.-]*\.(?:md|txt)\b", re.I)
+
+
+def _handoff_of(text: str) -> str | None:
+    """The handoff file's name when `text` is a restart tool's opening line."""
+    if not _RESTART.match(text):
+        return None
+    m = _HANDOFF_FILE.search(text)
+    return m.group(0) if m else None
+
+
 def _is_substantive(text: str) -> bool:
     return len(text.split()) >= 3 and not _is_sign_off(text)
 
@@ -131,7 +146,7 @@ def summarize_session(path: Path) -> dict | None:
     first_ts = last_ts = None
     branch = cwd = None
     user_prompts: list[str] = []
-    opened_by = None
+    opened_by = handoff = None
     assistant_turns = 0
 
     with path.open(encoding="utf-8") as fh:
@@ -151,16 +166,20 @@ def summarize_session(path: Path) -> dict | None:
                 branch = d.get("gitBranch") or branch
                 cwd = d.get("cwd") or cwd
                 if _is_harness_entry(d):
-                    if not user_prompts and opened_by is None:
+                    if not (user_prompts or opened_by or handoff):
                         opened_by = _peer_name(d)
                     continue  # not the owner's words — never ingested (B2)
                 text = _text_of(content)
+                if not user_prompts and handoff is None:
+                    handoff = _handoff_of(text.strip())
+                    if handoff:
+                        continue
                 if _is_real_prompt(text):
                     user_prompts.append(" ".join(text.split()))
             elif d.get("type") == "assistant" and not d.get("isSidechain"):
                 assistant_turns += 1
 
-    if not first_ts or not (user_prompts or opened_by):
+    if not first_ts or not (user_prompts or opened_by or handoff):
         return None  # empty / non-conversation file
     closing = next((p for p in reversed(user_prompts[1:]) if _is_substantive(p)),
                    None)
@@ -177,6 +196,7 @@ def summarize_session(path: Path) -> dict | None:
         "closing_prompt": closing,
         "prompts": user_prompts,
         "opened_by": opened_by,
+        "handoff": handoff,
     }
 
 
@@ -186,11 +206,12 @@ def compose_session(s: dict, path: Path, fallback_dir=None) -> tuple[str, str]:
     head = (f"Session {s['started'][:10]} ({s['user_turns']} user turns"
             + (f", branch {s['branch']}" if s["branch"] else "")
             + (f", opened by a message from {s['opened_by']}"
-               if s["opened_by"] else "") + ")")
+               if s["opened_by"] else "")
+            + (f", continued from {s['handoff']}" if s["handoff"] else "") + ")")
     if s["first_prompt"]:
         gist = f"{head}: {_clip(s['first_prompt'], MAX_GIST_PROMPT)}"
     else:
-        gist = f"{head}: no request from the owner"
+        gist = f"{head}: {NO_REQUEST}"
     if s["closing_prompt"]:
         gist += f" — last ask: {_clip(s['closing_prompt'], MAX_GIST_CLOSING)}"
 
@@ -202,6 +223,8 @@ def compose_session(s: dict, path: Path, fallback_dir=None) -> tuple[str, str]:
     if s["opened_by"]:
         parts.append(f"Opened by a message from {s['opened_by']} "
                      "(another session's words; not stored).")
+    if s["handoff"]:
+        parts.append(f"Continued from a handoff file: {s['handoff']}")
     if s["first_prompt"]:
         parts.append(f"Opening request:\n{s['first_prompt'][:MAX_DETAIL_PROMPT]}")
     if s["closing_prompt"]:

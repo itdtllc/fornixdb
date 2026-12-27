@@ -1,5 +1,6 @@
 """The background sync timer: launchd / Task Scheduler / crontab, driven
 through a fake `run` so no test touches the real system timer."""
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import io
 import os
 import plistlib

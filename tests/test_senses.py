@@ -3,6 +3,7 @@ source_ref pointer); sound's non-speech lane is REQUIRED (a beep means
 something); watch and feel are live loops (watch delegates to watchloop via the
 Mac adapters, feel to feelloop)."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import tempfile
 import unittest
 from pathlib import Path

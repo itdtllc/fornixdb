@@ -1,6 +1,7 @@
 """The salience gate: dense sampling in, sparse commits out — one event per
 scene change, hysteresis re-arm, heartbeat anchors, deterministic and pure."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import unittest
 
 from fornixdb.salience import Decision, SalienceGate, cosine

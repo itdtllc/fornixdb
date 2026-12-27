@@ -1,3 +1,4 @@
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import json
 import tempfile
 import unittest
@@ -219,6 +220,34 @@ def write_session(d, name="abc"):
 class TestTranscriptImport(unittest.TestCase):
     def _write_session(self, d, name="abc"):
         write_session(d, name)
+
+    def test_a_restart_line_is_not_the_owners_request(self):
+        restart = ("[Fresh start] Your previous session in this project was closed. "
+                   "It saved a handoff for you: /tmp/p/handoff_desk_0102.md Read it.")
+        def session(d, *prompts):
+            p = Path(d, "abc.jsonl")
+            p.write_text("\n".join(_transcript_line(
+                "user", f"2026-06-03T12:0{i}:00.000Z", t, cwd="/tmp/p")
+                for i, t in enumerate(prompts)), encoding="utf-8")
+            s = summarize_session(p)
+            return s, compose_session(s, p)[0]
+        with tempfile.TemporaryDirectory() as d:
+            s, gist = session(d, restart, "Fix the login bug please")
+            self.assertEqual((s["user_turns"], s["first_prompt"]),
+                             (1, "Fix the login bug please"))
+            self.assertIn("continued from handoff_desk_0102.md): Fix the login", gist)
+            _, gist = session(d, restart)
+            self.assertNotIn("Fresh start", gist)
+            self.assertIn("no request from the owner", gist)
+            # another session's message after it did not open the session
+            p = Path(d, "abc.jsonl")
+            p.write_text(p.read_text(encoding="utf-8") + "\n" + _transcript_line(
+                "user", "2026-06-03T12:09:00.000Z", "hello", cwd="/tmp/p",
+                origin={"kind": "peer", "name": "desk-7"}), encoding="utf-8")
+            self.assertIsNone(summarize_session(p)["opened_by"])
+            # the owner speaking of an earlier session is still the owner
+            s, _ = session(d, "Read handoff_a.md from the previous session and go on")
+            self.assertEqual(s["user_turns"], 1)
 
     def test_summarize(self):
         with tempfile.TemporaryDirectory() as d:

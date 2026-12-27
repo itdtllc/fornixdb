@@ -1,6 +1,7 @@
 """`fornixdb push`: a machine's store moves into the hosted server over real
 HTTP — chunked, resumable, owner-admin only, and safe to run again."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import json
 import os
 import sqlite3

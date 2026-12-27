@@ -1,6 +1,7 @@
 """The hook after a message to a registry member: says once how to record how it
 went, writes nothing to the registry, and is silent for everything else."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import io
 import json
 import os

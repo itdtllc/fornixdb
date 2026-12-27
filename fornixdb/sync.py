@@ -321,7 +321,8 @@ def _build_delta(conn, ids, dest: Path, uid: str, _setup, closed: bool,
     os.close(fd)
     out = sqlite3.connect(str(dest))
     out.row_factory = sqlite3.Row
-    _setup(out)
+    out.execute("PRAGMA synchronous = OFF")     # used once and deleted: a power cut only
+    _setup(out)                                 # means that it is built again
     try:
         out.execute("INSERT INTO meta(key, value) VALUES ('store_uuid', ?) "
                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (uid,))
@@ -922,8 +923,14 @@ def set_mode(db_path, conn: sqlite3.Connection, new: str) -> bool:
     save(db_path, cfg["url"], cfg["token"], ca_file=cfg.get("ca_file"),
          insecure_lan=bool(cfg.get("insecure_lan")), mode=new)
     if new == "both" and was != "both":
-        _set_meta(conn, sync_down_seq=0)     # fetch all that push mode left there
+        fetch_all_again(conn)                # all that push mode left there
     return was != new
+
+
+def fetch_all_again(conn: sqlite3.Connection) -> None:
+    """Read the server's journal from its start at the next sync. What is here
+    already is recognized; push mode moves the cursor past rows it leaves there."""
+    _set_meta(conn, sync_down_seq=0)
 
 
 def save(db_path, url: str, token: str, *, ca_file: str | None = None,
@@ -971,6 +978,11 @@ def _meta(conn, key: str, default: str | None = None) -> str | None:
 
 
 def _set_meta(conn, **kv) -> None:
+    """Nothing is written when every value is there already: most of a sync's
+    notes repeat the last one's, and each commit waits for the disk."""
+    if not conn.in_transaction and all(
+            _meta(conn, k) == (None if v is None else str(v)) for k, v in kv.items()):
+        return
     with conn:
         for k, v in kv.items():
             if v is None:

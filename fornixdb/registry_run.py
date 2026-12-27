@@ -365,6 +365,28 @@ def brief_line(conn, here: str | None) -> str | None:
             "for the owner: `registry map`")
 
 
+def own_profile_line(conn, session_id: str | None) -> str | None:
+    """One line for the `brief` of a member's own session while its entry says
+    neither what it is good at nor an example: a need in other words than its
+    one-line purpose then finds nobody. Whoever is the member can best say it,
+    and may (a profile is a claim, not a limit). Never raises."""
+    from .core import one_line
+    try:
+        if conn is None or not session_id or not cap.has_registry(conn):
+            return None
+        r = conn.execute(
+            "SELECT p.name, p.purpose FROM reg_state s JOIN reg_provider p "
+            "ON p.id = s.provider_id WHERE s.session_id = ? AND s.ended_at IS NULL "
+            "AND p.status != 'retired' AND COALESCE(p.good_at, '') = '' "
+            "AND COALESCE(p.examples, '[]') = '[]' LIMIT 1", (session_id,)).fetchone()
+    except Exception:
+        return None
+    if r is None:
+        return None
+    return (f'registry: your entry {r[0]} says only "{one_line(r[1], 60)}". Others find you '
+            "by its words: `registry set " + r[0] + ' --good-at "..." --example "..."`')
+
+
 # ------------------------------------------------------------- the keeper's list
 
 def wanted(conn, here: str, computer: str | None = None,

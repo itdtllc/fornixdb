@@ -9,6 +9,107 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.32.0] - 2026-12-26
+
+*Ask about a stretch of time, put a backup back.* Recall by time takes ranges, a backup becomes
+the store again with one command, and a note that corrects an older one is noticed when it is
+stored. Many failures that ended in a Python traceback now say in a sentence what to do.
+Nothing to change in your settings. Update the server before the computers that sync with it.
+
+### Added
+- **Backup:** `backup --put-back FILE` makes a backup the store again. The files there now are moved
+  aside, not deleted. A copy made by hand over a store whose `-wal` file is still there is damaged.
+- **Reminders** understand `in 1.5 hours` and `in 2 months`.
+- **Recall by time** understands ranges (`june to july`, `between dec 28 and jan 3`,
+  `2026-06-01..2026-06-05`), `last year`, `2 months ago`, `past 3 months`, `last weekend`,
+  `20 december`, `fri` and `12/23/2026`. A date such as `1/2/2026` could be two days and is refused.
+- **Consolidation** lists a note that says "supersedes #12", "corrects #12" or "updates #12" while
+  the older note still counts as current. It proposes the replacement; nothing is changed.
+- **Store:** a new memory that says "supersedes #12" or "corrects #12" is told at once when #12
+  still counts as current, with the command that replaces it and the one that marks a correction
+  of only a part (`link NEW OLD --relation refines`). Consolidation leaves such a marked pair alone.
+- **Goals:** if the project's folder has a `GOALS.md`, `brief` names it, so an agent whose list
+  of work runs out can write the next one from the goals. The file itself is not read.
+- **Registry:** a session whose own entry says neither what it is good at nor an example is told so
+  in its `brief`, with the command that adds it. Nobody else sees that line.
+- **An agent with only the MCP tools**, of any host, is seen in the registry while it runs: name its
+  session with `FORNIXDB_SESSION_ID` where the host starts the MCP server.
+- **Speed on Windows:** a new store is created without waiting for the disk at every table, and the
+  server's "last seen" note no longer makes each request wait. Everything else is written as before.
+- **Registry:** a new entry with a folder but no computer is listed on this computer, and says so.
+  Before, no session was ever recognised as it. `registry here` says how to free the place of a
+  session that stopped without `--ended`.
+- **Guide:** INTEGRATION.md has the commands that carry one session of an agent of any host, from
+  start to end. `brief` no longer lists a session record that a newer one replaced.
+- **Doctor** no longer warns about missing Claude Code hooks on a computer without Claude Code.
+- **`memory_value`** (the agent's tool) reads the store's own `transcripts_path`, as the command does.
+- **Any agent host** can name its agent's session with `FORNIXDB_SESSION_ID`: the registry then
+  knows which member it is and that it runs (`registry here`, and `registry here --ended` as it
+  closes), and its goals and tasks carry that identity. Before, only Claude Code sessions had one.
+- **Registry:** `registry here` says which place it looked at when it finds no member there.
+- **Commands** take the forms agents were seen to try: `store "text"` without `--gist`,
+  `store ... --supersedes ID` (checked before anything is stored), and a name in place of a number
+  in `supersede`, `link` and `unlink`.
+- **MCP:** `recall_memory` takes an optional `project`, as `recall --project` does. If nothing is
+  found there it searches all projects and says so.
+- **Commands:** `recall`, `timeline` and `brief` with a `--project` nobody has used say so and name
+  the closest one, instead of only "no memories found".
+
+### Changed
+- **Registry:** a member whose description holds a joined name is found by the words in it:
+  "a fault in the planner" finds the one that keeps GardenPlanner.
+- **Recall:** an old memory nobody had looked at for months could lose to a newer one that matched
+  the question less well. Age now lowers its rank only down to a limit. On the test questions the
+  right answer is in the first five for 36 of 36, before 34. Compression and pruning are unchanged.
+- **Sync:** a sync with nothing new writes to the disk 5 times instead of 13, and one with a new
+  memory 14 times instead of 23, both sides together. This matters where the disk is slow.
+- **Brief:** the "most useful so far" list is gone from `brief` and `startup_context`. A check of
+  411 sessions found no use of it. `brief --json` still has the data.
+
+### Fixed
+- **A store that cannot be used** (damaged, not a database, a folder, read-only, busy for long, or
+  a full disk) is named in a sentence that says what to do, instead of a Python traceback.
+- **Command line:** a file that is not there, a number that is too large or no number (`nan`), and
+  `tag` on a memory that does not exist are answered in a sentence instead of a Python traceback.
+- **Command line:** digits in a store's path are no longer taken for a number that is too large when
+  the program itself fails.
+- **A store emptied to 0 bytes** with its `-wal` file still there is no longer opened: SQLite deletes
+  that file at any opening, and it can hold the newest memories. A sentence says what to do.
+- **A wrong path** to another program's database is refused. FornixDB added its own tables to it.
+- **MCP server:** three kinds of line ended it: a byte that is not UTF-8, a number of thousands of
+  digits, and brackets nested without end. Such a line is now passed over or read as far as possible.
+- **MCP tools:** arguments in another form are read as meant: `"false"` counted as yes, and topics
+  given as text (`"garden, tools"`) were stored letter by letter. A number may come as text, and
+  null for an optional argument means "not given". Any other wrong type is refused in a sentence
+  that names the argument, before the tool runs: before a picture is taken, or a store is shrunk.
+  A half emoji no longer loses the memory it stands in, or gives an error 500 in a sender's pass.
+- **Brief:** sessions in which the owner asked nothing, as when an agent is restarted and works on
+  by itself, are listed after everything else. They also no longer count toward the limit above
+  which a project is taken for an automated one, which hid that project's real work.
+- **Brief:** a store with fewer than five new memories is no longer told that consolidation is due.
+- **Timeline:** `timeline --project NAME`, which `brief` tells agents to use, was refused without a
+  time. It now lists the latest memories.
+- **Consolidation:** a gist with dates, sizes, versions or percentages is no longer proposed for
+  repair as "non-alpha". Hashes and codes still are. Two notes in the same words about different
+  versions or dated builds are proposed for comparison, no longer for a merge.
+- **Consolidation:** possible contradictions between facts are listed before pairs of dated
+  reports, which used to fill the whole list.
+- **Session capture:** a session opened by a restart tool's handoff line is described by the
+  owner's first request and the handoff file's name, not by that line.
+- **MCP:** a `tools/call` sent without an id is a notification, which gets no answer; it no
+  longer runs the tool.
+- **Server:** asked by a client of MCP revision 2026-07-28, which has no session, `recent_writes`
+  says that its list covers all of that app's conversations instead of calling it "this session".
+- **Commands:** when the program reading a command's output stops early (`fornixdb store ... |
+  head -1`), the command finishes and reports success. Before, a memory that was saved could come
+  back as a failure, and `doctor` listed it as one.
+- **Commands:** `link`, `unlink` and `supersede` answer "no memory #77 in this store" to a number
+  nobody has, instead of a traceback, and a memory can no longer be linked to itself.
+- **Sync:** a computer that only sent, was taken out with `sync off` and set up again with
+  `--two-way`, never got the memories the server held before that. It does now.
+- **Usage:** a store under `/tmp` is a throwaway one on a Mac too: it is no longer added to the list
+  of this computer's stores, whose sizes count toward the machine-wide limit.
+
 ## [1.31.0] - 2026-12-26
 
 *Current MCP, plainer reminders.* The stdio server and the hosted server answer MCP revision

@@ -16,6 +16,7 @@ by the environment, the way a host marks its tool shells:
   FORNIXDB_CALLER=agent|script   wins when set (hosts, tests, and scripts that
                                  may be run by hand from inside an agent)
   AI_AGENT or CLAUDECODE         set by an agent host: an agent
+  FORNIXDB_SESSION_ID            the same, from a host that names its session
   neither                        a person at a terminal, or a program
 
 Only reads are refused (READ_VERBS on the command line; over MCP every tool
@@ -33,6 +34,7 @@ swallows its own errors.
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -71,14 +73,15 @@ def caller(env=None) -> str:
     v = str(env.get("FORNIXDB_CALLER") or "").strip().lower()
     if v in ("agent", "script"):
         return v
-    return "agent" if env.get("AI_AGENT") or env.get("CLAUDECODE") else "script"
+    return "agent" if (env.get("AI_AGENT") or env.get("CLAUDECODE")
+                       or env.get("FORNIXDB_SESSION_ID")) else "script"
 
 
 def who(env=None) -> str:
     """Who is asking, for the log: the agent host and its session, or 'script'."""
     env = os.environ if env is None else env
     host = str(env.get("AI_AGENT") or ("claude-code" if env.get("CLAUDECODE") else ""))
-    sid = str(env.get("CLAUDE_CODE_SESSION_ID") or "")[:8]
+    sid = str(env.get("FORNIXDB_SESSION_ID") or env.get("CLAUDE_CODE_SESSION_ID") or "")[:8]
     base = Path(os.getcwd()).name if hasattr(os, "getcwd") else ""
     parts = [p for p in (host.split("_")[0], f"session {sid}" if sid else "",
                          f"in {base}" if base else "") if p]
@@ -186,20 +189,45 @@ def refusal(chars: int, verb: str, *, mcp: bool = False) -> str:
             f"Narrow it: {how}. If you really need all of it, {large}.{script}")
 
 
+def reader_gone(e: BaseException) -> bool:
+    """Did whoever read our output close it (`... | head -1`)? Windows says
+    that with EINVAL."""
+    return isinstance(e, BrokenPipeError) or (
+        os.name == "nt" and isinstance(e, OSError) and e.errno == errno.EINVAL)
+
+
 class Counter(io.TextIOBase):
     """Passes writes through to `real` and counts them: a script's answer is
     never held back, and anything interactive (isatty, input prompts) works
-    as before."""
+    as before. When the reader has gone, the rest is dropped and the command
+    finishes its work: what it did is no failure for want of a listener."""
 
     def __init__(self, real):
-        self.real, self.n = real, 0
+        self.real, self.n, self.gone = real, 0, False
+
+    def _try(self, do) -> None:
+        if self.gone:
+            return
+        try:
+            do()
+        except OSError as e:
+            if not reader_gone(e):
+                raise
+            self.gone = True
+            try:        # what is still buffered must not fail again at exit
+                null = os.open(os.devnull, os.O_WRONLY)
+                os.dup2(null, self.real.fileno())
+                os.close(null)
+            except (OSError, ValueError, AttributeError):
+                pass
 
     def write(self, s: str) -> int:
         self.n += len(s)
-        return self.real.write(s)
+        self._try(lambda: self.real.write(s))
+        return len(s)
 
     def flush(self) -> None:
-        self.real.flush()
+        self._try(self.real.flush)
 
     def isatty(self) -> bool:
         return self.real.isatty()

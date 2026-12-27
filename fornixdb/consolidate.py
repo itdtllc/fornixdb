@@ -206,9 +206,19 @@ _UNSET = object()
 def _distinct_pairs(store: MemoryStore) -> set:
     """Pairs the reviewer has accepted as legitimately distinct — a 'distinct'
     link in either direction. Unordered (frozenset) so callers never care which
-    side the accept was written from."""
+    side the accept was written from.
+
+    A 'refines' link settles a pair too: one note adds to or corrects a part of
+    the other, so both stay live, and replacing either would hide what is still
+    true. That holds as well for the links a Markdown import makes from a
+    subsection to its parent."""
     return {frozenset((r["memory_id"], r["related_id"])) for r in store.conn.execute(
-        "SELECT memory_id, related_id FROM memory_link WHERE relation='distinct'")}
+        "SELECT memory_id, related_id FROM memory_link "
+        "WHERE relation IN ('distinct', 'refines')")}
+
+
+# Fewer new memories than this: a pass has nothing to do, so nobody is told it is due.
+DUE_MIN_NEW = 5
 
 
 def status(store: MemoryStore) -> dict:
@@ -255,16 +265,33 @@ def mark_done(store: MemoryStore) -> str:
 
 # ---------------------------------------------------------- the AI worklist
 
+# A number a person reads as a number: a date, a size, a percentage, a version,
+# a range, a "#12" or "L5". Short digit groups joined by the usual separators,
+# with at most a short prefix and unit. "5df803f" and "a1b2" do not match.
+_READABLE_NUMBER = re.compile(
+    r"[^\w\s]*[A-Za-z]{0,2}\d{1,8}(?:[^\w\s]+\d{1,8})*[A-Za-z%]{0,3}[^\w\s]*")
+
+
+def _is_noise(token: str) -> bool:
+    """Hash, code or jargon: at most half letters (hex ids sit near 50%), and
+    neither a readable number nor a lone symbol such as "+" or "->"."""
+    if sum(c.isalpha() for c in token) > len(token) / 2:
+        return False
+    if not any(c.isalnum() for c in token):
+        return False
+    return not _READABLE_NUMBER.fullmatch(token)
+
+
 def _gist_problem(gist: str, detail: str | None) -> str | None:
     if len(gist) > GIST_MAX_CHARS:
         return f"{len(gist)} chars (max {GIST_MAX_CHARS})"
     tokens = gist.split()
     if tokens:
-        # half-alphabetic counts as noise: hex ids ("d61c069") sit near 50%
-        nonalpha = sum(1 for t in tokens
-                       if sum(c.isalpha() for c in t) <= len(t) / 2)
-        if nonalpha / len(tokens) > GIST_NONALPHA_FRAC:
-            return f"{nonalpha}/{len(tokens)} tokens are non-alpha"
+        noise = sum(1 for t in tokens if _is_noise(t))
+        if noise / len(tokens) > GIST_NONALPHA_FRAC:
+            return f"{noise}/{len(tokens)} tokens are codes, not words"
+        if not any(sum(c.isalpha() for c in t) > len(t) / 2 for t in tokens):
+            return "no words, only numbers or symbols"
     # A gist that is a raw truncation of a MUCH longer detail wants a real
     # summary. But gist==detail (or detail only a little longer) is a normal
     # one-line memory — and remember() stores gist=content[:120], so flagging
@@ -543,6 +570,27 @@ def _topicless_scan(store: MemoryStore, exclude_ids: set[int]) -> list:
     return out
 
 
+_RELEASE = re.compile(r"\b(?:\d+\.\d+\.\d+|20\d{6}[a-z]?)\b")
+
+
+def _different_releases(a: str, b: str) -> bool:
+    """Both gists name versions or dated builds, and not the same ones: two
+    events told in the same words ("upgraded to 1.2.0", "upgraded to 1.3.0"),
+    where a merge would lose one of them."""
+    ra, rb = set(_RELEASE.findall(a)), set(_RELEASE.findall(b))
+    return bool(ra and rb and ra != rb)
+
+
+_DATED = re.compile(r"\b(?:20\d\d-)?(?:0[1-9]|1[0-2])-[0-3]\d\b")
+DATED_HEAD = 110      # a report names its day in its opening words
+
+
+def _two_reports(gists: list[str]) -> bool:
+    """Both gists open with a date: most likely reports of two events, which
+    can't outdate each other the way two statements of a fact can."""
+    return all(_DATED.search(g[:DATED_HEAD]) for g in gists)
+
+
 def _pair_scan(store: MemoryStore, exclude_ids: set[int]) -> tuple[list, list, list]:
     """Cosine pairs from STORED vectors (dominant model only), best first:
       merges       — same-kind near-duplicates (>= MERGE_COSINE)
@@ -592,7 +640,9 @@ def _pair_scan(store: MemoryStore, exclude_ids: set[int]) -> tuple[list, list, l
                     continue
                 entry = {"ids": [a["id"], b["id"]], "cosine": round(cos, 3),
                          "kind": a["kind"], "gists": [a["gist"], b["gist"]]}
-                (merges if cos >= MERGE_COSINE else contras).append(entry)
+                same = (cos >= MERGE_COSINE and not _different_releases(
+                    a["gist"] or "", b["gist"] or ""))
+                (merges if same else contras).append(entry)
             else:  # cross-kind, or same-kind below the contradiction band
                 if ab in any_linked or ba in any_linked:
                     continue
@@ -601,6 +651,9 @@ def _pair_scan(store: MemoryStore, exclude_ids: set[int]) -> tuple[list, list, l
                                "gists": [a["gist"], b["gist"]]})
     for lst in (merges, contras, assocs):
         lst.sort(key=lambda e: e["cosine"], reverse=True)
+    # Pairs of dated reports go last. Read on one live store, they filled all 15
+    # places and hid every outdated fact; none of the 95 closest was one.
+    contras.sort(key=lambda e: _two_reports(e["gists"]))
     # The cap keeps a pass reviewable; the TOTALS come back with it because a
     # worklist that shows 15 and says nothing about the rest reads as "there
     # are 15". Weaving is the one move here that is purely additive, and on a
@@ -611,6 +664,83 @@ def _pair_scan(store: MemoryStore, exclude_ids: set[int]) -> tuple[list, list, l
               "associations": len(assocs)}
     return (merges[:MAX_PAIR_PROPOSALS], contras[:MAX_PAIR_PROPOSALS],
             assocs[:MAX_PAIR_PROPOSALS], totals)
+
+
+# "Supersedes #12", "CORRECTION to #12": a note's own words for what it replaces
+_SAYS_REPLACES = re.compile(
+    r"\b(?:supersed(?:es|ed|ing)|corrects|correction to|replaces|updates)\s+"
+    r"(?:(?:the|store|memory|note)\s+)*#(\d{1,9})\b", re.I)
+SAID_MIN_SHARED = 3     # subject words both must hold: a synced note's "#12"
+                        # may be another store's number, a different memory here
+
+
+def _said_text(r) -> str:
+    return f"{r['gist'] or ''}\n{r['detail'] or ''}"
+
+
+def _said_about(new, old) -> bool:
+    """Is `old`, the number `new` names, a note on the same matter?"""
+    return old["id"] < new["id"] and len(
+        set(_content_terms(_said_text(old))) & set(_content_terms(_said_text(new)))
+    ) >= SAID_MIN_SHARED
+
+
+def said_note(store: MemoryStore, new_id: int) -> tuple[str, set[int]]:
+    """For the writer, at the moment of storing: the live memories this one says
+    it replaces, corrects or updates. Saying it changes nothing in the store.
+    Returns (what to tell the writer or "", the ids named)."""
+    sql = "SELECT id, gist, detail FROM memory WHERE id = ?"
+    new = store.conn.execute(sql, (new_id,)).fetchone()
+    decided = {r[0] for r in store.conn.execute(
+        "SELECT related_id FROM memory_link WHERE memory_id = ? "
+        "AND relation IN ('supersedes', 'distinct', 'refines')", (new_id,))}
+    found: dict[int, str] = {}
+    for m in _SAYS_REPLACES.finditer(_said_text(new) if new else ""):
+        old = store.conn.execute(sql + " AND superseded_time IS NULL",
+                                 (int(m.group(1)),)).fetchone()
+        if old and old["id"] not in decided and _said_about(new, old):
+            found.setdefault(old["id"], m.group(0))
+    return "\n".join(
+        f'it says "{said}", but #{old} still counts as current: saying it does not '
+        f"replace it. If this memory holds everything that is still true, "
+        f"`supersede {old} {new_id}`; if it changes only a part, "
+        f"`link {new_id} {old} --relation refines`"
+        for old, said in found.items()), set(found)
+
+
+def _said_scan(store: MemoryStore, exclude_ids: set[int]) -> list:
+    """A live note that says it replaces, corrects or updates another live one:
+    the writer named the pair and forgot the `supersede`. Needs no vectors.
+    A `refines` link is the writer's answer that only a part changed."""
+    rows = {r["id"]: r for r in store.conn.execute(
+        "SELECT id, kind, gist, detail FROM memory WHERE superseded_time IS NULL")
+        if r["id"] not in exclude_ids}
+    linked = {frozenset((r["memory_id"], r["related_id"])) for r in store.conn.execute(
+        "SELECT memory_id, related_id FROM memory_link "
+        "WHERE relation IN ('supersedes', 'distinct', 'refines')")}
+
+    out, seen = [], set()
+    for new in rows.values():
+        for m in _SAYS_REPLACES.finditer(_said_text(new)):
+            old = rows.get(int(m.group(1)))
+            if old is None:
+                continue
+            pair = frozenset((old["id"], new["id"]))
+            if pair in linked or pair in seen:
+                continue
+            if not _said_about(new, old):
+                continue
+            seen.add(pair)
+            out.append({"ids": [old["id"], new["id"]], "cosine": None,
+                        "said": m.group(0), "kinds": [old["kind"], new["kind"]],
+                        "gists": [old["gist"], new["gist"]]})
+    out.sort(key=lambda e: e["ids"][1], reverse=True)
+    return out[:MAX_PAIR_PROPOSALS]
+
+
+def pair_evidence(m: dict) -> str:
+    """Why a resolution is proposed: the newer note's own words, or closeness."""
+    return f'it says "{m["said"]}"' if m.get("said") else f"cos {m['cosine']:.2f}"
 
 
 def _resolution_scan(store: MemoryStore, exclude_ids: set[int]) -> list:
@@ -1097,7 +1227,10 @@ def propose(store: MemoryStore) -> dict:
     # and would flood the pair lists with false neighbors — scan without them
     merges, contradictions, associations, pair_totals = _pair_scan(
         store, pending_distill)
-    resolutions = _resolution_scan(store, pending_distill)
+    said = _said_scan(store, pending_distill)
+    said_pairs = {frozenset(r["ids"]) for r in said}
+    resolutions = said + [r for r in _resolution_scan(store, pending_distill)
+                          if frozenset(r["ids"]) not in said_pairs]
 
     # a same-kind task/closure pair can surface in both scans; resolutions carry
     # direction, so they win — drop those pairs from the fuzzier lists
@@ -1137,8 +1270,8 @@ def _dream_narrative(st: dict, counts: dict, woven: int = 0,
         # the strongest signal: an older task memory a newer entry has closed —
         # supersede direction is already known (close the open one)
         parts.append(plural(counts["resolutions"],
-                            "completed task to close",
-                            "completed tasks to close"))
+                            "older note a newer one settles",
+                            "older notes a newer one settles"))
     if counts["contradictions"]:
         # the headline: a later fix stored under a different title leaves the
         # stale one live; contradiction pairs surface exactly those

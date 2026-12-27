@@ -1,5 +1,6 @@
 """L4 rhythmic in-thought recall — the portable cadence controller."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import os
 import tempfile
 import unittest

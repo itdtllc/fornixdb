@@ -406,8 +406,15 @@ def _post(cfg: dict, body: dict, timeout: float) -> dict:
 
 
 def session_id() -> str | None:
-    """The host session a command runs in, when the host says (Claude Code does)."""
-    return os.environ.get("CLAUDE_CODE_SESSION_ID") or None
+    """The host session a command runs in, when the host says. Any host can, with
+    FORNIXDB_SESSION_ID; Claude Code has a variable of its own. The first wins:
+    an agent started from a Claude Code shell inherits that one."""
+    return own_session_id() or os.environ.get("CLAUDE_CODE_SESSION_ID") or None
+
+
+def own_session_id() -> str | None:
+    """The session id a host without hooks of its own set for its agent."""
+    return (os.environ.get("FORNIXDB_SESSION_ID") or "").strip()[:200] or None
 
 
 def change(store, c: dict, *, by: str | None = None, session: str | None = None,

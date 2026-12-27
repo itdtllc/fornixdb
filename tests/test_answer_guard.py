@@ -1,6 +1,7 @@
 """The large-answer guard: an answer over 50,000 characters reaches an AI agent
 only with a reason; a script is never refused; every large answer is noted."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import io
 import json
 import os

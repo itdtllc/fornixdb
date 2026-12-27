@@ -3,6 +3,7 @@ only their own source (with exponential backoff), a global breaker needs a
 wide attack, and a known-device cookie or a trusted address passes every hold
 but still needs the password and a fresh code."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import contextlib
 import io
 import json
@@ -140,6 +141,12 @@ class TestPerSourceBackoff(AuthCase):
 
 
 class TestGlobalBreaker(AuthCase):
+    def setUp(self):
+        # Hundreds of wrong logins, and only how they are counted matters here:
+        # a cheap hash (its cost is stored with it). The other classes keep the real one.
+        super().setUp()
+        self.auth.set("owner_password", authmod.hash_password(PW, n=2))
+
     def flood(self, sources=2 * authmod.LOGIN_GLOBAL_SOURCES,
               total=authmod.LOGIN_GLOBAL_FAILS):
         # each source counts at most LOGIN_MAX_FAILS before its own hold

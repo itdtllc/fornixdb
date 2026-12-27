@@ -1456,10 +1456,11 @@ def client_conn(store_conn):
     """(conn, opened_here) for the registry a sync brings up to date: the
     shared tier when it exists (made if it has no registry yet: the server
     may hold one), else the store itself."""
-    from .db import shared_db_path
+    from .db import refuse_emptied, shared_db_path
     path = shared_db_path()
     if path.is_file():
         try:
+            refuse_emptied(path)
             c = sqlite3.connect(str(path), timeout=5)
             c.row_factory = sqlite3.Row
             return c, True

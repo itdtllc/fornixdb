@@ -30,10 +30,12 @@ import sys
 from .. import __version__
 from ..core import (AUTO_CAPTURE_SOURCES, DEFAULT_MAX_CHARS,
                     FrozenStoreError, MemoryStore, one_line, recall_has_answer)
+from ..db import StoreUnusable, default_db_path, store_trouble
 from ..multistore import capture_mode, multi_recall, multi_timeline, open_stores
 from ..proactive import resolve_active_project
 from ..timeparse import parse_when
 from ._icon import ICONS
+from ._mcp_args import WrongArgument, as_taken, readable, too_deep
 
 PROTOCOL_VERSION = "2024-11-05"
 # Revisions with the `initialize` handshake that this server answers as asked.
@@ -135,11 +137,12 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "query": {"type": "string"},
          "when": {"type": "string", "description": "Time window: 'last month', 'june 5'."},
+         "project": {"type": "string", "description": "Only this project."},
          "include_related": {"type": "boolean", "default": False,
-                             "description": "Also list each hit's linked memories."},
+                             "description": "Add linked memories."},
          "limit": {"type": "integer", "default": 5},
          "max_chars": {"type": "integer", "default": DEFAULT_MAX_CHARS,
-                       "description": "Result char budget; whole hits best-first."}},
+                       "description": "Char budget; best hits first."}},
          "required": ["query"]}},
     {"name": "recall_timeline",
      "description": "Recall BY TIME: 'yesterday', 'last thursday', 'june 5' — "
@@ -366,9 +369,10 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "a": {"type": "string", "description": "id or name"},
          "b": {"type": "string", "description": "id or name"},
-         "relation": {"type": "string", "enum": ["relates", "distinct"],
+         "relation": {"type": "string", "enum": ["relates", "distinct", "refines"],
                       "default": "relates",
-                      "description": "'distinct' = reviewed pair, keep both"}},
+                      "description": "'distinct' = reviewed pair, keep both; "
+                                     "'refines' = a corrects or adds to part of b"}},
          "required": ["a", "b"]}},
     {"name": "import_markdown",
      "description": "Import Markdown: a doc chunked by heading into memories, or "
@@ -566,7 +570,7 @@ def _when_hint(when: str) -> str:
     """A time phrase it can't read: say so, with ones it can, never an error."""
     return (f"(couldn't read the time phrase {when!r} — try e.g. 'today', "
             "'earlier today', 'past 2 hours', 'yesterday', 'last week', 'june 5', "
-            "'december', 'since june 5')")
+            "'december', 'since june 5', 'june 5 to june 9')")
 
 class FornixMCP:
     inboxes = None                # a server sets this: () -> AuthStore.inboxes()
@@ -604,7 +608,8 @@ class FornixMCP:
 
     def recall_memory(self, query: str, when: str | None = None,
                       include_related: bool = False, limit: int = 5,
-                      max_chars: int = DEFAULT_MAX_CHARS) -> str:
+                      max_chars: int = DEFAULT_MAX_CHARS,
+                      project: str | None = None) -> str:
         since = until = None
         if when:
             try:
@@ -612,9 +617,18 @@ class FornixMCP:
             except ValueError:
                 return _when_hint(when)
             since, until = s.isoformat(), e.isoformat()
-        rows = multi_recall(self.stores, query, limit=int(limit),
-                            since=since, until=until, related=bool(include_related))
+        def look(project=None):
+            return multi_recall(self.stores, query, limit=int(limit), project=project,
+                                since=since, until=until, related=bool(include_related))
+        project = str(project or "").strip() or None
+        rows = look(project)
         answered = recall_has_answer(rows)
+        note = ""
+        if project and not answered:        # a wrong name must not read as "not stored"
+            rows = look()
+            answered = recall_has_answer(rows)
+            note = (f"(nothing about this in project '{one_line(project, 60)}'; "
+                    "these are from all projects)\n") if answered else ""
         from ..proactive import log_pull_decisions
         log_pull_decisions(self.store, query, rows, abstained=not answered)
         pointer = self._registry_pointer(query)
@@ -623,7 +637,7 @@ class FornixMCP:
             # as an answer — the caller acts / answers from its own knowledge.
             return (pointer + "\n" if pointer else "") + \
                 f"Nothing relevant is stored about '{query}'."
-        out = self._fit(rows, max_chars, "(no memories found)")
+        out = note + self._fit(rows, max_chars, "(no memories found)")
         return pointer + "\n" + out if pointer else out
 
     def _registry_pointer(self, query: str) -> str | None:
@@ -741,6 +755,11 @@ class FornixMCP:
         self._session_writes.append((new_id, _conn()))
         if takes_over:
             self.store.supersede(old["id"], new_id)
+        from ..consolidate import said_note
+        said, said_ids = said_note(self.store, new_id)
+        said_lines = [ln.replace(" --relation refines`", "` with relation `refines`")
+                      for ln in said.splitlines()]
+        if takes_over:
             from ..consolidate import stale_status_note
             stale = stale_status_note(title, content)
             if stale:
@@ -748,7 +767,8 @@ class FornixMCP:
                          .replace("A name stays", "A title stays")
                          .replace("out of names", "out of titles"))
             return [f"stored #{new_id} (supersedes #{old['id']}, history kept)",
-                    *self._delivery_notes(topics), *([stale] if stale else [])]
+                    *self._delivery_notes(topics), *([stale] if stale else []),
+                    *said_lines]
         out = [f"stored #{new_id}", *self._delivery_notes(topics)]
         linked = self.store.conn.execute(
             "SELECT related_id FROM memory_link WHERE memory_id = ? "
@@ -760,9 +780,12 @@ class FornixMCP:
         hint = finished_hint(self.store, content[:400], eff_project, here=bool(self.origin))
         if hint:
             out.append(hint.replace("`task done ", "`update_task done "))
+        out += said_lines
         from ..consolidate import supersede_suggestion
         sug = supersede_suggestion(self.store, new_id, content, kind)
-        if sug and sug.get("reason") == "resolves":
+        if sug and sug["id"] in said_ids:
+            pass        # said above, in the writer's own words
+        elif sug and sug.get("reason") == "resolves":
             out.append(
                 f"this MIGHT close open task memory #{sug['id']} "
                 f"\"{one_line(sug['gist'], 50)}\" — a guess from wording, so read that "
@@ -914,6 +937,15 @@ class FornixMCP:
                 continue
             flag = " [superseded]" if row["superseded_time"] else ""
             lines.append(f"#{row['id']} {row['kind'][:3]}{flag}  {one_line(row['gist'])}")
+        from ..origin import CALL
+        if here is None and CALL.get() is not None:
+            # a server, asked the way that has no session: it can't tell this
+            # app's conversations apart, so it says whose saves these may be
+            if not lines:
+                return "(no memories written lately by this app)"
+            return "\n".join(["Saved lately by this app, in any of its conversations "
+                              "(the server can't tell them apart); only some may be yours:",
+                              *lines])
         return "\n".join(lines) or "(no memories written this session)"
 
     def jot(self, note: str) -> str:
@@ -971,10 +1003,10 @@ class FornixMCP:
                 f"higher everywhere now, reinforced against staleness")
 
     def memory_value(self) -> str:
-        from ..value import format_report, report
+        from ..value import format_report, report, transcripts_source
         # on a server the transcripts would be the server account's own
         return format_report(report(
-            self.store, transcripts=None if self.origin else "~/.claude/projects"))
+            self.store, transcripts=None if self.origin else transcripts_source(self.store)))
 
     def memory_usage(self) -> str:
         from ..budget import machine_usage, status
@@ -1059,21 +1091,12 @@ class FornixMCP:
         salient = "\n".join(_line(m, self.writer) for m in b["salient"][:8])
         out = (f"capture mode: {mode}\n"
                f"most salient standing knowledge:\n{salient}")
-        # usefulness rollup: what has actually proven worth surfacing (explicit
-        # endorsements first, then recall hits). Omitted on a cold store.
-        useful = b.get("useful") or []
-        if useful:
-            lines = "\n".join(
-                f"{m['id']} {(m.get('event_time') or '')[:10]} {m['kind'][:3]}"
-                f"  [helpful x{m['helpful_count']}, recalled x{m['recall_count']}]"
-                f"  {one_line(m.get('gist'), 120)}" for m in useful)
-            out += f"\nmost useful so far (endorsed / recalled):\n{lines}"
         # surface the consolidation trigger so the AI can act on the sleep-step
         # guidance — only when due AND there's real material (don't nag a near-
         # empty store, which is "never consolidated" => technically due)
-        from ..consolidate import status as consolidate_status
+        from ..consolidate import DUE_MIN_NEW, status as consolidate_status
         cs = consolidate_status(self.store)
-        if cs["due"] and (cs.get("new_memories") or 0) >= 5:
+        if cs["due"] and (cs.get("new_memories") or 0) >= DUE_MIN_NEW:
             out += (f"\nconsolidation DUE ({cs['reason']}) — offer the owner a "
                     "sleep/dream pass to reconcile outdated memories and weave "
                     "new links.")
@@ -1137,7 +1160,7 @@ class FornixMCP:
         hint = hosted_hint(self.store.conn)
         if hint:
             out += "\n" + hint
-        out += self._inbox_list()
+        out += self._inbox_list() + self._who_am_i()
         return out
 
     # ---- shared tasks: the server's copy when this store syncs with one
@@ -1181,6 +1204,50 @@ class FornixMCP:
         if self._hosted():
             return cap, self.store
         return cap, cap.registry_store(self.stores)
+
+    def sign_of_life(self, *, ended: bool = False) -> None:
+        """For an agent that named its session (FORNIXDB_SESSION_ID) and has only
+        these tools: using one says it runs, and its host closing the connection
+        says it stopped. Written at most once a minute; never breaks a call, and
+        never holds one up: when the registry is busy, the next call tries again."""
+        import os
+        from ..tasks import own_session_id
+        sid = own_session_id()
+        if not sid or self._hosted():
+            return
+        conn = wait = None
+        try:
+            cap, reg = self._registry()
+            wait = reg.conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            conn = reg.conn
+            conn.execute(f"PRAGMA busy_timeout = {min(wait, 1000 if ended else 100)}")
+            if not cap.has_registry(reg.conn):
+                return
+            if ended:
+                cap.end(reg.conn, sid)
+                return
+            from .claude_code_sessions import named_facts
+            here = cap.this_computer(reg.conn, *(st.conn for _, st in self.stores))
+            cap.beat(reg.conn, named_facts(sid, os.getcwd(), here), sid, reach=cap.OWN_SESSION)
+        except Exception:
+            self._drop_open_write()
+        finally:
+            if conn is not None:
+                conn.execute(f"PRAGMA busy_timeout = {int(wait)}")
+
+    def _who_am_i(self) -> str:
+        """The first line of `registry here`, for a member that named its session."""
+        from ..tasks import own_session_id
+        if not own_session_id() or self._hosted():
+            return ""
+        try:
+            cap, reg = self._registry()
+            uid, _ = self._registry_caller(cap, reg.conn)
+            me = next((p for p in cap.all_providers(reg.conn) if p["uid"] == uid), None) \
+                if uid else None
+            return "\nregistry: " + cap.here_lines({"member": me})[0] if me else ""
+        except Exception:
+            return ""
 
     def _registry_fresh(self, cap, reg) -> tuple[str, str | None]:
         """(this computer, a line saying the answer is from an old copy)."""
@@ -1297,11 +1364,13 @@ class FornixMCP:
                 return p, (f" ({said})" if said and self._hosted() is False else "")
             if action == "add":
                 addr = {k: f.pop(k) for k in ("method", "computer", "endpoint") if k in f}
+                placed = "" if self._hosted() else cap.on_computer(
+                    f, cap.this_computer(conn, *(st.conn for _, st in self.stores)))
                 c = {"op": "add", "name": name, "fields": f, "observed": seen_it}
                 if addr.get("method"):
                     c["address"] = addr
                 p, w = send(c)
-                w = _cut(cap, f, p) + w
+                w = placed + cap.one_place_note(p) + _cut(cap, f, p) + w
                 return (f"listed {p['name']} (proposed: the owner confirms its limits)"
                         + ("; its address was not set: only the computer it lives on "
                            "sets one" if p.get("address_dropped") and not w else "") + w)
@@ -1358,10 +1427,10 @@ class FornixMCP:
             return None, cap.HOSTED
         here = cap.this_computer(conn, *(st.conn for _, st in self.stores))
         try:
-            from .claude_code_sessions import session_facts
+            from .claude_code_sessions import named_facts
             from ..tasks import session_id
             sid = session_id()
-            me = cap.here(conn, session_facts(sid, os.getcwd(), here), sid).get("member")
+            me = cap.here(conn, named_facts(sid, os.getcwd(), here), sid).get("member")
         except Exception:
             me = None
         return (me["uid"] if me else None), here
@@ -1442,7 +1511,7 @@ class FornixMCP:
                                          goal=goal)) + w
 
     def dream(self, weave: bool = False, done: bool = False) -> str:
-        from ..consolidate import dream as run_dream
+        from ..consolidate import dream as run_dream, pair_evidence
         # FrozenStoreError if read-only; done closes the pass (wake summary)
         rep = run_dream(self.store, weave=weave, done=done)
         work, lines = rep["work"], [rep["narrative"]]
@@ -1455,10 +1524,10 @@ class FornixMCP:
                 lines.append(f"{head} ({len(items)}):")
                 lines.extend("  " + fmt(it) for it in items[:8])
 
-        section("resolutions", "completed task to close — supersede old=first "
+        section("resolutions", "older note a newer one settles — supersede old=first "
                                "(or accept a reviewed pair: link a b distinct)",
                 lambda m: f"supersede old=#{m['ids'][0]} new=#{m['ids'][1]} "
-                          f"({m['kinds'][0]}/{m['kinds'][1]}): "
+                          f"({m['kinds'][0]}/{m['kinds'][1]}; {pair_evidence(m)}): "
                           f"{one_line(m['gists'][0], 40)} | {one_line(m['gists'][1], 40)}")
         section("contradictions", "outdated? supersede the stale one "
                                   "(or accept a reviewed pair: link a b distinct)",
@@ -1502,8 +1571,8 @@ class FornixMCP:
         return f"#{o['id']} superseded by #{n['id']} — old kept as history."
 
     def link(self, a: str, b: str, relation: str = "relates") -> str:
-        if relation not in ("relates", "distinct"):  # supersede has its own tool
-            return f"unsupported relation: {relation} (use relates or distinct)"
+        if relation not in ("relates", "distinct", "refines"):  # supersede has its own tool
+            return f"unsupported relation: {relation} (use relates, distinct or refines)"
         ma = self.store.show(a, reinforce=False)
         mb = self.store.show(b, reinforce=False)
         if ma is None or mb is None:
@@ -1514,7 +1583,7 @@ class FornixMCP:
         if relation == "distinct":
             return (f"#{ma['id']} and #{mb['id']} accepted as legitimately "
                     "distinct — never re-proposed as outdated/duplicate.")
-        return f"linked #{ma['id']} -> #{mb['id']} (relates)."
+        return f"linked #{ma['id']} -> #{mb['id']} ({relation})."
 
     def import_markdown(self, path: str, frontmatter: bool = False,
                         project: str | None = None) -> str:
@@ -1641,6 +1710,8 @@ class FornixMCP:
 
     def _handle(self, msg: dict) -> dict | None:
         method, mid = msg.get("method", ""), msg.get("id")
+        if mid is None:
+            return None     # a notification: nothing to answer, nothing to run
 
         def reply(result):
             return {"jsonrpc": "2.0", "id": mid, "result": result}
@@ -1671,11 +1742,19 @@ class FornixMCP:
             if not isinstance(name, str) or name not in {t["name"] for t in TOOLS}:
                 return {"jsonrpc": "2.0", "id": mid, "error":
                         {"code": -32602, "message": f"unknown tool: {name}"}}
-            args = dict(args)
+            if too_deep(args):
+                return {"jsonrpc": "2.0", "id": mid, "error":
+                        {"code": -32602, "message": "arguments are nested too deep"}}
+            args = readable(args)
             large = args.pop("large", None)     # the guard's, never the tool's
             if name == "show_memory" and "ref" not in args and "id" in args:
                 args["ref"] = str(args.pop("id"))   # a common slip; same meaning
             wrong = self._wrong_arguments(name, args)
+            if not wrong and name != "feel":    # a reading is any shape
+                try:
+                    args = as_taken(next(t for t in TOOLS if t["name"] == name), args)
+                except WrongArgument as e:
+                    wrong = f"error: {name}: {e}"
             if wrong:                           # the caller's slip, not a failure here
                 return reply({"content": [{"type": "text", "text": wrong}],
                               "isError": True})
@@ -1699,10 +1778,10 @@ class FornixMCP:
                                   "isError": True})
                 from .. import errlog       # ...and never lose the failure either
                 errlog.record(self._db_path, f"mcp {name}", e)
-                return reply({"content": [{"type": "text", "text": f"error: {e}"}],
+                said = store_trouble(e, *(s._db_path or self._db_path or default_db_path()
+                                            for _, s in self.stores)) or e
+                return reply({"content": [{"type": "text", "text": f"error: {said}"}],
                               "isError": True})
-        if mid is None:
-            return None                     # notification (e.g. initialized): no reply
         return {"jsonrpc": "2.0", "id": mid, "error":
                 {"code": -32601, "message": f"method not found: {method}"}}
 
@@ -1768,8 +1847,16 @@ def main(argv: list[str] | None = None) -> int:
             _stream.reconfigure(encoding="utf-8")
         except Exception:
             pass
+    try:                                    # one bad byte must not end the server
+        sys.stdin.reconfigure(errors="replace")
+    except Exception:
+        pass
 
-    server = FornixMCP(db_path=args.db, shared=not args.no_shared)
+    try:
+        server = FornixMCP(db_path=args.db, shared=not args.no_shared)
+    except StoreUnusable as e:              # the host's log shows this line
+        print(f"fornixdb-mcp: {e}", file=sys.stderr)
+        return 1
     n_active, n_all = len(active_tools(server.store)), len(TOOLS)
     note = (f"fornixdb-mcp ready (store: {args.db or 'default'}) — "
             f"{n_active}/{n_all} tools advertised")
@@ -1782,10 +1869,12 @@ def main(argv: list[str] | None = None) -> int:
             continue
         try:
             msg = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
+        except (ValueError, RecursionError):    # not JSON, a number of thousands of
+            continue                            # digits, or nested without end
         if not isinstance(msg, dict):
             continue                        # not a message: nothing to answer
+        if msg.get("method") == "tools/call":
+            server.sign_of_life()
         try:
             resp = server.handle(msg, modern=True)
         except Exception as e:              # one odd message must not end the server
@@ -1796,6 +1885,7 @@ def main(argv: list[str] | None = None) -> int:
         if resp is not None:
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
+    server.sign_of_life(ended=True)         # the host closed the connection
     return 0
 
 

@@ -38,7 +38,7 @@ import os
 from pathlib import Path
 
 from .core import DiskBudgetExceededError, MemoryStore
-from .db import _restrict_to_owner_path
+from .db import _restrict_to_owner_path, refuse_emptied
 from .multistore import get_config
 from .tiers import archive_dir_for, cold_file, tier_down
 
@@ -182,6 +182,7 @@ def machine_usage() -> dict:
                  "label": "shared tier" if p == sp else db.stem,
                  "memories": None}
         try:
+            refuse_emptied(db)
             ro = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
             row = ro.execute(
                 "SELECT value FROM meta WHERE key = 'store_label'").fetchone()
@@ -223,6 +224,7 @@ def machine_budget() -> tuple[float | None, str, bool]:
     if not p.exists():
         return None, DEFAULT_POLICY, False
     try:
+        refuse_emptied(p)
         ro = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
         rows = dict(ro.execute(
             "SELECT key, value FROM meta WHERE key IN ('machine_budget_mb', "

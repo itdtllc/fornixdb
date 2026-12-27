@@ -1,6 +1,7 @@
 """Loop 3 of the capability registry: a goal, who had a part in it, and how it
 went. FornixDB keeps the account; it judges nothing and picks nobody."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import os
 import sqlite3
 import threading

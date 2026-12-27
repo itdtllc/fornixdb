@@ -3,6 +3,7 @@ OR any non-structural topic matches the active label or an alias; the active
 project can be DECLARED in a prompt ("continue the fornixdb project") and sticks
 for the session, with aliases bridging messy historical names."""
 
+import conftest  # noqa: F401  (first: keeps every runner off this computer's real stores)
 import os
 import tempfile
 import unittest

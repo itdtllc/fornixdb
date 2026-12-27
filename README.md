@@ -8,11 +8,11 @@
 
 ## What's new
 
-**Current MCP, and reminders said the way you say them (1.31.0).** MCP is the common language AI apps use to reach tools like this one. FornixDB now also speaks its newest version, 2026-07-28, on your own computer and on a server you run. Apps that use the older versions work as before, and you change nothing. Reminders understand more of the ways people name a time: "today at 5pm", "5pm tomorrow", "9:30 monday", "monday morning", "friday evening".
+**Ask about a stretch of time, and put a backup back (1.32.0).** You can ask for a range the way you say it: "june to july", "between dec 28 and jan 3", "past 3 months", "last weekend". A date that could be two days, like 1/2/2026, is refused instead of guessed. One command makes a backup the store again; the files that were there are moved aside, not deleted. And when a new memory says that it corrects or replaces an older one on the same matter ("corrects #12"), and the older one still counts as current, your AI is told at once, with the command that settles it.
 
-*For example:* you tell your AI "remind me monday morning to call the plumber". It passes "monday morning" on as you said it, and the reminder comes up on Monday morning. Ask for a date that does not exist, like February 30, and it says so.
+*For example:* you ask your AI "what did we work on between dec 28 and jan 3?" and it gets the memories of exactly those days. If the store is ever damaged, `fornixdb backup --put-back FILE` brings the backup back.
 
-Already on 1.19.0 or later? `fornixdb upgrade 1.31.0` gets it. If you run a server, update it first. [How to upgrade](#upgrading).
+Already on 1.19.0 or later? `fornixdb upgrade 1.32.0` gets it. If you run a server, update it first. [How to upgrade](#upgrading).
 
 **[Earlier what's new](WHATS_NEW.md)** · [every change, in detail](CHANGELOG.md)
 
@@ -78,7 +78,7 @@ active development branch and can change through the day; for a stable checkout,
 install a tagged release instead:
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.31.0"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.32.0"
 ```
 
 Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
@@ -118,8 +118,20 @@ replaced that day. It applies to tags only; your branches and files stay.)
    first, or rename the file, which Windows allows while it runs. In the
    environment's `Scripts` folder: `Rename-Item fornixdb-mcp.exe fornixdb-mcp.old.exe`
    (if pip then fails, rename it back).
-3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.31.0"`
+3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.32.0"`
 4. Restart your AI apps, and delete the renamed file.
+
+## Backup, and putting one back
+
+```bash
+python -m fornixdb backup --to <folder>        # safe while everything runs; keeps the last 14
+python -m fornixdb backup --verify <file>      # what does this backup hold?
+python -m fornixdb backup --put-back <file>    # make it the store again
+```
+
+Close your AI apps before `--put-back`. It checks the backup first and moves the
+store that is there now aside; nothing is deleted. Don't copy a backup over a
+store by hand: SQLite's `-wal` file left beside it would damage the copy.
 
 ## Semantic recall (on by default)
 
