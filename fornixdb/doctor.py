@@ -32,6 +32,7 @@ from .db import (DEFAULT_MACHINE_CAP_DISK_FRACTION, DEFAULT_MACHINE_CAP_MAX_MB,
                  SCHEMA_VERSION, SESSION_SCOPED_META_PREFIXES,
                  default_db_path)
 from .multistore import capture_mode, get_config, set_config
+from .tasks import quoted
 from .tokens import estimate_tokens
 
 _OFF = ("off", "0", "false", "no")
@@ -197,7 +198,7 @@ def _message_hook_row(store, paths) -> list[dict]:
     db = getattr(store, "_db_path", None) or "/FULL/PATH/fornix.db"
     entry = {"matcher": "SendMessage", "hooks": [{
         "type": "command", "timeout": 5,
-        "command": f"{sys.executable} -m {MESSAGE_HOOKS[0]} --db {db}"}]}
+        "command": f"{quoted(sys.executable)} -m {MESSAGE_HOOKS[0]} --db {quoted(db)}"}]}
     return [{"level": "info",
              "msg": "an agent that messages a registry member is not told how to record how it "
                     "went. In Claude Code, add this to the PostToolUse list under hooks in "

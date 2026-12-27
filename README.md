@@ -8,11 +8,11 @@
 
 ## What's new
 
-**Reminders only from apps you introduced (1.30.0).** If you run a server and have switched on "introduced senders only", an app you have not introduced can no longer set a reminder. Before, such a reminder was shown on your computers as if you had asked for it yourself. An app you introduced sends its pass and sets reminders as before, and so do your own computers.
+**Current MCP, and reminders said the way you say them (1.31.0).** MCP is the common language AI apps use to reach tools like this one. FornixDB now also speaks its newest version, 2026-07-28, on your own computer and on a server you run. Apps that use the older versions work as before, and you change nothing. Reminders understand more of the ways people name a time: "today at 5pm", "5pm tomorrow", "9:30 monday", "monday morning", "friday evening".
 
-*For example:* you connect a new chat app to your server to try it out. It can save notes and look things up. If it tries to leave "run the cleanup script at nine" as a reminder, the server refuses and tells it to send a pass.
+*For example:* you tell your AI "remind me monday morning to call the plumber". It passes "monday morning" on as you said it, and the reminder comes up on Monday morning. Ask for a date that does not exist, like February 30, and it says so.
 
-Links that are removed and made again now also end up the same on every computer when a connection drops in the middle of a sync, or after the server was put back from a backup. 1.30.1 repairs five faults found in reviews since: the worst could record a registry outcome twice, or delete a link another computer had made again on purpose. Already on 1.19.0 or later? `fornixdb upgrade 1.30.1` gets it. Update your server first. [How to upgrade](#upgrading).
+Already on 1.19.0 or later? `fornixdb upgrade 1.31.0` gets it. If you run a server, update it first. [How to upgrade](#upgrading).
 
 **[Earlier what's new](WHATS_NEW.md)** · [every change, in detail](CHANGELOG.md)
 
@@ -78,7 +78,7 @@ active development branch and can change through the day; for a stable checkout,
 install a tagged release instead:
 
 ```bash
-pip install "git+https://github.com/itdtllc/fornixdb@v1.30.1"
+pip install "git+https://github.com/itdtllc/fornixdb@v1.31.0"
 ```
 
 Releases are listed at <https://github.com/itdtllc/fornixdb/releases>; see
@@ -118,7 +118,7 @@ replaced that day. It applies to tags only; your branches and files stay.)
    first, or rename the file, which Windows allows while it runs. In the
    environment's `Scripts` folder: `Rename-Item fornixdb-mcp.exe fornixdb-mcp.old.exe`
    (if pip then fails, rename it back).
-3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.30.1"`
+3. `python -m pip install --upgrade "git+https://github.com/itdtllc/fornixdb@v1.31.0"`
 4. Restart your AI apps, and delete the renamed file.
 
 ## Semantic recall (on by default)

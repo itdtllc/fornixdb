@@ -519,7 +519,11 @@ def _adopt(conn) -> None:
                  "steps": [s["text"] for s in t["steps"]]}, r["created_at"], adopted=t)
             for s in t["steps"]:
                 if s["done"]:
-                    put({"op": "done", "task": t["name"], "step": s["text"],
+                    # by its text, which holds if the server already has the
+                    # task; a text that is only a number would be read as a
+                    # step number there, so that one goes by its own number
+                    put({"op": "done", "task": t["name"],
+                         "step": s["n"] if s["text"].strip().isdigit() else s["text"],
                          "note": s.get("note")}, s["at"])
             if t["closed"]:
                 put({"op": "close", "task": t["name"]}, r["updated_at"])
@@ -702,8 +706,15 @@ def _command(store) -> str:
     the asking machine's own (it sent it)."""
     import sys
     from .proactive import WRITE_CMD
-    db = f" --db {store._db_path}" if store._db_path else ""
-    return WRITE_CMD.get() or f"{sys.executable} -m fornixdb{db}"
+    db = f" --db {quoted(store._db_path)}" if store._db_path else ""
+    return WRITE_CMD.get() or f"{quoted(sys.executable)} -m fornixdb{db}"
+
+
+def quoted(path) -> str:
+    """A path as it can be pasted into a command line: in double quotes when
+    it holds a space (a Windows user folder such as `First Last`)."""
+    s = str(path)
+    return f'"{s}"' if " " in s and not s.startswith('"') else s
 
 
 def session_block(store, session: str | None, project: str | None,

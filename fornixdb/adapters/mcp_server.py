@@ -36,6 +36,79 @@ from ..timeparse import parse_when
 from ._icon import ICONS
 
 PROTOCOL_VERSION = "2024-11-05"
+# Revisions with the `initialize` handshake that this server answers as asked.
+LEGACY_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+# The revision without a handshake: each request names its version and what
+# the client can do in `params._meta`, and `server/discover` says what this
+# server speaks. Served over stdio beside the handshake, so that a client of
+# either kind works.
+MODERN_VERSION = "2026-07-28"
+_META = "io.modelcontextprotocol/"
+_NOT_MODERN = object()
+
+
+def modern_version(msg: dict):
+    """The protocol version a request names in `params._meta`, or None: the
+    mark of a request made the 2026-07-28 way."""
+    params = msg.get("params")
+    meta = params.get("_meta") if isinstance(params, dict) else None
+    return meta.get(_META + "protocolVersion") if isinstance(meta, dict) else None
+
+
+def modern_error(mid, code: int, message: str, data=None) -> dict:
+    e = {"code": code, "message": message}
+    if data is not None:
+        e["data"] = data
+    return {"jsonrpc": "2.0", "id": mid, "error": e}
+
+
+def unsupported_version(mid, asked) -> dict:
+    # A version with a handshake asked for this way is not served this way:
+    # naming it as supported beside the request for it would contradict itself.
+    old = () if isinstance(asked, str) and asked in LEGACY_VERSIONS else LEGACY_VERSIONS
+    return modern_error(mid, -32022, "Unsupported protocol version",
+                        {"supported": [MODERN_VERSION, *old], "requested": asked})
+
+
+def modern_refusal(msg: dict) -> dict | None:
+    """Why a request made the 2026-07-28 way cannot be served, as the answer
+    to send; None when it can."""
+    mid, version = msg.get("id"), modern_version(msg)
+    if version != MODERN_VERSION:
+        return unsupported_version(mid, version)
+    if not isinstance(msg["params"]["_meta"].get(_META + "clientCapabilities"), dict):
+        return modern_error(mid, -32602, f"missing _meta field {_META}clientCapabilities")
+    if msg.get("method") not in ("server/discover", "tools/list", "tools/call"):
+        return modern_error(mid, -32601, f"method not found: {msg.get('method')}")
+    return None
+
+
+def _about(icons: bool = False) -> dict:
+    info = {"name": "fornixdb", "version": __version__}
+    if icons:
+        info["icons"] = ICONS
+    return {_META + "serverInfo": info}
+
+
+def modern_discover(mid) -> dict:
+    return {"jsonrpc": "2.0", "id": mid, "result": {
+        "resultType": "complete",
+        "supportedVersions": [MODERN_VERSION],
+        "capabilities": {"tools": {}},
+        "_meta": _about(icons=True),
+        "instructions": INSTRUCTIONS,
+        # private: on a server, what it answers can depend on who asks
+        "ttlMs": 3600000, "cacheScope": "private"}}
+
+
+def modern_result(method: str, resp: dict) -> dict:
+    """A tools/list or tools/call answer, with what 2026-07-28 adds to it."""
+    if "result" in resp:
+        extra = ({"ttlMs": 300000, "cacheScope": "private"}
+                 if method == "tools/list" else {})
+        resp["result"] = {"resultType": "complete", **resp["result"],
+                          **extra, "_meta": _about()}
+    return resp
 
 INSTRUCTIONS = """\
 This server is a persistent, human-like memory (FornixDB). Guidance:
@@ -1011,7 +1084,13 @@ class FornixMCP:
         from ..prospective import due as _due, unacknowledged, upcoming as _upcoming
         may_write = (CALL.get() or {}).get("may_write", True)
         try:
-            overdue = _due(self.store, deliver=may_write)
+            # the session is remembered with an urgent one, so that a prompt
+            # typed in some other session does not acknowledge it unseen
+            # (over stdio only: on a server the session is the client's, and
+            # this process does not know it)
+            from ..tasks import session_id as _sid
+            overdue = _due(self.store, deliver=may_write,
+                           session=None if self.origin else _sid())
         except Exception:
             overdue = []
         # AFTER due (order matters): report the exhausted-and-never-answered
@@ -1534,8 +1613,33 @@ class FornixMCP:
 
     # ---------------------------------------------------------- protocol
 
-    def handle(self, msg: dict) -> dict | None:
-        """One JSON-RPC message in, one response out (None for notifications)."""
+    def handle(self, msg: dict, *, modern: bool = False) -> dict | None:
+        """One JSON-RPC message in, one response out (None for notifications).
+        With `modern`, a request that names its protocol version in `_meta`
+        is answered the way revision 2026-07-28 says; any other request is
+        answered as before, so the `initialize` handshake keeps working."""
+        if modern:
+            resp = self._modern(msg)
+            if resp is not _NOT_MODERN:
+                return resp
+        return self._handle(msg)
+
+    def _modern(self, msg: dict):
+        if modern_version(msg) is None:
+            if msg.get("method") == "server/discover" and msg.get("id") is not None:
+                return modern_error(msg.get("id"), -32602,
+                                    f"missing _meta field {_META}protocolVersion")
+            return _NOT_MODERN              # a client that shakes hands first
+        if msg.get("id") is None:
+            return None                     # a notification (cancelled): no reply
+        refused = modern_refusal(msg)
+        if refused:
+            return refused
+        if msg["method"] == "server/discover":
+            return modern_discover(msg["id"])
+        return modern_result(msg["method"], self._handle(msg))
+
+    def _handle(self, msg: dict) -> dict | None:
         method, mid = msg.get("method", ""), msg.get("id")
 
         def reply(result):
@@ -1543,8 +1647,7 @@ class FornixMCP:
 
         if method == "initialize":
             return reply({
-                "protocolVersion": msg.get("params", {}).get(
-                    "protocolVersion", PROTOCOL_VERSION),
+                "protocolVersion": self._legacy_version(msg.get("params")),
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": "fornixdb", "version": __version__,
                                "icons": ICONS},
@@ -1558,10 +1661,14 @@ class FornixMCP:
             # no longer rides in the prompt — that is the prefill saving.
             return reply({"tools": active_tools(self.store)})
         if method == "tools/call":
-            params = msg.get("params", {})
+            params = msg.get("params")
+            params = params if isinstance(params, dict) else {}
             name = params.get("name", "")
             args = params.get("arguments") or {}
-            if name not in {t["name"] for t in TOOLS}:
+            if not isinstance(args, dict):
+                return {"jsonrpc": "2.0", "id": mid, "error":
+                        {"code": -32602, "message": "arguments must be an object"}}
+            if not isinstance(name, str) or name not in {t["name"] for t in TOOLS}:
                 return {"jsonrpc": "2.0", "id": mid, "error":
                         {"code": -32602, "message": f"unknown tool: {name}"}}
             args = dict(args)
@@ -1599,6 +1706,15 @@ class FornixMCP:
         return {"jsonrpc": "2.0", "id": mid, "error":
                 {"code": -32601, "message": f"method not found: {method}"}}
 
+
+    @staticmethod
+    def _legacy_version(params) -> str:
+        """The handshake's answer: the revision the client asked for when it
+        is one with a handshake, else the newest of those."""
+        asked = params.get("protocolVersion") if isinstance(params, dict) else None
+        if asked is None:
+            return PROTOCOL_VERSION
+        return asked if asked in LEGACY_VERSIONS else LEGACY_VERSIONS[0]
 
     def _wrong_arguments(self, name: str, args: dict) -> str:
         """A sentence naming what the tool takes, when the call names an
@@ -1668,7 +1784,15 @@ def main(argv: list[str] | None = None) -> int:
             msg = json.loads(raw)
         except json.JSONDecodeError:
             continue
-        resp = server.handle(msg)
+        if not isinstance(msg, dict):
+            continue                        # not a message: nothing to answer
+        try:
+            resp = server.handle(msg, modern=True)
+        except Exception as e:              # one odd message must not end the server
+            if msg.get("id") is None:
+                continue
+            resp = {"jsonrpc": "2.0", "id": msg.get("id"), "error":
+                    {"code": -32603, "message": f"internal error ({type(e).__name__})"}}
         if resp is not None:
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()

@@ -1033,22 +1033,31 @@ class Handler(BaseHTTPRequestHandler):
             return
         pv = self.headers.get("MCP-Protocol-Version")
         if pv and pv not in SUPPORTED_VERSIONS:
-            return self._json(400, {"error": f"unsupported MCP-Protocol-Version {pv}"})
-        sid = self.headers.get("Mcp-Session-Id")
-        if sid and not self.hub.touch_session(sid, p.client_id):
-            return self._send(404)
+            return self._mcp_modern(p, pv)      # 2026-07-28, or one not spoken
         raw = self._body()
         if raw is None:
             return
         try:
             msg = json.loads(raw)
         except ValueError:
+            msg = None
+        from .mcp_server import modern_version
+        if isinstance(msg, dict) and modern_version(msg) is not None:
+            return self._mcp_modern(p, pv, msg)     # made the new way, header left out
+        # only a request made the old way has a session: a stale id on one
+        # made the new way must not turn its answer into a bare 404
+        sid = self.headers.get("Mcp-Session-Id")
+        if sid and not self.hub.touch_session(sid, p.client_id):
+            return self._send(404)
+        if msg is None:
+            self._rec["refused"] = "parse error"
             return self._json(400, {"jsonrpc": "2.0", "id": None,
                                     "error": {"code": -32700, "message": "parse error"}})
         if not isinstance(msg, dict):
             # A list would be many calls behind one rate-limit token and one
             # log line. No current client sends one.
             why = "send one message per request" if isinstance(msg, list) else "invalid request"
+            self._rec["refused"] = why
             return self._json(400, {"jsonrpc": "2.0", "id": None,
                                     "error": {"code": -32600, "message": why}})
         headers: dict = {}
@@ -1057,15 +1066,93 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(202, headers=headers)
         self._json(200, r, headers)
 
-    def _rpc(self, p: Principal, m: dict, headers: dict) -> dict | None:
+    def _mcp_modern(self, p: Principal, pv: str | None, msg: dict | None = None):
+        """A request made the way of revision 2026-07-28: no handshake and no
+        session; the request says its version in a header and again in its
+        body, and both must agree. Served beside the handshake, so a client
+        of either kind works. A refusal carries its reason in the body (the
+        client reads it to tell this server from one that only shakes hands)
+        and in the request log."""
+        from .mcp_server import (MODERN_VERSION, modern_discover, modern_error,
+                                 modern_refusal, modern_result, modern_version,
+                                 unsupported_version)
+        if msg is None:
+            raw = self._body()
+            if raw is None:
+                return
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                msg = None
+            if not isinstance(msg, dict):
+                self._rec["refused"] = "parse error" if msg is None else "invalid request"
+                return self._json(400, {"jsonrpc": "2.0", "id": None, "error": {
+                    "code": -32700 if msg is None else -32600,
+                    "message": self._rec["refused"]}})
+        mid, method = msg.get("id"), msg.get("method", "")
+        self._rec["rpc"] = _short(method) if isinstance(method, str) else None
+
+        def no(status, resp):
+            self._rec["refused"] = str(resp["error"]["message"])[:80]
+            return self._json(status, resp)
+        said = modern_version(msg)
+        if pv is not None and pv != MODERN_VERSION and said in (None, pv):
+            self._rec["refused"] = f"MCP-Protocol-Version {pv}"[:80]
+            return self._json(400, unsupported_version(mid, pv))
+        if mid is None:
+            return self._send(202)              # a notification: nothing to do
+        if said is None:
+            return no(400, modern_error(
+                mid, -32602, "missing _meta field io.modelcontextprotocol/protocolVersion"))
+        wrong = self._header_mismatch(pv, msg, said)
+        if wrong:
+            return no(400, modern_error(mid, -32020, "Header mismatch: " + wrong))
+        refused = modern_refusal(msg)
+        if refused:
+            return no(404 if refused["error"]["code"] == -32601 else 400, refused)
+        if method == "server/discover":
+            return self._json(200, modern_discover(mid))
+        self._json(200, modern_result(method, self._rpc(p, msg, {}, modern=True)))
+
+    def _header_mismatch(self, pv: str | None, msg: dict, said) -> str:
+        """What the headers of a 2026-07-28 request say differently from its
+        body, or ''. The headers let a proxy route without reading the body,
+        so the two must not be able to disagree."""
+        import base64
+        if pv is None:
+            return "the MCP-Protocol-Version header is missing"
+        if pv != said:
+            return "the MCP-Protocol-Version header does not match the body"
+        method = msg.get("method")
+        if self.headers.get("Mcp-Method") != method:
+            return "the Mcp-Method header is missing or does not match the body"
+        if method == "tools/call":
+            name = self.headers.get("Mcp-Name")
+            if name and name.startswith("=?base64?") and name.endswith("?="):
+                try:
+                    name = base64.b64decode(name[9:-2], validate=True).decode("utf-8")
+                except ValueError:
+                    name = None
+            if not name or name != (msg.get("params") or {}).get("name"):
+                return "the Mcp-Name header is missing or does not match the body"
+        return ""
+
+    def _rpc(self, p: Principal, m: dict, headers: dict, modern: bool = False) -> dict | None:
         from ..auth import PASS_PREFIX
         from ..origin import CALL
         method, mid = m.get("method", ""), m.get("id")
         params = m.get("params") if isinstance(m.get("params"), dict) else {}
-        self._rec["rpc"] = method
+        self._rec["rpc"] = _short(method)
         mcp = self._tools(p)
-        sid = self.headers.get("Mcp-Session-Id")
+        # made the 2026-07-28 way there is no session: a session id sent anyway
+        # is ignored, and the app is named by each request itself
+        sid = None if modern else self.headers.get("Mcp-Session-Id")
         app = self.hub.session_app(sid)
+        if modern:
+            ci = (params.get("_meta") or {}).get("io.modelcontextprotocol/clientInfo")
+            ci = ci if isinstance(ci, dict) else {}
+            app = " ".join(filter(None, (_short(ci.get("name")), _short(ci.get("version"), 30)))
+                           ) or None
         # Which app is calling, as far as it says: names only, no contents.
         self._rec.update({k: v for k, v in (
             ("app", app), ("conn", conn_tag(sid)), ("ua", _short(self.headers.get("User-Agent"))),
@@ -1079,7 +1166,7 @@ class Handler(BaseHTTPRequestHandler):
             self._rec.update(app=app, info=_names(ci), caps=_names(params.get("capabilities")))
         if method == "initialize":
             r = mcp.handle(m)
-            want = (m.get("params") or {}).get("protocolVersion")
+            want = params.get("protocolVersion")
             r["result"]["protocolVersion"] = (want if want in SUPPORTED_VERSIONS
                                               else LATEST_VERSION)
             headers["Mcp-Session-Id"] = new = self.hub.new_session(p.client_id, app)
@@ -1096,8 +1183,11 @@ class Handler(BaseHTTPRequestHandler):
                 tools.append(INTRODUCE_TOOL)
             return {"jsonrpc": "2.0", "id": mid, "result": {"tools": tools}}
         if method == "tools/call":
-            name = (m.get("params") or {}).get("name", "")
-            self._rec["tool"] = name
+            name = params.get("name", "")
+            if not isinstance(name, str):
+                return {"jsonrpc": "2.0", "id": mid, "error":
+                        {"code": -32602, "message": "the tool's name must be a text"}}
+            self._rec["tool"] = _short(name)
             need = required_scope(name)
             if need is None:
                 return {"jsonrpc": "2.0", "id": mid, "error":

@@ -9,6 +9,32 @@ and can change through the day.
 
 ## [Unreleased]
 
+## [1.31.0] - 2026-12-26
+
+*Current MCP, plainer reminders.* The stdio server and the hosted server answer MCP revision
+2026-07-28 beside the older ones, and reminders take more of the ways people name a time.
+Nothing to change in your settings. Update the server before the computers that sync with it.
+
+### Added
+- **MCP revision 2026-07-28**, on the stdio server and the hosted server. A client that sends
+  no `initialize` and names its version in each request is answered the way that revision says,
+  and `server/discover` tells it what the server speaks. A client that shakes hands first is
+  answered as before. On the hosted server such a request has no session; its headers must say
+  what its body says, and a refusal carries its reason. Sign-in is unchanged.
+- **Server:** the request log says why a `POST /mcp` was answered 400.
+- **Reminders** understand `today at 5pm`, `5pm tomorrow`, `9:30 monday`, `monday morning` and
+  `friday evening`. `feb 29` finds the next leap day, and a date that does not exist is said
+  plainly.
+
+### Fixed
+- **Registry on a Mac:** a member's folder typed in another letter case now matches the session
+  in that folder.
+- An urgent reminder first shown when a session starts is acknowledged only in that session.
+- A shared task taken over by the server keeps the right step done when a step's text is only a
+  number.
+- A home folder is shortened to `~` only at a folder boundary, and a path with a space is quoted
+  in the commands shown to paste.
+
 ## [1.30.1] - 2026-12-25
 
 *Repairs from two reviews.* Five faults in sync, the registry, tasks and `doctor` are fixed.

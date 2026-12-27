@@ -65,6 +65,7 @@ import os
 import re
 import socket
 import sqlite3
+import sys
 import time
 import uuid
 from contextlib import contextmanager
@@ -555,8 +556,16 @@ def _folder(v) -> str:
         return str(Path(str(v)).expanduser())
 
 
+def _fold(v: str) -> str:
+    """A folder of this computer, for comparing. A Mac's disk ignores letter
+    case as a rule, but `normcase` does nothing there, so a folder typed in
+    another case would never match the one a session reports."""
+    v = os.path.normcase(v)
+    return v.casefold() if sys.platform == "darwin" else v
+
+
 def _same_folder(a: str, b: str) -> bool:
-    return os.path.normcase(a) == os.path.normcase(b)
+    return _fold(a) == _fold(b)
 
 
 def _place(kind, value, fixed: bool = False) -> dict:
@@ -618,7 +627,8 @@ def location_text(loc: list[dict]) -> str:
     parts = []
     for p in loc:
         v = p["value"]
-        if p["kind"] == "folder" and _same_folder(v[:len(home)], home):
+        if (p["kind"] == "folder" and _same_folder(v[:len(home)], home)
+                and v[len(home):len(home) + 1] in ("", "/", "\\")):
             v = "~" + v[len(home):]
         parts.append(v if p["kind"] == "computer" else f"{p['kind']} {v}")
     return " / ".join(parts)
@@ -1601,7 +1611,7 @@ def _norm_folder(v: str) -> tuple[str, str]:
     if _WIN_ABS.match(v):
         import ntpath
         return ntpath.normcase(v), "\\"
-    return os.path.normcase(v), os.sep
+    return _fold(v), os.sep
 
 
 def _inside(folder: str, outer: str) -> bool:

@@ -395,6 +395,22 @@ class TestMcpOverHttp(ServerCase):
         self.assertIn('"client": "Desk"', log)
         self.assertNotIn("SECRET-PAYLOAD-42", log)
 
+    def test_access_log_says_why_a_request_got_400(self):
+        _, tok = self.auth.create_static("Desk")
+        st, _, _ = call("POST", self.base + "/mcp",
+                        {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                        {"Authorization": f"Bearer {tok}",
+                         "MCP-Protocol-Version": "1900-01-01"})
+        self.assertEqual(st, 400)
+        log = ""
+        for _ in range(100):
+            if self.hub.log_path.exists():
+                log = self.hub.log_path.read_text()
+                if '"status": 400' in log:
+                    break
+            time.sleep(0.02)
+        self.assertIn('"refused": "MCP-Protocol-Version 1900-01-01"', log)
+
     def test_concurrent_clients_write_without_losing_rows(self):
         toks = [self.auth.create_static(f"Client {i}")[1] for i in range(4)]
         errs = []

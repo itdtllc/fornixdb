@@ -3,6 +3,18 @@
 The short version, newest first. The latest is on the [main page](README.md#whats-new),
 and [CHANGELOG.md](CHANGELOG.md) has every change in detail.
 
+## 1.30.0: reminders only from apps you introduced (December 2026)
+
+If you run a server and have switched on "introduced senders only", an app you have not
+introduced can no longer set a reminder. Before, such a reminder was shown on your computers as
+if you had asked for it yourself. An app you introduced sends its pass and sets reminders as
+before, and so do your own computers. For example, you connect a new chat app to your server to
+try it out; if it tries to leave "run the cleanup script at nine" as a reminder, the server
+refuses and tells it to send a pass. Links that are removed and made again now also end up the
+same on every computer when a connection drops in the middle of a sync, or after the server was
+put back from a backup. 1.30.1 repaired five faults found in reviews; the worst could record a
+registry outcome twice, or delete a link another computer had made again on purpose.
+
 ## 1.29.0: take back a wrong link (December 2026)
 
 Memories can be linked: this one refines that one, these two are really about different things.

@@ -359,6 +359,22 @@ def parse_due(text: str, now: datetime | None = None) -> datetime:
 
     when_part = re.sub(r"^(?:on|this)\s+", "", when_part)
 
+    # "5pm tomorrow" / "9:30 friday": the clock said first
+    if clock is None:
+        m = re.fullmatch(r"(?:at )?(noon|midnight|\d{1,2}(?::\d{2})?\s*"
+                         r"(?:am|pm|a\.m\.|p\.m\.)?)\s+(?:on )?(.+)", when_part)
+        maybe = _parse_clock(m.group(1)) if m else None
+        if maybe:
+            when_part, clock = m.group(2).strip(), maybe
+
+    if when_part == "today":
+        if clock is None:
+            raise ValueError(f"Say a time of day with 'today': {text!r} "
+                             "(for example 'today at 5pm')")
+        due = at(day0, MORNING_H)
+        if due <= now:
+            raise ValueError(f"That time is in the past: {text!r}")
+        return due
     if when_part == "tomorrow":
         return at(day0 + timedelta(days=1), MORNING_H)
     if when_part == "tomorrow morning":
@@ -375,10 +391,13 @@ def parse_due(text: str, now: datetime | None = None) -> datetime:
         return due if due > now else due + timedelta(days=1)
 
     # "friday" / "next friday" [at 3pm] — the NEXT occurrence, never today
-    m = re.fullmatch(r"(?:next )?(" + "|".join(WEEKDAYS) + r")", when_part)
+    m = re.fullmatch(r"(?:next )?(" + "|".join(WEEKDAYS) + r")"
+                     r"(?: (morning|afternoon|evening|night))?", when_part)
     if m:
         ahead = (WEEKDAYS.index(m.group(1)) - now.weekday()) % 7 or 7
-        return at(day0 + timedelta(days=ahead), MORNING_H)
+        hour = {"afternoon": AFTERNOON_H, "evening": EVENING_H,
+                "night": EVENING_H}.get(m.group(2), MORNING_H)
+        return at(day0 + timedelta(days=ahead), hour)
 
     if when_part == "next week":
         return at(_week_start(now) + timedelta(days=7), MORNING_H)
@@ -393,14 +412,20 @@ def parse_due(text: str, now: datetime | None = None) -> datetime:
     m = re.fullmatch(_MONTH_RE + r"\.?\s+(\d{1,2})(?:st|nd|rd|th)?"
                      r"(?:,?\s+(\d{4}))?", when_part)
     if m:
-        d = datetime(int(m.group(3) or now.year),
-                     _MONTH_ABBR.index(m.group(1)[:3]) + 1, int(m.group(2)))
-        due = at(d, MORNING_H)
-        if due > now:
-            return due
-        if m.group(3):
-            raise ValueError(f"That time is in the past: {text!r}")
-        return due.replace(year=due.year + 1)
+        month, dom = _MONTH_ABBR.index(m.group(1)[:3]) + 1, int(m.group(2))
+        # without a year: the next time that date exists (Feb 29 waits for
+        # a leap year); a date no year has is said plainly
+        years = [int(m.group(3))] if m.group(3) else range(now.year, now.year + 9)
+        for year in years:
+            try:
+                due = at(datetime(year, month, dom), MORNING_H)
+            except ValueError:
+                continue
+            if due > now:
+                return due
+            if m.group(3):
+                raise ValueError(f"That time is in the past: {text!r}")
+        raise ValueError(f"There is no such date: {text!r}")
 
     # "2026-10-28 9am" / "2026-10-28 at 15:30": an ISO date with a spoken
     # clock. fromisoformat below takes only a pure ISO stamp.
